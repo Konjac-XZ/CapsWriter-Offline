@@ -6,6 +6,7 @@ import io
 import json
 import random
 import time
+from collections.abc import Iterable, Mapping
 from typing import Any, Optional, Tuple
 
 import httpx
@@ -19,6 +20,7 @@ from src.provider.provider_settings import (
     get_str as ps_get_str,
     get_value as ps_get_value,
 )
+from src.transcribe.contracts import BackendProjection
 
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 _HTTP2_ENABLED = True
@@ -107,17 +109,22 @@ def get_prompt_option_shape() -> str:
 def infer_prompt_option_shape(
     model: str | None = None, provider_slug: str | None = None
 ) -> str:
+    """Resolve only explicitly configured or backend-slug-specific shapes.
+
+    ``model`` remains accepted for source compatibility but is deliberately
+    ignored: an OpenRouter model namespace is not evidence of the backend that
+    will execute the transcription.
+    """
+
+    del model
     shape = get_prompt_option_shape()
     if shape != "auto":
         return shape
 
-    model_name = (model or get_model()).strip().lower()
     slug = (provider_slug or get_prompt_provider_slug()).strip().lower()
-    if model_name == "openai/gpt-transcribe":
-        return "gpt_transcribe_context"
-    if model_name.startswith("openai/") or slug == "openai":
+    if slug in {"openai", "groq"}:
         return "openai_transcription"
-    if model_name.startswith("google/") or slug == "google-vertex":
+    if slug == "google-vertex":
         return "google_speech_v2"
     return "flat"
 
@@ -275,10 +282,75 @@ def infer_audio_format(payload_mime: str) -> str:
     return "wav"
 
 
-def build_request_body(payload_mime: str, audio_b64: str) -> dict[str, Any]:
-    model = get_model()
+def build_provider_options_from_projections(
+    projections: Iterable[BackendProjection],
+) -> dict[str, dict[str, Any]]:
+    """Build ``provider.options`` strictly from matching route projections."""
+
+    options_by_slug: dict[str, dict[str, Any]] = {}
+    for projection in projections:
+        if projection.target.gateway != "openrouter":
+            continue
+        slug = (projection.target.provider_slug or "").strip()
+        if not slug or not projection.payload:
+            continue
+        existing = options_by_slug.setdefault(slug, {})
+        _merge_nested_dict(existing, dict(projection.payload))
+    return options_by_slug
+
+
+def build_provider_route_envelope(
+    routing_settings: Mapping[str, Any] | None,
+    projections: Iterable[BackendProjection],
+) -> dict[str, Any]:
+    """Preserve explicit route controls and merge projected backend options.
+
+    Existing ``provider.options`` values are intentionally not copied: semantic
+    controls have one source of truth in the prepared route projections.
+    """
+
+    source: Mapping[str, Any] = routing_settings or {}
+    nested_routing = source.get("routing")
+    nested_provider = source.get("provider")
+    if isinstance(nested_routing, Mapping):
+        source = nested_routing
+    elif isinstance(nested_provider, Mapping):
+        source = nested_provider
+
+    envelope: dict[str, Any] = {}
+    for key in ("only", "order"):
+        raw = source.get(key)
+        if isinstance(raw, str):
+            values = [item.strip() for item in raw.split(",") if item.strip()]
+        elif isinstance(raw, (list, tuple)):
+            values = [str(item).strip() for item in raw if str(item).strip()]
+        else:
+            values = []
+        if values:
+            envelope[key] = list(dict.fromkeys(values))
+
+    allow_fallbacks = source.get("allow_fallbacks")
+    if isinstance(allow_fallbacks, bool):
+        envelope["allow_fallbacks"] = allow_fallbacks
+
+    provider_options = build_provider_options_from_projections(projections)
+    if provider_options:
+        envelope["options"] = provider_options
+    return envelope
+
+
+def build_request_body(
+    payload_mime: str,
+    audio_b64: str,
+    *,
+    model: str | None = None,
+    backend_projections: Iterable[BackendProjection] = (),
+    common_fields: Mapping[str, Any] | None = None,
+    provider_routing: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    resolved_model = model or get_model()
     body: dict[str, Any] = {
-        "model": model,
+        "model": resolved_model,
         "input_audio": {
             "data": audio_b64,
             "format": infer_audio_format(payload_mime),
@@ -290,14 +362,22 @@ def build_request_body(payload_mime: str, audio_b64: str) -> dict[str, Any]:
     if temperature is not None:
         body["temperature"] = float(temperature)
 
-    if model.strip().lower() != "openai/gpt-transcribe":
+    if resolved_model.strip().lower() != "openai/gpt-transcribe":
         language = get_language()
         if language:
             body["language"] = language
 
-    provider_options = build_provider_options()
-    if provider_options:
-        body["provider"] = {"options": {get_prompt_provider_slug(): provider_options}}
+    if common_fields:
+        for key, value in common_fields.items():
+            if key not in {"model", "input_audio", "provider"} and value is not None:
+                body[key] = value
+
+    provider_envelope = build_provider_route_envelope(
+        provider_routing,
+        backend_projections,
+    )
+    if provider_envelope:
+        body["provider"] = provider_envelope
 
     return body
 
@@ -478,6 +558,11 @@ async def transcribe_with_retries(
     record_stop: float,
     max_retries: int,
     base_delay: float,
+    *,
+    model: str | None = None,
+    backend_projections: Iterable[BackendProjection] = (),
+    common_fields: Mapping[str, Any] | None = None,
+    provider_routing: Mapping[str, Any] | None = None,
 ) -> Tuple[str, int, float, float, bool]:
     api_key = get_api_key()
     now = time.time()
@@ -492,7 +577,14 @@ async def transcribe_with_retries(
 
     url = f"{get_base_url()}/api/v1/audio/transcriptions"
     audio_b64 = _encode_audio(payload_buf)
-    request_body = build_request_body(payload_mime, audio_b64)
+    request_body = build_request_body(
+        payload_mime,
+        audio_b64,
+        model=model,
+        backend_projections=backend_projections,
+        common_fields=common_fields,
+        provider_routing=provider_routing,
+    )
     headers = build_headers(api_key)
 
     last_text = ""

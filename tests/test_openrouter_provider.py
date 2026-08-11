@@ -1,9 +1,39 @@
 import asyncio
 import base64
+from types import MappingProxyType
 from typing import Any, cast
 
+from src.provider.domain import InputMode, ModelRef, ResolvedModel
+from src.transcribe.contracts import (
+    BackendProjection,
+    BackendTarget,
+    HotwordHint,
+    ProjectionReport,
+    RecognitionContext,
+    RecognitionOptions,
+    RouteDeterminism,
+)
 from src.transcribe.openrouter import openrouter_transcribe_http as openrouter
+from src.transcribe.provider_profiles.openrouter import (
+    OPENROUTER_PROFILES,
+    profile_id_for_backend,
+    resolve_openrouter_execution_plan,
+)
 from src.transcribe.providers import OpenRouterProvider, make_provider
+
+
+def _resolved_model(upstream_model: str = "openai/whisper-large-v3") -> ResolvedModel:
+    return ResolvedModel(
+        ref=ModelRef("openrouter", "test"),
+        provider_name="OpenRouter",
+        adapter_type="openrouter",
+        model_name="OpenRouter test",
+        upstream_model=upstream_model,
+        input_mode=InputMode.FILE_UPLOAD,
+        input_modes=frozenset({InputMode.FILE_UPLOAD}),
+        incremental_output=True,
+        settings=MappingProxyType({"model": upstream_model}),
+    )
 
 
 def test_make_provider_supports_openrouter():
@@ -47,26 +77,30 @@ def test_build_request_body_includes_openrouter_audio_shape(monkeypatch):
     }
 
 
-def test_build_request_body_sends_google_speech_v2_prompt_to_google_vertex_options(
-    monkeypatch,
-):
+def test_build_request_body_uses_google_vertex_route_projection(monkeypatch):
     monkeypatch.setattr(openrouter, "get_model", lambda: "google/chirp-3")
     monkeypatch.setattr(openrouter, "get_language", lambda: "zh")
     monkeypatch.setattr(openrouter, "get_temperature", lambda: 0.0)
     monkeypatch.setattr(openrouter, "get_configured_audio_format", lambda: "auto")
-    monkeypatch.setattr(openrouter, "should_send_prompt", lambda: True)
-    monkeypatch.setattr(openrouter, "get_prompt_provider_slug", lambda: "google-vertex")
-    monkeypatch.setattr(
-        openrouter, "get_prompt_option_shape", lambda: "google_speech_v2"
+    target = BackendTarget(
+        gateway="openrouter",
+        endpoint="file_upload",
+        provider_slug="google-vertex",
+        profile_id="openrouter.google-vertex",
     )
-    monkeypatch.setattr(
-        openrouter,
-        "ps_get_prompt",
-        lambda: "Expected vocabulary: OpenRouter, API, transcription",
+    projection = OPENROUTER_PROFILES["openrouter.google-vertex"].project(
+        target,
+        _resolved_model("google/chirp-3"),
+        RecognitionContext(hotwords=(HotwordHint("OpenRouter"), HotwordHint("API"))),
+        RecognitionOptions(),
     )
 
     audio_b64 = base64.b64encode(b"audio").decode("ascii")
-    body = openrouter.build_request_body("audio/wav", audio_b64)
+    body = openrouter.build_request_body(
+        "audio/wav",
+        audio_b64,
+        backend_projections=(projection,),
+    )
 
     assert body["provider"] == {
         "options": {
@@ -74,7 +108,7 @@ def test_build_request_body_sends_google_speech_v2_prompt_to_google_vertex_optio
                 "config": {
                     "features": {
                         "customPromptConfig": {
-                            "customPrompt": "Expected vocabulary: OpenRouter, API, transcription",
+                            "customPrompt": "Expected vocabulary: OpenRouter, API",
                         }
                     }
                 }
@@ -88,64 +122,212 @@ def test_build_google_speech_v2_options_omits_decoding_and_language_without_prom
     assert openrouter.build_google_speech_v2_options() == {}
 
 
-def test_build_request_body_auto_sends_openai_transcription_prompt(monkeypatch):
-    monkeypatch.setattr(openrouter, "get_model", lambda: "openai/gpt-4o-transcribe")
+def test_model_prefix_never_selects_provider_options_backend(monkeypatch):
+    monkeypatch.setattr(openrouter, "get_model", lambda: "openai/whisper-large-v3")
     monkeypatch.setattr(openrouter, "get_language", lambda: "zh")
     monkeypatch.setattr(openrouter, "get_temperature", lambda: 0.0)
     monkeypatch.setattr(openrouter, "get_configured_audio_format", lambda: "auto")
-    monkeypatch.setattr(openrouter, "should_send_prompt", lambda: True)
-    monkeypatch.setattr(openrouter, "get_prompt_provider_slug", lambda: "openai")
-    monkeypatch.setattr(openrouter, "get_prompt_option_shape", lambda: "auto")
-    monkeypatch.setattr(
-        openrouter,
-        "ps_get_prompt",
-        lambda: "Recent developments around OpenAI and GPT-4.5.",
+    target = BackendTarget(
+        gateway="openrouter",
+        endpoint="file_upload",
+        provider_slug="groq",
+        profile_id="openrouter.groq",
+    )
+    projection = OPENROUTER_PROFILES["openrouter.groq"].project(
+        target,
+        _resolved_model(),
+        RecognitionContext(
+            background="A coding meeting.",
+            hotwords=(HotwordHint("OpenRouter"), HotwordHint("API")),
+        ),
+        RecognitionOptions(),
     )
 
     audio_b64 = base64.b64encode(b"audio").decode("ascii")
-    body = openrouter.build_request_body("audio/mpeg", audio_b64)
+    body = openrouter.build_request_body(
+        "audio/mpeg",
+        audio_b64,
+        backend_projections=(projection,),
+    )
 
     assert body["provider"] == {
         "options": {
-            "openai": {
-                "prompt": "Recent developments around OpenAI and GPT-4.5.",
+            "groq": {
+                "prompt": (
+                    "Context: A coding meeting.\n\nExpected vocabulary: OpenRouter, API"
+                ),
             }
         }
     }
     assert body["language"] == "zh"
 
 
-def test_build_request_body_sends_gpt_transcribe_context_fields(monkeypatch):
+def test_unknown_target_projection_fails_closed(monkeypatch):
     monkeypatch.setattr(openrouter, "get_model", lambda: "openai/gpt-transcribe")
     monkeypatch.setattr(openrouter, "get_temperature", lambda: None)
     monkeypatch.setattr(openrouter, "get_configured_audio_format", lambda: "auto")
-    monkeypatch.setattr(openrouter, "should_send_prompt", lambda: True)
-    monkeypatch.setattr(openrouter, "get_prompt_provider_slug", lambda: "openai")
-    monkeypatch.setattr(openrouter, "get_prompt_option_shape", lambda: "auto")
-    monkeypatch.setattr(
-        openrouter, "ps_get_context_prompt", lambda: "A coding meeting."
+    target = BackendTarget(
+        gateway="openrouter",
+        endpoint="file_upload",
+        provider_slug="future-provider",
+        profile_id="openrouter.unknown",
     )
-    monkeypatch.setattr(
-        openrouter, "load_words", lambda: ["OpenRouter", "API", "bad<term>"]
-    )
-    monkeypatch.setattr(
-        openrouter,
-        "ps_get_value",
-        lambda key, env=None, default=None: ["zh-cn", "en"],
+    projection = BackendProjection(
+        target=target,
+        report=ProjectionReport(unsupported=("background", "hotwords")),
     )
 
-    body = openrouter.build_request_body("audio/wav", "YXVkaW8=")
+    body = openrouter.build_request_body(
+        "audio/wav",
+        "YXVkaW8=",
+        backend_projections=(projection,),
+    )
+
+    assert "provider" not in body
+    assert "language" not in body
+
+
+def test_provider_options_ignore_projection_for_a_different_gateway():
+    projection = BackendProjection(
+        target=BackendTarget(
+            gateway="direct",
+            endpoint="file_upload",
+            provider_slug="groq",
+            profile_id="openrouter.groq",
+        ),
+        payload={"prompt": "must not leak into OpenRouter"},
+    )
+
+    assert openrouter.build_provider_options_from_projections((projection,)) == {}
+
+
+def test_request_body_preserves_route_controls_while_merging_projection(monkeypatch):
+    monkeypatch.setattr(openrouter, "get_model", lambda: "openai/whisper-large-v3")
+    monkeypatch.setattr(openrouter, "get_language", lambda: None)
+    monkeypatch.setattr(openrouter, "get_temperature", lambda: None)
+    monkeypatch.setattr(openrouter, "get_configured_audio_format", lambda: "auto")
+    projection = BackendProjection(
+        target=BackendTarget(
+            gateway="openrouter",
+            endpoint="file_upload",
+            provider_slug="groq",
+            profile_id="openrouter.groq",
+        ),
+        payload={"prompt": "Expected vocabulary: CapsWriter"},
+    )
+
+    body = openrouter.build_request_body(
+        "audio/wav",
+        "YXVkaW8=",
+        backend_projections=(projection,),
+        provider_routing={
+            "provider": {
+                "only": ["groq"],
+                "order": ["groq"],
+                "allow_fallbacks": False,
+                "options": {"groq": {"prompt": "stale prompt"}},
+            }
+        },
+    )
 
     assert body["provider"] == {
-        "options": {
-            "openai": {
-                "prompt": "A coding meeting.",
-                "keywords": ["OpenRouter", "API"],
-                "languages": ["zh-cn", "en"],
+        "only": ["groq"],
+        "order": ["groq"],
+        "allow_fallbacks": False,
+        "options": {"groq": {"prompt": "Expected vocabulary: CapsWriter"}},
+    }
+
+
+def test_execution_plan_is_pinned_only_for_exclusive_single_backend():
+    plan = resolve_openrouter_execution_plan(
+        {"routing": {"only": ["groq"], "allow_fallbacks": False}}
+    )
+
+    assert plan.determinism is RouteDeterminism.PINNED
+    assert plan.unknown_target_possible is False
+    assert plan.targets[0].provider_slug == "groq"
+    assert plan.targets[0].profile_id == "openrouter.groq"
+
+
+def test_execution_plan_keeps_multiple_backend_candidates_unpinned():
+    plan = resolve_openrouter_execution_plan(
+        {
+            "provider": {
+                "order": ["groq", "google-vertex"],
+                "allow_fallbacks": False,
             }
         }
+    )
+
+    assert plan.determinism is RouteDeterminism.UNPINNED
+    assert plan.unknown_target_possible is False
+    assert [target.provider_slug for target in plan.targets] == [
+        "groq",
+        "google-vertex",
+    ]
+
+
+def test_provider_options_slug_does_not_claim_to_pin_routing():
+    plan = resolve_openrouter_execution_plan(
+        {"prompt_provider_slug": "groq", "model": "openai/whisper-large-v3"}
+    )
+
+    assert plan.determinism is RouteDeterminism.UNKNOWN
+    assert plan.unknown_target_possible is True
+    assert plan.targets[0].provider_slug == "groq"
+
+
+def test_unconfigured_route_has_fail_closed_unknown_target():
+    plan = resolve_openrouter_execution_plan({"model": "openai/whisper-large-v3"})
+
+    assert plan.determinism is RouteDeterminism.UNKNOWN
+    assert plan.unknown_target_possible is True
+    assert plan.targets[0].provider_slug is None
+    assert plan.targets[0].profile_id == "openrouter.unknown"
+
+
+def test_backend_profile_override_is_keyed_by_actual_slug():
+    settings = {
+        "model": "openai/whisper-large-v3",
+        "backend_profiles": {"groq": "openrouter.groq-custom"},
     }
-    assert "language" not in body
+
+    assert profile_id_for_backend("groq", settings) == "openrouter.groq-custom"
+    assert profile_id_for_backend("future", settings) == "openrouter.unknown"
+
+
+def test_openai_gpt_transcribe_shape_is_selected_only_after_slug_resolution():
+    settings = {"model": "openai/gpt-transcribe"}
+
+    assert (
+        profile_id_for_backend("openai", settings) == "openrouter.openai-gpt-transcribe"
+    )
+    assert profile_id_for_backend("groq", settings) == "openrouter.groq"
+
+
+def test_openai_gpt_transcribe_profile_projects_context_lists():
+    target = BackendTarget(
+        gateway="openrouter",
+        endpoint="file_upload",
+        provider_slug="openai",
+        profile_id="openrouter.openai-gpt-transcribe",
+    )
+    projection = OPENROUTER_PROFILES["openrouter.openai-gpt-transcribe"].project(
+        target,
+        _resolved_model("openai/gpt-transcribe"),
+        RecognitionContext(
+            background="A coding meeting.",
+            hotwords=(HotwordHint("OpenRouter"), HotwordHint("API")),
+            language_hints=("zh-cn", "en"),
+        ),
+        RecognitionOptions(),
+    )
+
+    assert dict(projection.payload) == {
+        "prompt": "Context: A coding meeting.",
+        "keywords": ["OpenRouter", "API"],
+        "languages": ["zh-cn", "en"],
+    }
 
 
 def test_extract_stream_text_supports_openai_transcript_events():
