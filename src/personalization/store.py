@@ -9,9 +9,12 @@ import re
 import sqlite3
 import time
 import unicodedata
-from difflib import SequenceMatcher
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Iterable, Sequence
+
+from pypinyin import Style, lazy_pinyin
+from rapidfuzz import fuzz
 
 from src.infra import state_db
 
@@ -28,6 +31,26 @@ ALLOWED_PREFERENCE_KINDS = {
 EXACT_REPLACEMENT_KINDS = {"terminology", "spelling", "casing"}
 ALLOWED_PREFERENCE_STATUSES = {"active", "candidate", "superseded"}
 MINIMUM_EDIT_SIMILARITY = 0.5
+_HAN_PATTERN = re.compile(r"[\u3400-\u9fff]")
+_HAN_ONLY_PATTERN = re.compile(r"[\u3400-\u9fff]+")
+_ASCII_KEYWORD_PATTERN = re.compile(r"[a-z0-9_+#.\-\s]+")
+_ASCII_WORD_CHAR_PATTERN = re.compile(r"[a-z0-9_]")
+_PUNCTUATION_TRANSLATION = str.maketrans(
+    {
+        "‘": "'",
+        "’": "'",
+        "‛": "'",
+        "“": '"',
+        "”": '"',
+        "„": '"',
+        "‐": "-",
+        "‑": "-",
+        "‒": "-",
+        "–": "-",
+        "—": "-",
+        "―": "-",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +106,7 @@ class _PreferenceAccumulator:
 
 def normalize_match_text(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value or "").casefold()
+    normalized = normalized.translate(_PUNCTUATION_TRANSLATION)
     return re.sub(r"\s+", " ", normalized).strip()
 
 
@@ -521,6 +545,8 @@ def search_preferences(
     textbox_context: str | None = None,
     *,
     max_results: int = 5,
+    fuzzy_enabled: bool = True,
+    pinyin_enabled: bool = True,
     now: float | None = None,
 ) -> list[RetrievedPreference]:
     normalized_asr = normalize_match_text(asr_text)
@@ -533,11 +559,8 @@ def search_preferences(
             "p.evidence_count, k.keyword, k.normalized_keyword, "
             "k.weight FROM learned_preferences p "
             "JOIN preference_keywords k ON k.preference_id = p.id "
-            "WHERE p.status = 'active' AND ("
-            "instr(?, k.normalized_keyword) > 0 OR "
-            "instr(?, k.normalized_keyword) > 0) "
+            "WHERE p.status = 'active' "
             "ORDER BY p.id, k.normalized_keyword",
-            (normalized_asr, normalized_context),
         ).fetchall()
 
     grouped: dict[int, _PreferenceAccumulator] = {}
@@ -553,16 +576,30 @@ def search_preferences(
             ),
         )
         keyword = str(row["keyword"])
-        normalized_keyword = str(row["normalized_keyword"])
-        asr_hit = _keyword_matches(normalized_keyword, normalized_asr)
-        context_hit = _keyword_matches(normalized_keyword, normalized_context)
-        if not asr_hit and not context_hit:
+        # Re-normalize at read time so punctuation-normalization improvements also
+        # apply to keywords created by older database versions.
+        normalized_keyword = normalize_match_text(keyword)
+        asr_strength = _keyword_match_strength(
+            normalized_keyword,
+            normalized_asr,
+            kind=entry.kind,
+            fuzzy_enabled=fuzzy_enabled,
+            pinyin_enabled=pinyin_enabled,
+        )
+        context_strength = _keyword_match_strength(
+            normalized_keyword,
+            normalized_context,
+            kind=entry.kind,
+            fuzzy_enabled=fuzzy_enabled,
+            pinyin_enabled=False,
+        )
+        if asr_strength <= 0 and context_strength <= 0:
             continue
         entry.matches.append(keyword)
         specificity = min(2.0, len(normalized_keyword) / 8.0)
         entry.score += (
-            (3.0 if asr_hit else 0.0)
-            + (1.25 if context_hit else 0.0)
+            (3.0 * asr_strength)
+            + (1.25 * context_strength)
             + float(row["weight"])
             + specificity
         )
@@ -617,6 +654,115 @@ def _keyword_matches(keyword: str, text: str) -> bool:
             is not None
         )
     return keyword in text
+
+
+def _keyword_match_strength(
+    keyword: str,
+    text: str,
+    *,
+    kind: str,
+    fuzzy_enabled: bool,
+    pinyin_enabled: bool,
+) -> float:
+    if not keyword or not text:
+        return 0.0
+    if _keyword_matches(keyword, text):
+        return 1.0
+    if _separator_flexible_matches(keyword, text):
+        return 0.97
+    if fuzzy_enabled:
+        fuzzy_score = _fuzzy_keyword_score(keyword, text, kind=kind)
+        if fuzzy_score > 0:
+            return 0.70 + (0.30 * fuzzy_score)
+    if (
+        pinyin_enabled
+        and kind in EXACT_REPLACEMENT_KINDS
+        and _pinyin_keyword_matches(keyword, text)
+    ):
+        return 0.88
+    return 0.0
+
+
+def _separator_flexible_matches(keyword: str, text: str) -> bool:
+    """Match ASCII technical phrases across spaces, hyphens, and underscores."""
+    if _ASCII_KEYWORD_PATTERN.fullmatch(keyword) is None:
+        return False
+    parts = [part for part in re.split(r"[\s_-]+", keyword) if part]
+    if len(parts) < 2:
+        return False
+    pattern = r"(?<![a-z0-9_])" + r"[\s_-]*".join(re.escape(part) for part in parts)
+    pattern += r"(?![a-z0-9_])"
+    return re.search(pattern, text) is not None
+
+
+def _fuzzy_keyword_score(keyword: str, text: str, *, kind: str) -> float:
+    threshold = _fuzzy_threshold(keyword, kind=kind)
+    if threshold is None:
+        return 0.0
+    alignment = fuzz.partial_ratio_alignment(keyword, text)
+    if alignment is None or alignment.score < threshold:
+        return 0.0
+    if _ASCII_KEYWORD_PATTERN.fullmatch(keyword) is not None:
+        if alignment.dest_start > 0 and _ASCII_WORD_CHAR_PATTERN.fullmatch(
+            text[alignment.dest_start - 1]
+        ):
+            return 0.0
+        if alignment.dest_end < len(text) and _ASCII_WORD_CHAR_PATTERN.fullmatch(
+            text[alignment.dest_end]
+        ):
+            return 0.0
+    return float(alignment.score) / 100.0
+
+
+def _fuzzy_threshold(keyword: str, *, kind: str) -> float | None:
+    visible_length = sum(char.isalnum() for char in keyword)
+    han_length = len(_HAN_PATTERN.findall(keyword))
+    if visible_length <= 0:
+        return None
+    if _ASCII_KEYWORD_PATTERN.fullmatch(keyword) is not None:
+        if visible_length <= 5:
+            return None
+        if visible_length <= 8:
+            threshold = 94.0
+        elif visible_length <= 12:
+            threshold = 90.0
+        else:
+            threshold = 87.0
+    elif han_length == visible_length:
+        if han_length <= 3:
+            return None
+        if han_length <= 5:
+            threshold = 92.0
+        elif han_length <= 8:
+            threshold = 88.0
+        else:
+            threshold = 85.0
+    else:
+        if visible_length <= 5:
+            return None
+        threshold = 92.0 if visible_length <= 10 else 88.0
+    if kind not in EXACT_REPLACEMENT_KINDS:
+        threshold = min(98.0, threshold + 4.0)
+    return threshold
+
+
+def _pinyin_keyword_matches(keyword: str, text: str) -> bool:
+    """Match sufficiently long Han terminology by exact toneless pronunciation."""
+    if _HAN_ONLY_PATTERN.fullmatch(keyword) is None or len(keyword) < 4:
+        return False
+    keyword_pinyin = tuple(lazy_pinyin(keyword, style=Style.NORMAL, strict=False))
+    for match in _HAN_ONLY_PATTERN.finditer(text):
+        run = match.group(0)
+        if len(run) < len(keyword):
+            continue
+        for start in range(len(run) - len(keyword) + 1):
+            candidate = run[start : start + len(keyword)]
+            if (
+                tuple(lazy_pinyin(candidate, style=Style.NORMAL, strict=False))
+                == keyword_pinyin
+            ):
+                return True
+    return False
 
 
 def record_reflection_run(

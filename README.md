@@ -171,6 +171,8 @@ Launcher behavior: before starting, it terminates any existing running `start_cl
        retry_max_seconds: 3600
      retrieval:
        enabled: true
+       fuzzy_enabled: true
+       pinyin_enabled: true
        max_preferences: 5
        max_prompt_chars: 1600
    ```
@@ -183,7 +185,13 @@ Launcher behavior: before starting, it terminates any existing running `start_cl
    an empty tracked range ends the committed session without recording a deletion.
    Unanchored replacements must remain textually continuous with the last accepted
    version; unrelated content ends the old session instead of updating history.
-   Tracking also expires after two minutes. Exact terminology, spelling, and casing replacements can activate
+   Retrieval keeps exact keyword hits at the highest confidence, then conservatively
+   considers separator variants, length-aware local string similarity, and Chinese
+   homophones of terminology triggers containing at least four Han characters. These
+   local candidate checks do not add a model request; the existing polish request still
+   decides whether a retrieved preference is relevant. Set `fuzzy_enabled` or
+   `pinyin_enabled` to `false` to disable either fallback. Tracking also expires
+   after two minutes. Exact terminology, spelling, and casing replacements can activate
    from one direct edit, while punctuation, formatting, style, and avoidance rules
    require repeated evidence. Model-generated numeric confidence is not used.
    LLM polish also runs a conservative Chinese smart-quotes post-processor by default (`smart_quotes.enabled=true`) to turn abused straight quotes into Chinese quotes while protecting Markdown code, inline code, URLs, paths, HTML, math, frontmatter, and structured text.

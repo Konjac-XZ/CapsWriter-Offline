@@ -15,7 +15,25 @@ from src.polish.providers.base import PolishCompletionResult, PolishUsage
 
 def test_personalization_is_opt_in():
     assert get_retrieval_settings({}).enabled is False
-    assert get_retrieval_settings({"personalization": {"enabled": True}}).enabled
+    settings = get_retrieval_settings({"personalization": {"enabled": True}})
+    assert settings.enabled
+    assert settings.fuzzy_enabled
+    assert settings.pinyin_enabled
+
+    disabled_fallbacks = get_retrieval_settings(
+        {
+            "personalization": {
+                "enabled": True,
+                "retrieval": {
+                    "fuzzy_enabled": False,
+                    "pinyin_enabled": False,
+                },
+            }
+        }
+    )
+    assert disabled_fallbacks.enabled
+    assert not disabled_fallbacks.fuzzy_enabled
+    assert not disabled_fallbacks.pinyin_enabled
 
 
 def test_rendered_preferences_are_bounded_data_before_asr():

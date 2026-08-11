@@ -14,6 +14,8 @@ from .store import RetrievedPreference, search_preferences
 @dataclass(frozen=True, slots=True)
 class RetrievalSettings:
     enabled: bool = False
+    fuzzy_enabled: bool = True
+    pinyin_enabled: bool = True
     max_preferences: int = 5
     max_prompt_chars: int = 1600
 
@@ -30,6 +32,8 @@ def get_retrieval_settings(cfg: Mapping[str, object]) -> RetrievalSettings:
     return RetrievalSettings(
         enabled=bool(personalization_config.get("enabled", False))
         and bool(retrieval_config.get("enabled", True)),
+        fuzzy_enabled=bool(retrieval_config.get("fuzzy_enabled", True)),
+        pinyin_enabled=bool(retrieval_config.get("pinyin_enabled", True)),
         max_preferences=_bounded_int(
             retrieval_config.get("max_preferences"), 5, minimum=1, maximum=20
         ),
@@ -67,6 +71,8 @@ async def retrieve_preference_message(
         asr_text,
         textbox_context,
         max_results=settings.max_preferences,
+        fuzzy_enabled=settings.fuzzy_enabled,
+        pinyin_enabled=settings.pinyin_enabled,
     )
     return render_preference_message(preferences, settings.max_prompt_chars)
 

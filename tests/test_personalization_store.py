@@ -149,6 +149,65 @@ def test_manual_exact_preference_uses_avoid_values_when_keywords_are_empty():
     assert item["keywords"] == ["DNS mask", "DNSMask"]
 
 
+def test_exact_preference_retrieval_accepts_separator_and_typo_variants():
+    create_learned_preference(
+        kind="terminology",
+        preferred_value="TypeScript",
+        avoid_values=("Type Script",),
+        keywords=(),
+        status="active",
+    )
+
+    separator_match = search_preferences(
+        "项目使用 Type-Script 编写", fuzzy_enabled=False
+    )
+    typo_match = search_preferences("项目使用 Type Scrip 编写")
+
+    assert [item.preferred_value for item in separator_match] == ["TypeScript"]
+    assert [item.preferred_value for item in typo_match] == ["TypeScript"]
+    assert search_preferences("项目使用 Type Scrip 编写", fuzzy_enabled=False) == []
+
+
+def test_short_ascii_trigger_remains_boundary_exact():
+    create_learned_preference(
+        kind="casing",
+        preferred_value="C",
+        avoid_values=("c",),
+        keywords=(),
+        status="active",
+    )
+
+    assert search_preferences("请运行 cat 命令") == []
+    assert search_preferences("请使用 c 编写")
+
+
+def test_long_chinese_terminology_can_match_homophone_asr_variant():
+    create_learned_preference(
+        kind="terminology",
+        preferred_value="贝叶斯网络",
+        avoid_values=("倍业思网络",),
+        keywords=(),
+        status="active",
+    )
+
+    matches = search_preferences("这里使用背夜思网络进行推断")
+
+    assert [item.preferred_value for item in matches] == ["贝叶斯网络"]
+    assert search_preferences("这里使用背夜思网络进行推断", pinyin_enabled=False) == []
+
+
+def test_broad_preference_does_not_fuzzy_match_short_chinese_trigger():
+    create_learned_preference(
+        kind="formatting",
+        preferred_value="使用技术文档格式",
+        avoid_values=(),
+        keywords=("技术文挡",),
+        status="active",
+    )
+
+    assert search_preferences("请整理这份技术文档") == []
+
+
 def test_manual_preference_splits_embedded_line_breaks():
     create_learned_preference(
         kind="formatting",
