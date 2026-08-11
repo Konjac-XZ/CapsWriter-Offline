@@ -10,11 +10,14 @@ from typing import Any, Dict, Tuple
 import httpx
 
 from src.infra.cosmic import console
+from src.provider.domain import TranscriptionRequest
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_float as ps_get_float,
     get_str as ps_get_str,
 )
+from src.transcribe.bytedance.request_extensions import merge_projection_delta
+from src.transcribe.contracts import PreparedRequestExtensions
 
 _DEFAULT_URL = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash"
 _DEFAULT_RESOURCE_ID = "volc.bigasr.auc_turbo"
@@ -119,6 +122,7 @@ def build_request_body(
     payload_mime: str,
     *,
     request_id: str,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> dict[str, Any]:
     if not audio:
         raise ValueError("ByteDance non-streaming ASR audio payload is empty")
@@ -147,11 +151,16 @@ def build_request_body(
         "enable_ddc": ps_get_bool("enable_ddc", default=False),
         "show_utterances": ps_get_bool("show_utterances", default=True),
     }
-    return {
+    body = {
         "user": {"uid": request_id},
         "audio": audio_settings,
         "request": request,
     }
+    return merge_projection_delta(
+        body,
+        extensions,
+        profile_id="bytedance.nonstream",
+    )
 
 
 def extract_transcript(payload: Any) -> str:
@@ -237,9 +246,15 @@ async def _transcribe_once(
     client: httpx.AsyncClient,
     audio: bytes,
     payload_mime: str,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> tuple[str, int, float, float, dict[str, Any]]:
     request_id = str(uuid.uuid4())
-    body = build_request_body(audio, payload_mime, request_id=request_id)
+    body = build_request_body(
+        audio,
+        payload_mime,
+        request_id=request_id,
+        extensions=extensions,
+    )
     t_submit = time.time()
     response = await client.post(
         get_url(),
@@ -278,6 +293,8 @@ async def transcribe_with_retries(
     record_stop: float,
     max_retries: int,
     base_delay: float,
+    *,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> Tuple[str, int, float, float, Dict[str, Any]]:
     del task_id, time_start, record_stop
     now = time.time()
@@ -299,7 +316,12 @@ async def transcribe_with_retries(
     payload_buf.seek(0)
     audio = payload_buf.read()
     try:
-        build_request_body(audio, payload_mime, request_id="validation")
+        build_request_body(
+            audio,
+            payload_mime,
+            request_id="validation",
+            extensions=extensions,
+        )
     except ValueError as exc:
         return (
             "",
@@ -318,7 +340,12 @@ async def transcribe_with_retries(
     async with httpx.AsyncClient(http2=True, timeout=timeout) as client:
         for attempt in range(attempts):
             try:
-                return await _transcribe_once(client, audio, payload_mime)
+                return await _transcribe_once(
+                    client,
+                    audio,
+                    payload_mime,
+                    extensions,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -352,4 +379,21 @@ async def transcribe_with_retries(
                 else None
             ),
         },
+    )
+
+
+async def transcribe_prepared_request(
+    request: TranscriptionRequest,
+) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    """Typed transport entry point for ``ByteDanceProvider`` migration."""
+
+    return await transcribe_with_retries(
+        request.payload_buf,
+        request.payload_mime,
+        request.task_id,
+        request.time_start,
+        request.record_stop,
+        request.max_retries,
+        request.base_delay,
+        extensions=request.extensions,
     )

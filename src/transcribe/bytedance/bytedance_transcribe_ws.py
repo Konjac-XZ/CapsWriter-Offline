@@ -12,11 +12,14 @@ import numpy as np
 import websockets
 
 from src.infra.cosmic import Cosmic
+from src.provider.domain import StreamingTranscriptionRequest
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_int as ps_get_int,
     get_str as ps_get_str,
 )
+from src.transcribe.bytedance.request_extensions import merge_projection_delta
+from src.transcribe.contracts import PreparedRequestExtensions
 from src.transcribe.streaming import StreamingTranscriptionSession
 
 _DEFAULT_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
@@ -230,7 +233,11 @@ def extract_transcript(payload: Any) -> str:
     return ""
 
 
-def build_request_payload(*, audio_format: str = "pcm") -> dict[str, Any]:
+def build_request_payload(
+    *,
+    audio_format: str = "pcm",
+    extensions: PreparedRequestExtensions | None = None,
+) -> dict[str, Any]:
     request: dict[str, Any] = {
         "model_name": "bigmodel",
         "enable_itn": ps_get_bool("enable_itn", default=True),
@@ -254,11 +261,16 @@ def build_request_payload(*, audio_format: str = "pcm") -> dict[str, Any]:
     }
     if language:
         audio["language"] = language
-    return {
+    payload = {
         "user": {"uid": str(uuid.uuid4())},
         "audio": audio,
         "request": request,
     }
+    return merge_projection_delta(
+        payload,
+        extensions,
+        profile_id="bytedance.streaming",
+    )
 
 
 def downmix_resample_to_pcm16(audio_chunk: np.ndarray) -> bytes:
@@ -293,7 +305,13 @@ async def _receive_responses(
 
 
 class ByteDanceStreamingSession(StreamingTranscriptionSession):
-    def __init__(self, task_id: str, time_start: float) -> None:
+    def __init__(
+        self,
+        task_id: str,
+        time_start: float,
+        *,
+        extensions: PreparedRequestExtensions | None = None,
+    ) -> None:
         self.task_id = task_id
         self.time_start = time_start
         self.record_stop = time_start
@@ -310,6 +328,7 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
         self._emitted_deltas = False
         self._closed = False
         self._log_id: str | None = None
+        self._extensions = extensions
 
     async def start(self) -> None:
         if self._websocket is not None:
@@ -325,7 +344,9 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
         response_headers = getattr(self._websocket, "response_headers", {})
         self._log_id = response_headers.get("X-Tt-Logid") if response_headers else None
         self.t_submit = time.time()
-        await self._websocket.send(build_full_request(build_request_payload()))
+        await self._websocket.send(
+            build_full_request(build_request_payload(extensions=self._extensions))
+        )
         self._receiver = asyncio.create_task(
             _receive_responses(self._websocket, self._handle_text),
             name=f"bytedance_stream_recv:{self.task_id}",
@@ -432,3 +453,15 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
             "emitted_deltas": self._emitted_deltas,
             "error": error,
         }
+
+
+def create_prepared_streaming_session(
+    request: StreamingTranscriptionRequest,
+) -> ByteDanceStreamingSession:
+    """Typed session factory for ``ByteDanceProvider`` migration."""
+
+    return ByteDanceStreamingSession(
+        request.task_id,
+        request.time_start,
+        extensions=request.extensions,
+    )
