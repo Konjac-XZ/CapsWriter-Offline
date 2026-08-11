@@ -14,7 +14,6 @@ from src.infra.cosmic import Cosmic
 from src.infra.response_parse import extract_text_from_body
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
-    get_prompt as ps_get_prompt,
     get_str as ps_get_str,
 )
 
@@ -88,13 +87,6 @@ def get_language() -> str:
     return normalized if normalized in {"auto", "zh", "en"} else "auto"
 
 
-def should_send_prompt() -> bool:
-    raw = (
-        ps_get_str("send_prompt", env="XIAOMI_SEND_PROMPT", default="false") or "false"
-    )
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
 def build_headers(api_key: str, *, stream: bool = False) -> dict[str, str]:
     headers = {
         "Accept": "text/event-stream" if stream else "application/json",
@@ -161,17 +153,6 @@ def build_request_body(
             },
         }
     ]
-
-    if should_send_prompt():
-        prompt_text = ps_get_prompt().strip()
-        if prompt_text:
-            content.insert(
-                0,
-                {
-                    "type": "text",
-                    "text": prompt_text,
-                },
-            )
 
     body: dict[str, Any] = {
         "model": get_model(),
