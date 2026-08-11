@@ -11,6 +11,20 @@ from src.provider.domain import (
     TranscriptionRequest,
 )
 from src.provider.provider_settings import get_str
+from src.transcribe.backend_profiles import register_backend_profile
+from src.transcribe.contracts import (
+    BackendProjection,
+    BackendTarget,
+    ExecutionPlan,
+    FeatureSupport,
+    HotwordHint,
+    MappingKind,
+    ProjectionReport,
+    RecognitionContext,
+    RecognitionOptions,
+    SupportStatus,
+    TranscriptionCapabilities,
+)
 from src.transcribe.providers import TranscriptionProvider, make_provider
 
 
@@ -46,6 +60,50 @@ class _Adapter(TranscriptionProvider):
         return "text", 200, 1.0, 2.0, {"transport": "fake"}
 
 
+class _PromptProfile:
+    def capabilities(
+        self,
+        target: BackendTarget,
+        model: ResolvedModel,
+    ) -> TranscriptionCapabilities:
+        del target, model
+        return TranscriptionCapabilities(
+            hotwords=FeatureSupport(SupportStatus.GUARANTEED, MappingKind.NATIVE)
+        )
+
+    def project(
+        self,
+        target: BackendTarget,
+        model: ResolvedModel,
+        context: RecognitionContext,
+        options: RecognitionOptions,
+    ) -> BackendProjection:
+        del model, options
+        values = [hint.text for hint in context.hotwords]
+        return BackendProjection(
+            target=target,
+            payload={"hotwords": values},
+            report=ProjectionReport(encoded=("hotwords",)),
+        )
+
+
+class _PreparedAdapter(_Adapter):
+    received_request: TranscriptionRequest | None = None
+
+    def resolve_execution_plan(self, model: ResolvedModel) -> ExecutionPlan:
+        del model
+        return ExecutionPlan.single(
+            adapter_type=self.name(),
+            endpoint="file_upload",
+            provider_slug="prepared-test",
+            profile_id="prepared-test",
+        )
+
+    async def _transcribe_request_tuple(self, request: TranscriptionRequest):
+        self.received_request = request
+        return "text", 200, 1.0, 2.0, {}
+
+
 def test_unified_request_binds_settings_and_normalizes_result_metadata():
     model = _resolved()
     request = TranscriptionRequest(
@@ -75,3 +133,29 @@ def test_unified_request_binds_settings_and_normalizes_result_metadata():
 def test_unknown_adapter_is_an_explicit_error():
     with pytest.raises(ValueError, match="Unknown transcription provider adapter"):
         make_provider("not-a-provider")
+
+
+def test_request_is_projected_once_before_the_transport_receives_it():
+    register_backend_profile("prepared-test", _PromptProfile())
+    adapter = _PreparedAdapter()
+    request = TranscriptionRequest(
+        payload_buf=io.BytesIO(b"audio"),
+        payload_mime="audio/wav",
+        task_id="task",
+        time_start=0.0,
+        record_stop=1.0,
+        max_retries=1,
+        base_delay=0.0,
+        model=_resolved(),
+        context=RecognitionContext(hotwords=(HotwordHint("CapsWriter"),)),
+    )
+
+    asyncio.run(adapter.transcribe_request(request))
+
+    prepared = adapter.received_request
+    assert prepared is not None
+    assert prepared.execution_plan is not None
+    assert prepared.extensions.guarantee is SupportStatus.GUARANTEED
+    assert dict(prepared.extensions.backend_projections[0].payload) == {
+        "hotwords": ["CapsWriter"]
+    }

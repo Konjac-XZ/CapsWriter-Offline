@@ -2,6 +2,7 @@ import io
 from typing import Any, Dict, Tuple
 
 from src.provider.domain import ResolvedModel, TranscriptionRequest
+from src.transcribe.contracts import RecognitionContext, RecognitionOptions
 from src.transcribe.openai.openai_transcribe_http import (
     is_incremental_results_enabled as _get_incremental_results_flag,
 )
@@ -41,6 +42,8 @@ async def transcribe_audio(
     record_stop: float,
     max_retries: int,
     base_delay: float,
+    context: RecognitionContext | None = None,
+    options: RecognitionOptions | None = None,
     request_context: Any = None,
     resolved_model: ResolvedModel | None = None,
 ) -> Tuple[str, int, float, float, Dict[str, Any]]:
@@ -65,8 +68,10 @@ async def transcribe_audio(
         record_stop=record_stop,
         max_retries=max_retries,
         base_delay=base_delay,
-        request_context=request_context,
         model=resolved_model,
+        context=context or RecognitionContext(),
+        options=options or RecognitionOptions(),
+        request_context=request_context,
     )
     result = await provider.transcribe_request(request)
     return (

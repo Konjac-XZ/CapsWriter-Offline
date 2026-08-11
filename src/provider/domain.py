@@ -9,6 +9,13 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
+from src.transcribe.contracts import (
+    ExecutionPlan,
+    PreparedRequestExtensions,
+    RecognitionContext,
+    RecognitionOptions,
+)
+
 
 class InputMode(StrEnum):
     """How audio reaches the transcription service."""
@@ -120,7 +127,65 @@ class TranscriptionRequest:
     max_retries: int
     base_delay: float
     model: ResolvedModel
+    context: RecognitionContext = field(default_factory=RecognitionContext)
+    options: RecognitionOptions = field(default_factory=RecognitionOptions)
+    execution_plan: ExecutionPlan | None = None
+    extensions: PreparedRequestExtensions = field(
+        default_factory=PreparedRequestExtensions.empty
+    )
+    # Transitional bridge for providers that have not migrated from the
+    # PolishRequestContext-shaped payload yet. Remove after every adapter reads
+    # ``context`` and ``options`` instead.
     request_context: Any = None
+
+    def with_prepared_extensions(
+        self,
+        plan: ExecutionPlan,
+        extensions: PreparedRequestExtensions,
+    ) -> TranscriptionRequest:
+        return TranscriptionRequest(
+            payload_buf=self.payload_buf,
+            payload_mime=self.payload_mime,
+            task_id=self.task_id,
+            time_start=self.time_start,
+            record_stop=self.record_stop,
+            max_retries=self.max_retries,
+            base_delay=self.base_delay,
+            model=self.model,
+            context=self.context,
+            options=self.options,
+            execution_plan=plan,
+            extensions=extensions,
+            request_context=self.request_context,
+        )
+
+
+@dataclass(frozen=True)
+class StreamingTranscriptionRequest:
+    task_id: str
+    time_start: float
+    model: ResolvedModel
+    context: RecognitionContext = field(default_factory=RecognitionContext)
+    options: RecognitionOptions = field(default_factory=RecognitionOptions)
+    execution_plan: ExecutionPlan | None = None
+    extensions: PreparedRequestExtensions = field(
+        default_factory=PreparedRequestExtensions.empty
+    )
+
+    def with_prepared_extensions(
+        self,
+        plan: ExecutionPlan,
+        extensions: PreparedRequestExtensions,
+    ) -> StreamingTranscriptionRequest:
+        return StreamingTranscriptionRequest(
+            task_id=self.task_id,
+            time_start=self.time_start,
+            model=self.model,
+            context=self.context,
+            options=self.options,
+            execution_plan=plan,
+            extensions=extensions,
+        )
 
 
 @dataclass(frozen=True)

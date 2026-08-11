@@ -8,8 +8,19 @@ from typing import Any, Dict, Tuple, Type
 from src.provider.domain import (
     InputMode,
     ResolvedModel,
+    StreamingTranscriptionRequest,
     TranscriptionRequest,
     TranscriptionResult,
+)
+from src.transcribe.backend_profiles import get_backend_profile
+from src.transcribe.contracts import (
+    ExecutionPlan,
+    PreparedRequestExtensions,
+    RecognitionContext,
+    RecognitionOptions,
+    RouteDeterminism,
+    SupportStatus,
+    TranscriptionCapabilities,
 )
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
@@ -66,6 +77,68 @@ class TranscriptionProvider(ABC):
             modes.add(InputMode.LIVE_AUDIO)
         return frozenset(modes)
 
+    def resolve_execution_plan(self, model: ResolvedModel) -> ExecutionPlan:
+        """Resolve the concrete backend profile for one immutable model."""
+        return ExecutionPlan.single(
+            adapter_type=self.name(),
+            endpoint=model.input_mode.value,
+            provider_slug=self.name(),
+            profile_id=self.name(),
+        )
+
+    def capabilities(
+        self,
+        model: ResolvedModel,
+        plan: ExecutionPlan | None = None,
+    ) -> TranscriptionCapabilities:
+        """Describe semantic controls supported by the resolved execution."""
+        resolved_plan = plan or self.resolve_execution_plan(model)
+        if len(resolved_plan.targets) != 1:
+            # Routers must aggregate target-specific capabilities explicitly;
+            # treating a union as guaranteed would overstate support.
+            return TranscriptionCapabilities.none()
+        target = resolved_plan.targets[0]
+        return get_backend_profile(target.profile_id).capabilities(target, model)
+
+    def prepare_request_extensions(
+        self,
+        model: ResolvedModel,
+        context: RecognitionContext,
+        options: RecognitionOptions,
+        plan: ExecutionPlan | None = None,
+    ) -> PreparedRequestExtensions:
+        """Project provider-neutral semantics into backend-specific fields."""
+        resolved_plan = plan or self.resolve_execution_plan(model)
+        projections = tuple(
+            get_backend_profile(target.profile_id).project(
+                target,
+                model,
+                context,
+                options,
+            )
+            for target in resolved_plan.targets
+        )
+        has_encoded = any(projection.report.encoded for projection in projections)
+        has_unsupported = any(
+            projection.report.unsupported for projection in projections
+        )
+        if resolved_plan.unknown_target_possible:
+            guarantee = SupportStatus.UNKNOWN
+        elif resolved_plan.determinism is not RouteDeterminism.PINNED:
+            guarantee = (
+                SupportStatus.CONDITIONAL if has_encoded else SupportStatus.UNSUPPORTED
+            )
+        elif has_unsupported:
+            guarantee = (
+                SupportStatus.CONDITIONAL if has_encoded else SupportStatus.UNSUPPORTED
+            )
+        else:
+            guarantee = SupportStatus.GUARANTEED
+        return PreparedRequestExtensions(
+            backend_projections=projections,
+            guarantee=guarantee,
+        )
+
     def build_request_dump_body(self, request: TranscriptionRequest) -> Any | None:
         """Return a transport-specific JSON body, or use the shared logical body."""
         return None
@@ -82,12 +155,21 @@ class TranscriptionProvider(ABC):
             raise ValueError(
                 f"Model {request.model.ref.key} does not support file upload"
             )
+        plan = self.resolve_execution_plan(request.model)
+        extensions = self.prepare_request_extensions(
+            request.model,
+            request.context,
+            request.options,
+            plan,
+        )
+        prepared_request = request.with_prepared_extensions(plan, extensions)
         with use_resolved_model(request.model):
             if should_dump_request_json():
                 dump_transcription_request(
-                    request, self.build_request_dump_body(request)
+                    prepared_request,
+                    self.build_request_dump_body(prepared_request),
                 )
-            raw = await self._transcribe_request_tuple(request)
+            raw = await self._transcribe_request_tuple(prepared_request)
         text, status, submitted, completed, metadata = raw
         return TranscriptionResult(
             text, status, submitted, completed, metadata
@@ -107,17 +189,45 @@ class TranscriptionProvider(ABC):
         )
 
     def create_bound_streaming_session(
-        self, model: ResolvedModel, task_id: str, time_start: float
+        self,
+        model: ResolvedModel,
+        task_id: str,
+        time_start: float,
+        *,
+        context: RecognitionContext | None = None,
+        options: RecognitionOptions | None = None,
     ) -> StreamingTranscriptionSession:
         if model.input_mode is not InputMode.LIVE_AUDIO:
             raise ValueError(f"Model {model.ref.key} is not in live-audio mode")
         if InputMode.LIVE_AUDIO not in self.supported_input_modes():
             raise ValueError(f"Adapter {self.name()} does not support live audio")
+        request = StreamingTranscriptionRequest(
+            task_id=task_id,
+            time_start=time_start,
+            model=model,
+            context=context or RecognitionContext(),
+            options=options or RecognitionOptions(),
+        )
+        plan = self.resolve_execution_plan(model)
+        extensions = self.prepare_request_extensions(
+            model,
+            request.context,
+            request.options,
+            plan,
+        )
+        prepared_request = request.with_prepared_extensions(plan, extensions)
         with use_resolved_model(model):
             if should_dump_request_json():
                 dump_streaming_session_request(model, task_id)
-            session = self.create_streaming_session(task_id, time_start)
+            session = self.create_prepared_streaming_session(prepared_request)
         return BoundStreamingTranscriptionSession(session, model)
+
+    def create_prepared_streaming_session(
+        self,
+        request: StreamingTranscriptionRequest,
+    ) -> StreamingTranscriptionSession:
+        """Compatibility bridge for sessions awaiting the typed request API."""
+        return self.create_streaming_session(request.task_id, request.time_start)
 
 
 class OpenAIProvider(TranscriptionProvider):
