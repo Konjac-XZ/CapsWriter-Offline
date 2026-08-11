@@ -1,6 +1,7 @@
 """Qwen Audio Legacy provider settings and request construction."""
 
 import os
+from collections.abc import Mapping
 from typing import Any, Dict, List
 
 import httpx
@@ -345,7 +346,15 @@ def get_enable_lid() -> bool:
     return ps_get_bool("enable_lid", env="DASHSCOPE_ENABLE_LID", default=False)
 
 
-def build_asr_options() -> Dict[str, Any]:
+def build_asr_options(
+    projection: Mapping[str, Any] | None = None,
+) -> Dict[str, Any]:
+    if projection is not None:
+        projected = projection.get("asr_options")
+        result = dict(projected) if isinstance(projected, Mapping) else {}
+        if get_enable_lid():
+            result.setdefault("enable_lid", True)
+        return result
     asr_options: Dict[str, Any] = {}
     language = get_language()
     if language:
@@ -358,12 +367,22 @@ def build_asr_options() -> Dict[str, Any]:
 
 
 def build_messages(
-    audio_payload: str, audio_format: str | None = None
+    audio_payload: str,
+    audio_format: str | None = None,
+    projection: Mapping[str, Any] | None = None,
 ) -> List[Dict[str, Any]]:
-    messages: List[Dict[str, Any]] = []
-    context = get_context_text()
-    if context:
-        messages.append({"role": "system", "content": [{"text": context}]})
+    if projection is None:
+        messages: List[Dict[str, Any]] = []
+        context = get_context_text()
+        if context:
+            messages.append({"role": "system", "content": [{"text": context}]})
+    else:
+        raw_messages = projection.get("messages")
+        messages = (
+            [dict(message) for message in raw_messages if isinstance(message, Mapping)]
+            if isinstance(raw_messages, (list, tuple))
+            else []
+        )
     if audio_format is None:
         audio_content: Any = audio_payload
     else:
@@ -397,10 +416,14 @@ def ext_for_mime(mime: str) -> str:
     return fmt if fmt else "wav"
 
 
-def build_request_body(audio_payload: str, audio_format: str) -> Dict[str, Any]:
+def build_request_body(
+    audio_payload: str,
+    audio_format: str,
+    projection: Mapping[str, Any] | None = None,
+) -> Dict[str, Any]:
     body: Dict[str, Any] = {
         "model": get_model(),
-        "messages": build_messages(audio_payload, audio_format),
+        "messages": build_messages(audio_payload, audio_format, projection),
     }
 
     body["result_format"] = get_result_format() or "message"
@@ -409,7 +432,7 @@ def build_request_body(audio_payload: str, audio_format: str) -> Dict[str, Any]:
     if response_format:
         body["response_format"] = response_format
 
-    asr_options = build_asr_options()
+    asr_options = build_asr_options(projection)
     if asr_options:
         body["asr_options"] = asr_options
 

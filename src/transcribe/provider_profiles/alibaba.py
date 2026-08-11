@@ -1,0 +1,618 @@
+"""Alibaba Cloud ASR capability profiles and semantic projections."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from src.provider.domain import InputMode, ResolvedModel
+from src.transcribe.backend_profiles import BackendProfile
+from src.transcribe.contracts import (
+    BackendProjection,
+    BackendTarget,
+    FeatureSupport,
+    HintStrength,
+    MappingKind,
+    ProjectionReport,
+    RecognitionContext,
+    RecognitionOptions,
+    SupportStatus,
+    TextContextKind,
+    TimestampGranularity,
+    TranscriptionCapabilities,
+)
+
+
+_MAX_CONTEXT_MESSAGES_PER_ROLE = 5
+_MAX_CONTEXT_CHARS_PER_ROUND = 400
+_MAX_VOCABULARY = 2000
+_MAX_SUPER_HOTWORDS = 50
+_LEGACY_CONTEXT_MAX_CHARS = 12000
+
+
+def _support(
+    status: SupportStatus,
+    mapping: MappingKind,
+    **constraints: Any,
+) -> FeatureSupport:
+    return FeatureSupport(status=status, mapping=mapping, constraints=constraints)
+
+
+def _unsupported_requested_options(options: RecognitionOptions) -> list[str]:
+    unsupported: list[str] = []
+    if options.punctuation is False:
+        unsupported.append("options.punctuation")
+    if options.disfluency_removal:
+        unsupported.append("options.disfluency_removal")
+    if options.diarization:
+        unsupported.append("options.diarization")
+    if options.audio_events:
+        unsupported.append("options.audio_events")
+    return unsupported
+
+
+def _text_message(role: str, text: str) -> dict[str, Any]:
+    content_type = "text" if role == "assistant" else "input_text"
+    return {
+        "role": role,
+        "content": [{"type": content_type, "text": text}],
+    }
+
+
+def _context_role(kind: TextContextKind) -> str:
+    if kind is TextContextKind.PRIOR_ASSISTANT_REPLY:
+        return "assistant"
+    return "user"
+
+
+def _project_qwen3_context(
+    context: RecognitionContext,
+) -> tuple[list[dict[str, Any]], bool, bool, bool]:
+    """Project neutral context to Qwen Audio 3's ordered message format."""
+    entries: list[tuple[str, str]] = []
+    if context.background:
+        entries.append(("user", context.background))
+    entries.extend((_context_role(item.kind), item.text) for item in context.text_items)
+
+    selected_indices: set[int] = set()
+    truncated = False
+    for role in ("user", "assistant"):
+        role_indices = [
+            index
+            for index, (entry_role, _text) in enumerate(entries)
+            if entry_role == role
+        ]
+        if len(role_indices) > _MAX_CONTEXT_MESSAGES_PER_ROLE:
+            truncated = True
+        if role == "user" and context.background and role_indices:
+            selected_indices.add(role_indices[0])
+            remaining = _MAX_CONTEXT_MESSAGES_PER_ROLE - 1
+            selected_indices.update(role_indices[1:][-remaining:])
+        else:
+            selected_indices.update(role_indices[-_MAX_CONTEXT_MESSAGES_PER_ROLE:])
+
+    messages: list[dict[str, Any]] = []
+    background_encoded = False
+    text_context_encoded = False
+    latest_user_chars = 0
+    have_user = False
+    for index, (role, raw_text) in enumerate(entries):
+        if index not in selected_indices:
+            continue
+        text = raw_text.replace("\x00", "").strip()
+        if not text:
+            continue
+        if role == "assistant" and not have_user:
+            truncated = True
+            continue
+        if role == "user":
+            have_user = True
+            limit = _MAX_CONTEXT_CHARS_PER_ROUND
+            latest_user_chars = min(len(text), limit)
+        else:
+            limit = max(0, _MAX_CONTEXT_CHARS_PER_ROUND - latest_user_chars)
+        if limit <= 0:
+            truncated = True
+            continue
+        if len(text) > limit:
+            text = text[:limit].rstrip()
+            truncated = True
+        if text:
+            messages.append(_text_message(role, text))
+            if context.background and index == 0:
+                background_encoded = True
+            else:
+                text_context_encoded = True
+    return messages, truncated, background_encoded, text_context_encoded
+
+
+def _normalize_hotword(text: str) -> str:
+    value = str(text or "").strip()
+    if (
+        len(value) >= 4
+        and value.startswith("\\`")
+        and (value.endswith("`\\") or value.endswith("\\`"))
+    ):
+        return value[2:-2].strip()
+    if len(value) >= 2 and value.startswith("`") and value.endswith("`"):
+        return value[1:-1].strip()
+    return value
+
+
+def _valid_hotword(text: str) -> bool:
+    if not text:
+        return False
+    if any(ord(char) > 127 for char in text):
+        return len(text) <= 15
+    return len(text.split()) <= 7
+
+
+def _setting_vocabulary(settings: Mapping[str, Any]) -> dict[str, int]:
+    value = settings.get("vocabulary")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except Exception:
+            return {}
+    if not isinstance(value, Mapping):
+        return {}
+    result: dict[str, int] = {}
+    for raw_word, raw_weight in value.items():
+        word = _normalize_hotword(str(raw_word))
+        try:
+            weight = int(raw_weight)
+        except (TypeError, ValueError):
+            continue
+        if _valid_hotword(word) and (1 <= weight <= 5 or weight == 50):
+            result[word] = weight
+    return result
+
+
+def _project_vocabulary(
+    context: RecognitionContext,
+    settings: Mapping[str, Any],
+) -> tuple[dict[str, int], bool]:
+    vocabulary: dict[str, int] = {}
+    truncated = False
+    super_count = 0
+    weights = {
+        HintStrength.NORMAL: 3,
+        HintStrength.HIGH: 5,
+        HintStrength.CRITICAL: 50,
+    }
+    for hint in context.hotwords:
+        word = _normalize_hotword(hint.text)
+        if not _valid_hotword(word):
+            truncated = True
+            continue
+        weight = weights[hint.strength]
+        if weight == 50:
+            if super_count >= _MAX_SUPER_HOTWORDS:
+                weight = 5
+                truncated = True
+            else:
+                super_count += 1
+        vocabulary[word] = weight
+
+    # Explicit provider values keep their historical precedence over the live lexicon.
+    for word, weight in _setting_vocabulary(settings).items():
+        vocabulary[word] = weight
+
+    if len(vocabulary) > _MAX_VOCABULARY:
+        vocabulary = dict(list(vocabulary.items())[:_MAX_VOCABULARY])
+        truncated = True
+    return vocabulary, truncated
+
+
+def _parse_language_hints(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return ()
+        try:
+            value = json.loads(stripped)
+        except Exception:
+            value = [part.strip() for part in stripped.split(",")]
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(
+        dict.fromkeys(str(item).strip().lower() for item in value if str(item).strip())
+    )
+
+
+def _configured_languages(model: ResolvedModel) -> tuple[str, ...]:
+    languages = _parse_language_hints(model.settings.get("language_hints"))
+    if languages:
+        return languages
+    language = str(model.settings.get("language") or "").strip().lower()
+    return (language,) if language else ()
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "0", "false", "no", "off"}
+    return bool(value)
+
+
+def _as_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass(frozen=True, slots=True)
+class QwenAudio3Profile:
+    def capabilities(
+        self,
+        target: BackendTarget,
+        model: ResolvedModel,
+    ) -> TranscriptionCapabilities:
+        del target
+        common_constraints = {
+            "max_messages_per_role": _MAX_CONTEXT_MESSAGES_PER_ROLE,
+            "max_chars_per_round": _MAX_CONTEXT_CHARS_PER_ROUND,
+        }
+        output_options: dict[str, FeatureSupport] = {
+            "punctuation": _support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+                fixed=True,
+            ),
+            "timestamps": _support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+                granularity="word",
+                fixed=True,
+            ),
+            "text_normalization": FeatureSupport(),
+            "disfluency_removal": FeatureSupport(),
+            "diarization": FeatureSupport(),
+            "audio_events": FeatureSupport(),
+        }
+        if model.input_mode is InputMode.LIVE_AUDIO:
+            output_options["endpointing"] = _support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+                silence_ms=(200, 6000),
+                sensitivity=(-1.0, 1.0),
+                semantic=True,
+            )
+        return TranscriptionCapabilities(
+            background=_support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+                **common_constraints,
+            ),
+            text_context=_support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+                **common_constraints,
+            ),
+            hotwords=_support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+                max_items=_MAX_VOCABULARY,
+                max_super_hotwords=_MAX_SUPER_HOTWORDS,
+                weights=(1, 2, 3, 4, 5, 50),
+            ),
+            language_hints=_support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+                max_items=4,
+            ),
+            output_options=output_options,
+            dynamic_context_update=model.input_mode is InputMode.LIVE_AUDIO,
+        )
+
+    def project(
+        self,
+        target: BackendTarget,
+        model: ResolvedModel,
+        context: RecognitionContext,
+        options: RecognitionOptions,
+    ) -> BackendProjection:
+        encoded: list[str] = []
+        truncated: list[str] = []
+        unsupported = _unsupported_requested_options(options)
+        parameters: dict[str, Any] = {}
+        input_payload: dict[str, Any] = {}
+
+        (
+            messages,
+            context_truncated,
+            background_encoded,
+            text_context_encoded,
+        ) = _project_qwen3_context(context)
+        if messages:
+            input_payload["context"] = messages
+            if background_encoded:
+                encoded.append("background")
+            if text_context_encoded:
+                encoded.append("text_context")
+        if context_truncated:
+            truncated.append("text_context")
+
+        vocabulary, vocabulary_truncated = _project_vocabulary(context, model.settings)
+        if vocabulary:
+            parameters["vocabulary"] = vocabulary
+            if context.hotwords:
+                encoded.append("hotwords")
+        else:
+            vocabulary_id = str(model.settings.get("vocabulary_id") or "").strip()
+            if vocabulary_id:
+                parameters["vocabulary_id"] = vocabulary_id
+        if vocabulary_truncated:
+            truncated.append("hotwords")
+
+        languages = context.language_hints or _configured_languages(model)
+        if languages:
+            parameters["language_hints"] = list(languages[:4])
+            if context.language_hints:
+                encoded.append("language_hints")
+            if len(languages) > 4:
+                truncated.append("language_hints")
+
+        if model.input_mode is InputMode.LIVE_AUDIO:
+            parameters.update(
+                {
+                    "semantic_punctuation_enabled": _as_bool(
+                        model.settings.get("semantic_punctuation_enabled"), False
+                    ),
+                    "max_sentence_silence": max(
+                        200,
+                        min(
+                            6000,
+                            _as_int(model.settings.get("max_sentence_silence"), 1300),
+                        ),
+                    ),
+                    "multi_threshold_mode_enabled": _as_bool(
+                        model.settings.get("multi_threshold_mode_enabled"), False
+                    ),
+                    "heartbeat": _as_bool(model.settings.get("heartbeat"), False),
+                }
+            )
+            endpointing = options.endpointing
+            if endpointing is not None:
+                if endpointing.enabled is False:
+                    unsupported.append("options.endpointing.enabled")
+                if endpointing.semantic is not None:
+                    parameters["semantic_punctuation_enabled"] = endpointing.semantic
+                    encoded.append("options.endpointing.semantic")
+                if endpointing.silence_ms is not None:
+                    silence_ms = max(200, min(6000, endpointing.silence_ms))
+                    parameters["max_sentence_silence"] = silence_ms
+                    encoded.append("options.endpointing.silence_ms")
+                    if silence_ms != endpointing.silence_ms:
+                        truncated.append("options.endpointing.silence_ms")
+                if endpointing.sensitivity is not None:
+                    sensitivity = max(-1.0, min(1.0, endpointing.sensitivity))
+                    parameters["speech_noise_threshold"] = sensitivity
+                    encoded.append("options.endpointing.sensitivity")
+                    if sensitivity != endpointing.sensitivity:
+                        truncated.append("options.endpointing.sensitivity")
+        elif options.endpointing is not None:
+            unsupported.append("options.endpointing")
+
+        if options.text_normalization:
+            unsupported.append("options.text_normalization")
+        if options.timestamps not in {
+            TimestampGranularity.NONE,
+            TimestampGranularity.WORD,
+        }:
+            unsupported.append("options.timestamps")
+
+        payload: dict[str, Any] = {"parameters": parameters}
+        if input_payload:
+            payload["input"] = input_payload
+        return BackendProjection(
+            target=target,
+            payload=payload,
+            report=ProjectionReport(
+                encoded=tuple(dict.fromkeys(encoded)),
+                truncated=tuple(dict.fromkeys(truncated)),
+                unsupported=tuple(dict.fromkeys(unsupported)),
+                target_slug=target.provider_slug,
+            ),
+        )
+
+
+def _legacy_context_text(context: RecognitionContext) -> tuple[str, bool]:
+    parts: list[str] = []
+    if context.background:
+        parts.append(context.background)
+    for item in context.text_items:
+        label = (
+            "assistant"
+            if item.kind is TextContextKind.PRIOR_ASSISTANT_REPLY
+            else "user"
+        )
+        parts.append(f"{label}: {item.text}")
+    text = "\n".join(parts).replace("\x00", "").strip()
+    if len(text) <= _LEGACY_CONTEXT_MAX_CHARS:
+        return text, False
+    return text[:_LEGACY_CONTEXT_MAX_CHARS].rstrip(), True
+
+
+@dataclass(frozen=True, slots=True)
+class QwenAsrLegacyProfile:
+    def capabilities(
+        self,
+        target: BackendTarget,
+        model: ResolvedModel,
+    ) -> TranscriptionCapabilities:
+        del target
+        output_options: dict[str, FeatureSupport] = {
+            "punctuation": _support(
+                SupportStatus.CONDITIONAL,
+                MappingKind.NATIVE,
+                fixed=True,
+            ),
+            "timestamps": FeatureSupport(),
+            "disfluency_removal": FeatureSupport(),
+            "diarization": FeatureSupport(),
+            "audio_events": FeatureSupport(),
+        }
+        if model.input_mode is InputMode.FILE_UPLOAD:
+            output_options["text_normalization"] = _support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+                languages=("zh", "en"),
+            )
+        else:
+            output_options["text_normalization"] = FeatureSupport()
+            output_options["endpointing"] = _support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+                silence_ms=(200, 6000),
+                sensitivity=(-1.0, 1.0),
+                semantic=False,
+            )
+        return TranscriptionCapabilities(
+            background=_support(
+                SupportStatus.CONDITIONAL,
+                MappingKind.LOSSY,
+                transport=(
+                    "system_message"
+                    if model.input_mode is InputMode.FILE_UPLOAD
+                    else "sdk_corpus_text"
+                ),
+                documented=False,
+                max_chars=_LEGACY_CONTEXT_MAX_CHARS,
+            ),
+            text_context=_support(
+                SupportStatus.CONDITIONAL,
+                MappingKind.LOSSY,
+                transport=(
+                    "system_message"
+                    if model.input_mode is InputMode.FILE_UPLOAD
+                    else "sdk_corpus_text"
+                ),
+                documented=False,
+                max_chars=_LEGACY_CONTEXT_MAX_CHARS,
+            ),
+            hotwords=FeatureSupport(),
+            language_hints=_support(
+                SupportStatus.GUARANTEED,
+                MappingKind.LOSSY,
+                max_items=1,
+            ),
+            output_options=output_options,
+        )
+
+    def project(
+        self,
+        target: BackendTarget,
+        model: ResolvedModel,
+        context: RecognitionContext,
+        options: RecognitionOptions,
+    ) -> BackendProjection:
+        encoded: list[str] = []
+        truncated: list[str] = []
+        conditional: list[str] = []
+        unsupported = _unsupported_requested_options(options)
+        payload: dict[str, Any] = {}
+
+        context_text, context_truncated = _legacy_context_text(context)
+        if context_text:
+            if model.input_mode is InputMode.FILE_UPLOAD:
+                payload["messages"] = [
+                    {"role": "system", "content": [{"text": context_text}]}
+                ]
+            else:
+                payload["transcription_params"] = {"corpus_text": context_text}
+            if context.background:
+                encoded.append("background")
+                conditional.append("background")
+            if context.text_items:
+                encoded.append("text_context")
+                conditional.append("text_context")
+        if context_truncated:
+            truncated.append("text_context")
+        if context.hotwords:
+            unsupported.append("hotwords")
+
+        languages = context.language_hints or _configured_languages(model)
+        if languages:
+            key = (
+                "asr_options"
+                if model.input_mode is InputMode.FILE_UPLOAD
+                else "transcription_params"
+            )
+            values = dict(payload.get(key, {}))
+            values["language"] = languages[0]
+            payload[key] = values
+            if context.language_hints:
+                encoded.append("language_hints")
+            if len(languages) > 1:
+                truncated.append("language_hints")
+
+        if model.input_mode is InputMode.FILE_UPLOAD:
+            asr_options = dict(payload.get("asr_options", {}))
+            configured_itn = _as_bool(model.settings.get("enable_itn"), True)
+            asr_options["enable_itn"] = (
+                options.text_normalization
+                if options.text_normalization is not None
+                else configured_itn
+            )
+            payload["asr_options"] = asr_options
+            if options.text_normalization is not None:
+                encoded.append("options.text_normalization")
+            if options.endpointing is not None:
+                unsupported.append("options.endpointing")
+        else:
+            if options.text_normalization:
+                unsupported.append("options.text_normalization")
+            endpointing = options.endpointing
+            if endpointing is not None:
+                endpoint_payload: dict[str, Any] = {}
+                if endpointing.enabled is not None:
+                    endpoint_payload["enabled"] = endpointing.enabled
+                    encoded.append("options.endpointing.enabled")
+                if endpointing.silence_ms is not None:
+                    silence_ms = max(200, min(6000, endpointing.silence_ms))
+                    endpoint_payload["silence_ms"] = silence_ms
+                    encoded.append("options.endpointing.silence_ms")
+                    if silence_ms != endpointing.silence_ms:
+                        truncated.append("options.endpointing.silence_ms")
+                if endpointing.sensitivity is not None:
+                    sensitivity = max(-1.0, min(1.0, endpointing.sensitivity))
+                    endpoint_payload["sensitivity"] = sensitivity
+                    encoded.append("options.endpointing.sensitivity")
+                    if sensitivity != endpointing.sensitivity:
+                        truncated.append("options.endpointing.sensitivity")
+                if endpointing.semantic:
+                    unsupported.append("options.endpointing.semantic")
+                if endpoint_payload:
+                    payload["endpointing"] = endpoint_payload
+
+        if options.timestamps is not TimestampGranularity.NONE:
+            unsupported.append("options.timestamps")
+
+        return BackendProjection(
+            target=target,
+            payload=payload,
+            report=ProjectionReport(
+                encoded=tuple(dict.fromkeys(encoded)),
+                truncated=tuple(dict.fromkeys(truncated)),
+                conditional=tuple(dict.fromkeys(conditional)),
+                unsupported=tuple(dict.fromkeys(unsupported)),
+                target_slug=target.provider_slug,
+            ),
+        )
+
+
+ALIBABA_PROFILES: dict[str, BackendProfile] = {
+    "qwen-audio": QwenAudio3Profile(),
+    "qwen-audio-legacy": QwenAsrLegacyProfile(),
+}

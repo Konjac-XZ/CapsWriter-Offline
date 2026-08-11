@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Any, Callable, Dict, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Tuple, cast
 
 import numpy as np
 
@@ -24,6 +24,9 @@ from src.transcribe.qwen_audio.qwen_audio_transcribe_http import (
     should_use_asr_context,
 )
 from src.transcribe.streaming import StreamingTranscriptionSession
+
+if TYPE_CHECKING:
+    from src.provider.domain import StreamingTranscriptionRequest
 
 
 _DEFAULT_REALTIME_MODEL = "qwen-audio-3.0-asr-flash-streaming"
@@ -181,7 +184,12 @@ def get_heartbeat_enabled() -> bool:
     )
 
 
-def build_recognition_options() -> dict[str, Any]:
+def build_recognition_options(
+    projection: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if projection is not None:
+        parameters = projection.get("parameters")
+        return dict(parameters) if isinstance(parameters, Mapping) else {}
     options: dict[str, Any] = {
         "semantic_punctuation_enabled": get_semantic_punctuation_enabled(),
         "max_sentence_silence": get_max_sentence_silence(),
@@ -286,6 +294,8 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         time_start: float,
         *,
         recognition_factory: Callable[..., Any] | None = None,
+        projection: Mapping[str, Any] | None = None,
+        prepared_request: StreamingTranscriptionRequest | None = None,
     ) -> None:
         self.task_id = task_id
         self.time_start = time_start
@@ -293,6 +303,8 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         self.t_submit = 0.0
         self.t_complete = 0.0
         self._recognition_factory = recognition_factory
+        self._projection = projection
+        self._prepared_request = prepared_request
         self._recognition: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._callback_queue: asyncio.Queue[Any] | None = None
@@ -313,6 +325,23 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         self._last_full_text = ""
         self._emitted_deltas = False
         self._context_timed_out = False
+
+    @classmethod
+    def from_request(
+        cls,
+        request: StreamingTranscriptionRequest,
+        *,
+        recognition_factory: Callable[..., Any] | None = None,
+    ) -> "QwenAudioStreamingSession":
+        from src.transcribe.qwen_audio import projection_payload
+
+        return cls(
+            request.task_id,
+            request.time_start,
+            recognition_factory=recognition_factory,
+            projection=projection_payload(request.extensions),
+            prepared_request=request,
+        )
 
     def _post_callback_event(self, kind: str, payload: Any) -> None:
         if self._loop is None or self._callback_queue is None or self._closed:
@@ -402,10 +431,51 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
             self._pump_callbacks(),
             name=f"qwen_stream_callbacks:{self.task_id}",
         )
-        request_context = await self._capture_request_context()
-        context_messages = build_asr_context_messages(request_context)
+        if self._prepared_request is not None:
+            from src.transcribe.backend_profiles import get_backend_profile
+            from src.transcribe.context_builder import enrich_recognition_context
+
+            captured = await self._capture_request_context()
+            prepared = self._prepared_request
+            context = enrich_recognition_context(prepared.context, captured)
+            plan = prepared.execution_plan
+            if plan is not None and len(plan.targets) == 1:
+                target = plan.targets[0]
+                self._projection = (
+                    get_backend_profile(target.profile_id)
+                    .project(
+                        target,
+                        prepared.model,
+                        context,
+                        prepared.options,
+                    )
+                    .payload
+                )
+        if self._projection is None:
+            request_context = await self._capture_request_context()
+            context_messages = build_asr_context_messages(request_context)
+        else:
+            projected_input = self._projection.get("input")
+            raw_messages = (
+                projected_input.get("context")
+                if isinstance(projected_input, Mapping)
+                else None
+            )
+            context_messages = (
+                [
+                    dict(message)
+                    for message in raw_messages
+                    if isinstance(message, Mapping)
+                ]
+                if isinstance(raw_messages, (list, tuple))
+                else []
+            )
         raw_input = {"context": context_messages} if context_messages else None
-        options = build_recognition_options()
+        options = (
+            build_recognition_options()
+            if self._projection is None
+            else build_recognition_options(self._projection)
+        )
         realtime_url = get_realtime_url()
 
         import dashscope

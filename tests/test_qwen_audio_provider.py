@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import httpx
 
+from src.provider.domain import InputMode, ModelRef, ResolvedModel
 from src.transcribe import api as transcribe_api
+from src.transcribe.contracts import RecognitionContext, RecognitionOptions
 from src.transcribe.providers import QwenAudioProvider, make_provider
 from src.transcribe.qwen_audio import qwen_audio_transcribe_http as qwen_audio
 
@@ -113,6 +115,53 @@ def test_build_wav_request_does_not_invent_sample_rate(monkeypatch):
     assert body["input"]["messages"][0]["content"][0]["input_audio"]["data"] == (
         "data:audio/wav;base64,YWJj"
     )
+
+
+def test_build_request_body_uses_typed_projection_without_legacy_context(monkeypatch):
+    monkeypatch.setattr(qwen_audio, "get_model", lambda: "qwen-audio-3.0-asr-flash")
+    monkeypatch.setattr(qwen_audio, "ps_get_int", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        qwen_audio,
+        "get_language_hints",
+        lambda: (_ for _ in ()).throw(AssertionError("legacy language lookup")),
+    )
+    monkeypatch.setattr(
+        qwen_audio,
+        "get_vocabulary",
+        lambda: (_ for _ in ()).throw(AssertionError("legacy vocabulary lookup")),
+    )
+    monkeypatch.setattr(
+        qwen_audio,
+        "build_asr_context_messages",
+        lambda _context: (_ for _ in ()).throw(AssertionError("legacy context")),
+    )
+
+    body = qwen_audio.build_request_body(
+        "audio/wav",
+        "YWJj",
+        projection={
+            "input": {
+                "context": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "投影上下文"}],
+                    }
+                ]
+            },
+            "parameters": {
+                "language_hints": ["zh"],
+                "vocabulary": {"CapsWriter": 5},
+                "format": "must-not-win",
+            },
+        },
+    )
+
+    assert body["parameters"] == {
+        "format": "wav",
+        "language_hints": ["zh"],
+        "vocabulary": {"CapsWriter": 5},
+    }
+    assert body["input"]["messages"][0]["content"][0]["text"] == "投影上下文"
 
 
 def test_payload_logging_requires_debug_and_explicit_switch(monkeypatch):
@@ -349,7 +398,17 @@ def test_resolve_vocabulary_caps_total_and_prioritizes_explicit_terms(monkeypatc
 
 
 def test_transcribe_api_dispatches_qwen_audio_3_provider(monkeypatch):
-    resolved = SimpleNamespace(adapter_type="qwen-audio")
+    resolved = ResolvedModel(
+        ref=ModelRef("qwen", "flash"),
+        provider_name="Alibaba Cloud",
+        adapter_type="qwen-audio",
+        model_name="Qwen Audio 3",
+        upstream_model="qwen-audio-3.0-asr-flash",
+        input_mode=InputMode.FILE_UPLOAD,
+        input_modes=frozenset({InputMode.FILE_UPLOAD}),
+        incremental_output=False,
+        settings={"model": "qwen-audio-3.0-asr-flash"},
+    )
 
     class FakeManager:
         @staticmethod
@@ -358,8 +417,9 @@ def test_transcribe_api_dispatches_qwen_audio_3_provider(monkeypatch):
 
     class FakeProvider:
         async def transcribe_request(self, request):
-            assert request.request_context is None
             assert request.model is resolved
+            assert isinstance(request.context, RecognitionContext)
+            assert isinstance(request.options, RecognitionOptions)
             return SimpleNamespace(
                 text="已接入",
                 status_code=200,

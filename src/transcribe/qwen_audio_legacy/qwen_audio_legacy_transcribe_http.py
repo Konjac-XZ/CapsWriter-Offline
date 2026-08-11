@@ -5,7 +5,7 @@ import base64
 import io
 import random
 import time
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Mapping, Tuple
 
 import httpx
 
@@ -218,10 +218,11 @@ async def _send_once(
     payload_mime: str,
     request_id: str,
     attempt: int,
+    projection: Mapping[str, Any] | None = None,
 ) -> Tuple[str, int, float, Dict[str, Any], str | None]:
     encoded_audio, _ = _decode_audio_payload(payload_buf)
     audio_format = guess_audio_format(payload_mime)
-    request_body = build_request_body(encoded_audio, audio_format)
+    request_body = build_request_body(encoded_audio, audio_format, projection)
     endpoints = candidate_endpoints()
     last_status = 0
     last_error = None
@@ -285,8 +286,9 @@ async def _send_once(
 async def _send_with_sdk(
     payload_buf: io.BytesIO,
     payload_mime: str,
+    projection: Mapping[str, Any] | None = None,
 ) -> Tuple[str, int, float, Dict[str, Any], str | None]:
-    return await send_with_sdk(payload_buf, payload_mime)
+    return await send_with_sdk(payload_buf, payload_mime, projection)
 
 
 async def transcribe_with_retries(
@@ -297,6 +299,8 @@ async def transcribe_with_retries(
     record_stop: float,
     max_retries: int,
     base_delay: float,
+    *,
+    projection: Mapping[str, Any] | None = None,
 ) -> Tuple[str, int, float, float, Dict[str, Any]]:
     from httpx import (
         ConnectError,
@@ -337,7 +341,7 @@ async def transcribe_with_retries(
                     t_complete,
                     meta,
                     err_text,
-                ) = await send_with_sdk(payload_buf, payload_mime)
+                ) = await send_with_sdk(payload_buf, payload_mime, projection)
             else:
                 client = await get_http_client()
                 close_after_request = not should_reuse_http_client()
@@ -349,7 +353,12 @@ async def transcribe_with_retries(
                     detail=f"task_id={task_id} mime={payload_mime}",
                 )
                 text_result, status_code, t_complete, meta, err_text = await _send_once(
-                    client, payload_buf, payload_mime, request_id, attempt + 1
+                    client,
+                    payload_buf,
+                    payload_mime,
+                    request_id,
+                    attempt + 1,
+                    projection,
                 )
             transport_meta = {"http2": _HTTP2_ENABLED, **meta}
             if err_text and _should_retry(status_code):
@@ -376,7 +385,12 @@ async def transcribe_with_retries(
                         meta,
                         err_text,
                     ) = await _send_once(
-                        client, payload_buf, payload_mime, request_id, attempt + 1
+                        client,
+                        payload_buf,
+                        payload_mime,
+                        request_id,
+                        attempt + 1,
+                        projection,
                     )
                     meta["qwen_audio_legacy_sdk_import_error"] = import_error
                     meta["qwen_audio_legacy_sdk_fallback"] = "http"

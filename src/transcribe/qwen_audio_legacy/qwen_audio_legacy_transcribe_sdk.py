@@ -7,13 +7,16 @@ import base64
 import json
 import math
 import time
-from typing import Any, Callable, Dict, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Tuple, cast
 
 import numpy as np
 
 from src.infra.cosmic import Cosmic, console
 from src.transcribe.qwen_audio_legacy import settings
 from src.transcribe.streaming import StreamingTranscriptionSession
+
+if TYPE_CHECKING:
+    from src.provider.domain import StreamingTranscriptionRequest
 
 
 def _rt_log(message: str, style: str = "bright_black") -> None:
@@ -190,6 +193,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         record_stop: float | None = None,
         *,
         conversation_factory: Callable[..., Any] | None = None,
+        projection: Mapping[str, Any] | None = None,
     ) -> None:
         self.task_id = task_id
         self.time_start = time_start
@@ -198,6 +202,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         self.t_complete = 0.0
         self.status_code = 0
         self._conversation_factory = conversation_factory
+        self._projection = projection
         self._conversation: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._callback_queue: asyncio.Queue[Any] | None = None
@@ -214,6 +219,22 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         self._emitted_deltas = False
         self._event_types: list[str] = []
         self._last_messages: list[Dict[str, Any]] = []
+
+    @classmethod
+    def from_request(
+        cls,
+        request: StreamingTranscriptionRequest,
+        *,
+        conversation_factory: Callable[..., Any] | None = None,
+    ) -> "QwenAudioLegacyRealtimeSession":
+        from src.transcribe.qwen_audio_legacy import projection_payload
+
+        return cls(
+            request.task_id,
+            request.time_start,
+            conversation_factory=conversation_factory,
+            projection=projection_payload(request.extensions),
+        )
 
     def _post_callback_event(self, kind: str, payload: Any) -> None:
         if self._loop is None or self._callback_queue is None or self._closed:
@@ -243,20 +264,24 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             kwargs["workspace"] = workspace
         return factory(**kwargs)
 
-    @staticmethod
-    def _build_transcription_params() -> Any:
+    def _build_transcription_params(self) -> Any:
         from dashscope.audio.qwen_omni.omni_realtime import TranscriptionParams
 
         kwargs: dict[str, Any] = {
             "sample_rate": settings.get_realtime_sample_rate(),
             "input_audio_format": settings.get_realtime_format(),
         }
-        language = settings.get_language()
-        if language:
-            kwargs["language"] = language
-        context = settings.get_context_text()
-        if context:
-            kwargs["corpus_text"] = context
+        if self._projection is None:
+            language = settings.get_language()
+            if language:
+                kwargs["language"] = language
+            context = settings.get_context_text()
+            if context:
+                kwargs["corpus_text"] = context
+        else:
+            projected = self._projection.get("transcription_params")
+            if isinstance(projected, Mapping):
+                kwargs.update(projected)
         return TranscriptionParams(**kwargs)
 
     async def start(self) -> None:
@@ -289,15 +314,35 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             )
             from dashscope.audio.qwen_omni import MultiModality
 
+            endpointing = (
+                self._projection.get("endpointing")
+                if self._projection is not None
+                else None
+            )
+            enable_vad = (
+                bool(endpointing.get("enabled"))
+                if isinstance(endpointing, Mapping) and "enabled" in endpointing
+                else settings.get_realtime_enable_vad()
+            )
+            vad_threshold = (
+                float(endpointing["sensitivity"])
+                if isinstance(endpointing, Mapping)
+                and endpointing.get("sensitivity") is not None
+                else settings.get_realtime_vad_threshold()
+            )
+            vad_silence_ms = (
+                int(endpointing["silence_ms"])
+                if isinstance(endpointing, Mapping)
+                and endpointing.get("silence_ms") is not None
+                else settings.get_realtime_vad_silence_ms()
+            )
             update_kwargs = {
                 "output_modalities": [MultiModality.TEXT],
                 "enable_input_audio_transcription": True,
-                "enable_turn_detection": settings.get_realtime_enable_vad(),
+                "enable_turn_detection": enable_vad,
                 "turn_detection_type": "server_vad",
-                "turn_detection_threshold": settings.get_realtime_vad_threshold(),
-                "turn_detection_silence_duration_ms": (
-                    settings.get_realtime_vad_silence_ms()
-                ),
+                "turn_detection_threshold": vad_threshold,
+                "turn_detection_silence_duration_ms": vad_silence_ms,
                 "transcription_params": self._build_transcription_params(),
             }
             await asyncio.to_thread(

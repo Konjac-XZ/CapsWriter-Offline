@@ -5,7 +5,7 @@ import base64
 import io
 import json
 import time
-from typing import Any, Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 import httpx
 
@@ -574,6 +574,8 @@ def build_request_body(
     payload_mime: str,
     audio_b64: str,
     request_context: Any = None,
+    *,
+    projection: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     _, audio_format = normalize_audio_type(payload_mime)
     parameters: dict[str, Any] = {"format": audio_format}
@@ -586,21 +588,43 @@ def build_request_body(
     if sample_rate and sample_rate > 0:
         parameters["sample_rate"] = str(sample_rate)
 
-    language_hints = get_language_hints()
-    if language_hints:
-        parameters["language_hints"] = language_hints
+    if projection is None:
+        language_hints = get_language_hints()
+        if language_hints:
+            parameters["language_hints"] = language_hints
 
-    vocabulary = get_vocabulary()
-    if vocabulary:
-        parameters["vocabulary"] = vocabulary
+        vocabulary = get_vocabulary()
+        if vocabulary:
+            parameters["vocabulary"] = vocabulary
+        else:
+            vocabulary_id = ps_get_str(
+                "vocabulary_id", env="QWEN_AUDIO_3_VOCABULARY_ID", default=None
+            )
+            if vocabulary_id:
+                parameters["vocabulary_id"] = vocabulary_id
+        messages = build_asr_context_messages(request_context)
     else:
-        vocabulary_id = ps_get_str(
-            "vocabulary_id", env="QWEN_AUDIO_3_VOCABULARY_ID", default=None
+        projected_parameters = projection.get("parameters")
+        if isinstance(projected_parameters, Mapping):
+            parameters.update(dict(projected_parameters))
+        projected_input = projection.get("input")
+        context_messages = (
+            projected_input.get("context")
+            if isinstance(projected_input, Mapping)
+            else None
         )
-        if vocabulary_id:
-            parameters["vocabulary_id"] = vocabulary_id
+        messages = (
+            [
+                dict(message)
+                for message in context_messages
+                if isinstance(message, Mapping)
+            ]
+            if isinstance(context_messages, (list, tuple))
+            else []
+        )
 
-    messages = build_asr_context_messages(request_context)
+    # Audio-derived fields are transport facts and cannot be overridden by a profile.
+    parameters["format"] = audio_format
     messages.append(
         {
             "role": "user",
@@ -741,6 +765,8 @@ async def transcribe_with_retries(
     max_retries: int,
     base_delay: float,
     request_context: Any = None,
+    *,
+    projection: Mapping[str, Any] | None = None,
 ) -> Tuple[str, int, float, float, dict[str, Any]]:
     del task_id, time_start, record_stop
 
@@ -768,7 +794,12 @@ async def transcribe_with_retries(
                 "Qwen Audio 3.0 Base64 audio exceeds the 10 MB request limit: "
                 f"{encoded_audio_bytes} encoded bytes"
             )
-        request_body = build_request_body(payload_mime, audio_b64, request_context)
+        request_body = build_request_body(
+            payload_mime,
+            audio_b64,
+            request_context,
+            projection=projection,
+        )
         url = get_api_url()
     except ValueError as exc:
         error = str(exc)

@@ -6,7 +6,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Mapping, Tuple
 
 from src.transcribe.qwen_audio_legacy.response_parser import (
     extract_transcript,
@@ -36,6 +36,7 @@ def _read_audio_bytes(payload_buf: io.BytesIO) -> bytes:
 async def send_with_sdk(
     payload_buf: io.BytesIO,
     payload_mime: str,
+    projection: Mapping[str, Any] | None = None,
 ) -> Tuple[str, int, float, Dict[str, Any], str | None]:
     """Use the official SDK for Qwen Audio Legacy transcription."""
     import asyncio
@@ -62,9 +63,9 @@ async def send_with_sdk(
             tmp_path = f.name
 
         audio_uri = str(Path(tmp_path).resolve())
-        messages = build_messages(audio_uri)
+        messages = build_messages(audio_uri, projection=projection)
         model = get_model()
-        asr_options = build_asr_options()
+        asr_options = build_asr_options(projection)
 
         def call_sdk() -> Any:
             return dashscope.MultiModalConversation.call(
