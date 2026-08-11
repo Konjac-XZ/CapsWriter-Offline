@@ -5,6 +5,7 @@ import os
 import random
 import time
 from typing import Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from src.transcribe.contracts import PreparedRequestExtensions
@@ -32,6 +33,22 @@ _REQUEST_SEQ: int = 0
 def get_api_base() -> str:
     base_url = ps_get_str("base_url", env="OPENAI_BASE_URL", default="") or ""
     return base_url.rstrip("/")
+
+
+def build_transcriptions_url(base_url: str) -> str:
+    """Build the strict OpenAI transcription endpoint without duplicating v1."""
+    normalized = str(base_url or "https://api.openai.com").strip().rstrip("/")
+    parts = urlsplit(normalized)
+    if not parts.netloc:
+        raise ValueError(f"Invalid OpenAI base URL: {base_url!r}")
+    path = parts.path.rstrip("/")
+    if path.endswith("/audio/transcriptions"):
+        endpoint_path = path
+    elif path.endswith("/v1"):
+        endpoint_path = f"{path}/audio/transcriptions"
+    else:
+        endpoint_path = f"{path}/v1/audio/transcriptions"
+    return urlunsplit((parts.scheme, parts.netloc, endpoint_path, parts.query, ""))
 
 
 def _is_dashscope_compatible_base() -> bool:
@@ -346,6 +363,15 @@ async def sse_transcribe_incremental_results(
                 # First try strict JSON
                 obj = json.loads(s)
                 if isinstance(obj, dict):
+                    if obj.get("type") == "error":
+                        error = obj.get("error")
+                        if isinstance(error, dict):
+                            detail = error.get("message") or error.get("code") or error
+                        else:
+                            detail = error or obj.get("message") or obj
+                        raise RuntimeError(
+                            f"OpenAI transcription stream error: {detail}"
+                        )
                     if "delta" in obj and isinstance(obj["delta"], str):
                         current_text += obj["delta"]
                         new_text = current_text

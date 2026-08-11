@@ -82,6 +82,56 @@ All OpenRouter models above stream partial text from a completed file upload,
 so they declare `incremental_output: true`. They do not declare `live_audio`:
 incremental HTTP/SSE output is not a WebSocket Realtime transcription session.
 
+## OpenAI current and legacy transcription models
+
+Keep the current OpenAI transcription family and the older GPT-4o model in
+separate provider groups so the model selector makes the protocol generation
+explicit:
+
+```yaml
+# config/providers/openai.yaml
+schema_version: 2
+name: OpenAI
+type: openai
+settings:
+  api_key: ${OPENAI_API_KEY}
+  base_url: https://api.openai.com
+  openai_omit_response_format: true
+  stream: true
+models:
+  gpt-transcribe:
+    name: GPT Transcribe
+    upstream_model: gpt-transcribe
+    incremental_output: true
+    settings:
+      languages: [zh-cn, en]
+    modes:
+      file_upload: {}
+  gpt-live-transcribe:
+    name: GPT Live Transcribe
+    upstream_model: gpt-live-transcribe
+    incremental_output: true
+    default_mode: live_audio
+    settings:
+      delay: low
+      languages: [zh-cn, en]
+    modes:
+      live_audio: {}
+```
+
+`gpt-transcribe` uploads a completed file to `/v1/audio/transcriptions` and may
+stream `transcript.text.delta` events while that file is processed.
+`gpt-live-transcribe` opens `/v1/realtime` over WebSocket, sends 24 kHz mono
+PCM16 chunks with `input_audio_buffer.append`, and commits the turn with
+`input_audio_buffer.commit`. Both models receive free-form context as `prompt`,
+user lexicon terms as `keywords`, and the configured language list as
+`languages`; neither request includes the legacy singular `language` field.
+
+The older provider uses `name: OpenAI Legacy` and exposes only
+`gpt-4o-transcribe` in file-upload mode. The two provider files may share the
+same API key and base URL today while remaining independently configurable for
+a future compatible endpoint.
+
 Every provider supports `dump_request_json`, and the setting defaults to
 `false`. Set it to `true` in that provider's top-level `settings` to write one
 provider-bound request dump under the system temporary directory at

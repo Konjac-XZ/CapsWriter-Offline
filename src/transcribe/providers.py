@@ -244,6 +244,27 @@ class OpenAIProvider(TranscriptionProvider):
     def name(self) -> str:
         return "openai"
 
+    def create_streaming_session(
+        self,
+        task_id: str,
+        time_start: float,
+    ) -> StreamingTranscriptionSession:
+        from src.transcribe.openai.openai_transcribe_ws import (
+            OpenAIStreamingSession,
+        )
+
+        return OpenAIStreamingSession(task_id, time_start)
+
+    def create_prepared_streaming_session(
+        self,
+        request: StreamingTranscriptionRequest,
+    ) -> StreamingTranscriptionSession:
+        from src.transcribe.openai.openai_transcribe_ws import (
+            create_prepared_streaming_session,
+        )
+
+        return create_prepared_streaming_session(request)
+
     async def transcribe(
         self,
         payload_buf: io.BytesIO,
@@ -256,6 +277,7 @@ class OpenAIProvider(TranscriptionProvider):
         extensions: PreparedRequestExtensions | None = None,
     ) -> Tuple[str, int, float, float, Dict[str, Any]]:
         from src.transcribe.openai.openai_transcribe_http import (
+            build_transcriptions_url,
             get_api_base,
             get_model as _get_model,
             get_prompt as _get_prompt,
@@ -266,13 +288,17 @@ class OpenAIProvider(TranscriptionProvider):
         )
 
         api_base = get_api_base()
-        url = f"{api_base}/v1/audio/transcriptions"
+        url = build_transcriptions_url(api_base)
+        model = _get_model()
         # Build base form fields; allow providers to omit response_format if upstream adds it automatically
-        data_form_base: dict[str, Any] = {
-            "model": _get_model(),
-            "prompt": _get_prompt(),
-            "language": _get_language(),
-        }
+        data_form_base: dict[str, Any] = {"model": model}
+        if model.strip().lower() not in {"gpt-transcribe", "gpt-live-transcribe"}:
+            data_form_base.update(
+                {
+                    "prompt": _get_prompt(),
+                    "language": _get_language(),
+                }
+            )
         # Only include response_format if not explicitly omitted by provider configuration
         if not ps_get_bool("openai_omit_response_format", default=False):
             data_form_base["response_format"] = (

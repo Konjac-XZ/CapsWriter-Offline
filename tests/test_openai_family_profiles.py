@@ -116,6 +116,45 @@ def test_openai_gpt_transcribe_does_not_claim_whisper_timestamps() -> None:
     )
 
 
+def test_current_openai_transcribe_models_use_prompt_keywords_and_languages() -> None:
+    profile = OPENAI_FAMILY_PROFILES["openai"]
+    model = _model("openai", "gpt-transcribe")
+    projection = profile.project(
+        _target("openai"),
+        model,
+        RecognitionContext(
+            background="A bilingual dictation.",
+            text_items=(
+                TextContextItem(TextContextKind.FOREGROUND_TEXT, "Existing text"),
+            ),
+            hotwords=(
+                HotwordHint("CapsWriter"),
+                HotwordHint("invalid<keyword"),
+            ),
+            language_hints=("zh-cn", "en"),
+        ),
+        RecognitionOptions(),
+    )
+
+    assert projection.payload == {
+        "prompt": "A bilingual dictation.\nExisting text",
+        "keywords": ["CapsWriter"],
+        "languages": ["zh-cn", "en"],
+    }
+    assert projection.report.encoded == (
+        "background",
+        "text_context",
+        "hotwords",
+        "language_hints",
+    )
+    assert projection.report.omitted == ("hotwords",)
+    assert "language" not in projection.payload
+    assert (
+        profile.capabilities(_target("openai"), model).hotwords.status
+        is SupportStatus.GUARANTEED
+    )
+
+
 def test_openai_diarize_model_does_not_send_unsupported_prompt() -> None:
     profile = OPENAI_FAMILY_PROFILES["openai"]
     model = _model("openai", "gpt-4o-transcribe-diarize")

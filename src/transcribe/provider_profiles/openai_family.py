@@ -72,6 +72,17 @@ def _context_feature_names(context: RecognitionContext) -> list[str]:
     return names
 
 
+def _is_current_transcribe_model(model: ResolvedModel) -> bool:
+    return model.upstream_model.strip().lower() in {
+        "gpt-transcribe",
+        "gpt-live-transcribe",
+    }
+
+
+def _valid_openai_keyword(value: str) -> bool:
+    return not any(char in value for char in "<>\r\n")
+
+
 @dataclass(frozen=True, slots=True)
 class OpenAIFileProfile:
     """Projection for OpenAI's ``/v1/audio/transcriptions`` endpoint."""
@@ -80,6 +91,34 @@ class OpenAIFileProfile:
         self, target: BackendTarget, model: ResolvedModel
     ) -> TranscriptionCapabilities:
         del target
+        if _is_current_transcribe_model(model):
+            prompt = _support(
+                SupportStatus.GUARANTEED,
+                MappingKind.LOSSY,
+                field="prompt",
+            )
+            native_list = _support(
+                SupportStatus.GUARANTEED,
+                MappingKind.NATIVE,
+            )
+            return TranscriptionCapabilities(
+                background=prompt,
+                text_context=prompt,
+                hotwords=native_list,
+                language_hints=_support(
+                    SupportStatus.GUARANTEED,
+                    MappingKind.NATIVE,
+                    format="ISO-639-1, selected ISO-639-3, or regional zh locale",
+                ),
+                output_options={
+                    "timestamps": _support(SupportStatus.UNSUPPORTED),
+                    "diarization": _support(SupportStatus.UNSUPPORTED),
+                },
+                dynamic_context_update=(
+                    model.input_mode.value == "live_audio"
+                    and model.upstream_model.strip().lower() == "gpt-live-transcribe"
+                ),
+            )
         diarize_model = model.upstream_model.strip().lower() == (
             "gpt-4o-transcribe-diarize"
         )
@@ -132,30 +171,57 @@ class OpenAIFileProfile:
     ) -> BackendProjection:
         payload: dict[str, Any] = {}
         encoded: list[str] = []
+        omitted: list[str] = []
         unsupported: list[str] = []
         truncated: list[str] = []
         conditional: list[str] = []
+        current_transcribe_model = _is_current_transcribe_model(model)
         diarize_model = model.upstream_model.strip().lower() == (
             "gpt-4o-transcribe-diarize"
         )
         whisper_model = model.upstream_model.strip().lower() == "whisper-1"
 
-        prompt_features = _context_feature_names(context)
-        if prompt_features:
-            if diarize_model:
-                unsupported.extend(prompt_features)
-            else:
-                payload["prompt"] = _semantic_prompt(context, hotwords=True)
+        if current_transcribe_model:
+            prompt_features: list[str] = []
+            if context.background:
+                prompt_features.append("background")
+            if context.text_items:
+                prompt_features.append("text_context")
+            prompt = _semantic_prompt(context, hotwords=False)
+            if prompt:
+                payload["prompt"] = prompt
                 encoded.extend(prompt_features)
-                conditional.extend(prompt_features)
+            if context.hotwords:
+                keywords = [
+                    hint.text
+                    for hint in context.hotwords
+                    if _valid_openai_keyword(hint.text)
+                ]
+                if keywords:
+                    payload["keywords"] = keywords
+                    encoded.append("hotwords")
+                if len(keywords) != len(context.hotwords):
+                    omitted.append("hotwords")
+            if context.language_hints:
+                payload["languages"] = list(context.language_hints)
+                encoded.append("language_hints")
+        else:
+            prompt_features = _context_feature_names(context)
+            if prompt_features:
+                if diarize_model:
+                    unsupported.extend(prompt_features)
+                else:
+                    payload["prompt"] = _semantic_prompt(context, hotwords=True)
+                    encoded.extend(prompt_features)
+                    conditional.extend(prompt_features)
 
-        _first_language(
-            context,
-            payload,
-            encoded,
-            truncated,
-            field_name="language",
-        )
+            _first_language(
+                context,
+                payload,
+                encoded,
+                truncated,
+                field_name="language",
+            )
 
         if options.timestamps is not TimestampGranularity.NONE:
             if not whisper_model:
@@ -183,6 +249,7 @@ class OpenAIFileProfile:
             payload=payload,
             report=ProjectionReport(
                 encoded=tuple(dict.fromkeys(encoded)),
+                omitted=tuple(dict.fromkeys(omitted)),
                 truncated=tuple(dict.fromkeys(truncated)),
                 conditional=tuple(dict.fromkeys(conditional)),
                 unsupported=tuple(dict.fromkeys(unsupported)),

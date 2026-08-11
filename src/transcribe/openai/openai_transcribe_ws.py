@@ -1,0 +1,443 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import time
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Dict, Tuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import numpy as np
+import websockets
+
+from src.infra.cosmic import Cosmic
+from src.provider.provider_settings import (
+    get_bool as ps_get_bool,
+    get_int as ps_get_int,
+    get_str as ps_get_str,
+)
+from src.transcribe.openai.openai_transcribe_http import get_api_base, get_api_key
+from src.transcribe.streaming import StreamingTranscriptionSession
+
+if TYPE_CHECKING:
+    from src.provider.domain import StreamingTranscriptionRequest
+    from src.transcribe.contracts import PreparedRequestExtensions
+
+
+_SAMPLE_RATE = 24_000
+_DELTA_EVENT_TYPES = {
+    "conversation.item.input_audio_transcription.delta",
+    "transcript.text.delta",
+}
+_COMPLETED_EVENT_TYPES = {
+    "conversation.item.input_audio_transcription.completed",
+    "transcript.text.done",
+}
+
+
+class OpenAIRealtimeProtocolError(RuntimeError):
+    pass
+
+
+def get_model() -> str:
+    return (
+        ps_get_str(
+            "model",
+            env="OPENAI_REALTIME_TRANSCRIBE_MODEL",
+            default="gpt-live-transcribe",
+        )
+        or "gpt-live-transcribe"
+    )
+
+
+def _websocket_scheme(value: str) -> str:
+    return {"http": "ws", "https": "wss"}.get(value.lower(), value.lower())
+
+
+def build_realtime_url(base_url: str, model: str) -> str:
+    """Derive the OpenAI Realtime WebSocket URL from an HTTP API base."""
+    normalized = str(base_url or "https://api.openai.com").strip().rstrip("/")
+    parts = urlsplit(normalized)
+    if not parts.netloc:
+        raise ValueError(f"Invalid OpenAI base URL: {base_url!r}")
+
+    path = parts.path.rstrip("/")
+    if path.endswith("/v1/realtime") or path.endswith("/realtime"):
+        realtime_path = path
+    elif path.endswith("/v1"):
+        realtime_path = f"{path}/realtime"
+    else:
+        realtime_path = f"{path}/v1/realtime"
+
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query.setdefault("model", model)
+    return urlunsplit(
+        (
+            _websocket_scheme(parts.scheme or "https"),
+            parts.netloc,
+            realtime_path,
+            urlencode(query),
+            "",
+        )
+    )
+
+
+def get_realtime_url() -> str:
+    explicit = ps_get_str(
+        "realtime_url",
+        env="OPENAI_REALTIME_URL",
+        default=None,
+    )
+    if explicit:
+        return explicit
+    return build_realtime_url(get_api_base() or "https://api.openai.com", get_model())
+
+
+def get_timeout_seconds() -> float:
+    raw = ps_get_str(
+        "realtime_timeout_seconds",
+        env="OPENAI_REALTIME_TIMEOUT_SECONDS",
+        default="30",
+    )
+    try:
+        return max(1.0, min(120.0, float(raw or "30")))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+def get_chunk_ms() -> int:
+    value = ps_get_int(
+        "realtime_chunk_ms",
+        env="OPENAI_REALTIME_CHUNK_MS",
+        default=100,
+    )
+    return max(20, min(500, int(value or 100)))
+
+
+def get_delay() -> str | None:
+    value = ps_get_str(
+        "delay",
+        env="OPENAI_REALTIME_TRANSCRIBE_DELAY",
+        default="low",
+    )
+    normalized = str(value or "").strip().lower()
+    return normalized or None
+
+
+def should_emit_deltas() -> bool:
+    return ps_get_bool(
+        "realtime_emit_deltas",
+        env="OPENAI_REALTIME_EMIT_DELTAS",
+        default=True,
+    )
+
+
+def build_headers() -> dict[str, str]:
+    headers = {"Authorization": f"Bearer {get_api_key()}"}
+    safety_identifier = ps_get_str(
+        "safety_identifier",
+        env="OPENAI_SAFETY_IDENTIFIER",
+        default=None,
+    )
+    if safety_identifier:
+        headers["OpenAI-Safety-Identifier"] = safety_identifier
+    return headers
+
+
+def projection_payload(
+    extensions: PreparedRequestExtensions | None,
+) -> dict[str, Any]:
+    if extensions is None:
+        return {}
+    for projection in extensions.backend_projections:
+        if projection.target.profile_id.strip().lower() == "openai":
+            return dict(projection.payload)
+    return {}
+
+
+def build_session_update(
+    model: str,
+    projection: Mapping[str, Any] | None = None,
+    *,
+    delay: str | None = None,
+) -> dict[str, Any]:
+    transcription: dict[str, Any] = {"model": model}
+    if projection:
+        for key in ("prompt", "keywords", "languages"):
+            value = projection.get(key)
+            if value not in (None, "", [], ()):
+                transcription[key] = value
+    if delay:
+        transcription["delay"] = delay
+    return {
+        "type": "session.update",
+        "session": {
+            "type": "transcription",
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": _SAMPLE_RATE},
+                    "transcription": transcription,
+                    "turn_detection": None,
+                }
+            },
+        },
+    }
+
+
+def downmix_resample_to_pcm16(audio_chunk: np.ndarray) -> bytes:
+    if audio_chunk.size == 0:
+        return b""
+    if audio_chunk.ndim == 2:
+        mono = audio_chunk.mean(axis=1)
+    else:
+        mono = audio_chunk
+    mono = np.nan_to_num(mono, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
+    mono = np.clip(mono, -1.0, 1.0)
+    # CapsWriter captures at 48 kHz; the documented transcription session uses
+    # 24 kHz PCM16, so a two-to-one decimation is exact for this input rate.
+    mono = mono[::2]
+    return (mono * 32767.0).astype("<i2", copy=False).tobytes()
+
+
+def _json_message(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _error_detail(event: Mapping[str, Any]) -> str:
+    error = event.get("error")
+    if isinstance(error, Mapping):
+        return str(error.get("message") or error.get("code") or error)
+    return str(error or event.get("message") or "OpenAI Realtime transcription error")
+
+
+class OpenAIStreamingSession(StreamingTranscriptionSession):
+    def __init__(
+        self,
+        task_id: str,
+        time_start: float,
+        *,
+        extensions: PreparedRequestExtensions | None = None,
+    ) -> None:
+        self.task_id = task_id
+        self.time_start = time_start
+        self.record_stop = time_start
+        self.t_submit = 0.0
+        self.t_complete = 0.0
+        self._extensions = extensions
+        self._connection: Any = None
+        self._websocket: Any = None
+        self._receiver: asyncio.Task[str] | None = None
+        self._audio_buffer = bytearray()
+        self._chunk_bytes = _SAMPLE_RATE * 2 * get_chunk_ms() // 1000
+        self._audio_bytes_sent = 0
+        self._current_text = ""
+        self._final_text = ""
+        self._emitted_deltas = False
+        self._event_types: list[str] = []
+        self._error: str | None = None
+        self._closed = False
+
+    @classmethod
+    def from_request(
+        cls,
+        request: StreamingTranscriptionRequest,
+    ) -> OpenAIStreamingSession:
+        return cls(
+            request.task_id,
+            request.time_start,
+            extensions=request.extensions,
+        )
+
+    async def start(self) -> None:
+        if self._websocket is not None:
+            return
+        self._connection = websockets.connect(
+            get_realtime_url(),
+            extra_headers=build_headers(),
+            open_timeout=get_timeout_seconds(),
+            close_timeout=5,
+            max_size=8 * 1024 * 1024,
+        )
+        self._websocket = await self._connection
+        self.t_submit = time.time()
+        await self._websocket.send(
+            _json_message(
+                build_session_update(
+                    get_model(),
+                    projection_payload(self._extensions),
+                    delay=get_delay(),
+                )
+            )
+        )
+        self._receiver = asyncio.create_task(
+            self._receive_events(),
+            name=f"openai_realtime_recv:{self.task_id}",
+        )
+
+    async def send_audio(self, audio_chunk: np.ndarray) -> None:
+        if self._error:
+            raise OpenAIRealtimeProtocolError(self._error)
+        if self._websocket is None:
+            await self.start()
+        pcm = downmix_resample_to_pcm16(audio_chunk)
+        if not pcm:
+            return
+        self._audio_buffer.extend(pcm)
+        while len(self._audio_buffer) >= self._chunk_bytes:
+            frame = bytes(self._audio_buffer[: self._chunk_bytes])
+            del self._audio_buffer[: self._chunk_bytes]
+            await self._send_frame(frame)
+
+    async def _send_frame(self, frame: bytes) -> None:
+        if self._websocket is None or not frame:
+            return
+        await self._websocket.send(
+            _json_message(
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(frame).decode("ascii"),
+                }
+            )
+        )
+        self._audio_bytes_sent += len(frame)
+
+    async def _receive_events(self) -> str:
+        if self._websocket is None:
+            return ""
+        async for raw_message in self._websocket:
+            try:
+                if isinstance(raw_message, bytes):
+                    raw_message = raw_message.decode("utf-8")
+                event = json.loads(raw_message)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise OpenAIRealtimeProtocolError(
+                    f"Invalid OpenAI Realtime event: {exc}"
+                ) from exc
+            if not isinstance(event, Mapping):
+                continue
+            if await self._handle_event(event):
+                return self._final_text
+        if self._error:
+            raise OpenAIRealtimeProtocolError(self._error)
+        raise OpenAIRealtimeProtocolError(
+            "OpenAI Realtime connection closed before transcription completed"
+        )
+
+    async def _handle_event(self, event: Mapping[str, Any]) -> bool:
+        event_type = str(event.get("type") or "")
+        if event_type:
+            self._event_types.append(event_type)
+            if len(self._event_types) > 80:
+                self._event_types = self._event_types[-80:]
+
+        if event_type == "error":
+            self._error = _error_detail(event)
+            raise OpenAIRealtimeProtocolError(self._error)
+
+        if event_type in _DELTA_EVENT_TYPES:
+            delta = event.get("delta")
+            if isinstance(delta, str) and delta:
+                self._current_text += delta
+                await self._emit_delta(self._current_text)
+            return False
+
+        if event_type in _COMPLETED_EVENT_TYPES:
+            transcript = event.get("transcript")
+            if not isinstance(transcript, str):
+                transcript = event.get("text")
+            self._final_text = (
+                transcript if isinstance(transcript, str) else self._current_text
+            )
+            return True
+
+        return False
+
+    async def _emit_delta(self, text: str) -> None:
+        if not text or not should_emit_deltas():
+            return
+        await Cosmic.queue_out.put(
+            {
+                "task_id": self.task_id,
+                "is_final": False,
+                "is_transcript_delta": True,
+                "text": text,
+                "time_start": self.time_start,
+                "time_stop": self.record_stop,
+                "time_submit": self.t_submit,
+                "time_complete": time.time(),
+                "source": "mic",
+                "stream": True,
+            }
+        )
+        self._emitted_deltas = True
+
+    async def finish(self) -> Tuple[str, int, float, float, Dict[str, Any]]:
+        self.record_stop = time.time()
+        if self._websocket is None or self._receiver is None:
+            now = time.time()
+            return "", 204, now, now, self._metadata()
+        if self._audio_buffer:
+            await self._send_frame(bytes(self._audio_buffer))
+            self._audio_buffer.clear()
+
+        status = 200
+        try:
+            await self._websocket.send(
+                _json_message({"type": "input_audio_buffer.commit"})
+            )
+            self._final_text = await asyncio.wait_for(
+                self._receiver,
+                timeout=get_timeout_seconds(),
+            )
+            if not self._final_text:
+                status = 204
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            status = 502
+            self._error = f"{exc.__class__.__name__}: {exc}"
+        self.t_complete = time.time()
+        await self._close()
+        return (
+            self._final_text if status == 200 else "",
+            status,
+            self.t_submit,
+            self.t_complete,
+            self._metadata(),
+        )
+
+    async def cancel(self) -> None:
+        await self._close()
+
+    async def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._receiver is not None and not self._receiver.done():
+            self._receiver.cancel()
+            await asyncio.gather(self._receiver, return_exceptions=True)
+        if self._websocket is not None:
+            try:
+                await self._websocket.close()
+            except Exception:
+                pass
+
+    def _metadata(self) -> Dict[str, Any]:
+        return {
+            "provider": "openai",
+            "via": "openai-realtime-transcription-websocket",
+            "model": get_model(),
+            "sample_rate": _SAMPLE_RATE,
+            "audio_bytes_sent": self._audio_bytes_sent,
+            "streaming": True,
+            "emitted_deltas": self._emitted_deltas,
+            "event_types": list(self._event_types),
+            "error": self._error,
+        }
+
+
+def create_prepared_streaming_session(
+    request: StreamingTranscriptionRequest,
+) -> OpenAIStreamingSession:
+    return OpenAIStreamingSession.from_request(request)
