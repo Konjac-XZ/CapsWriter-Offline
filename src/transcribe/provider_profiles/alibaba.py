@@ -427,21 +427,114 @@ class QwenAudio3Profile:
         )
 
 
-def _legacy_context_text(context: RecognitionContext) -> tuple[str, bool]:
-    parts: list[str] = []
+def _legacy_hotword_block(
+    context: RecognitionContext,
+) -> tuple[str, bool]:
+    words = tuple(
+        dict.fromkeys(
+            hint.text.replace("\x00", "").replace("\r", " ").replace("\n", " ").strip()
+            for hint in context.hotwords
+            if hint.text.replace("\x00", "").strip()
+        )
+    )
+    if not words:
+        return "", bool(context.hotwords)
+
+    prefix = "<hot-word>\n\n"
+    suffix = "\n\n</hot-word>"
+    available = _LEGACY_CONTEXT_MAX_CHARS - len(prefix) - len(suffix)
+    lines: list[str] = []
+    used = 0
+    truncated = False
+    for word in words:
+        line = f"- {word}"
+        separator = 1 if lines else 0
+        if used + separator + len(line) > available:
+            truncated = True
+            continue
+        lines.append(line)
+        used += separator + len(line)
+
+    if not lines:
+        # Preserve at least one literal hint even if a malformed local lexicon
+        # contains a term larger than the entire compatibility prompt budget.
+        literal_budget = max(1, available - 2)
+        lines.append(f"- {words[0][:literal_budget]}")
+        truncated = True
+    joined_lines = "\n".join(lines)
+    return f"{prefix}{joined_lines}{suffix}", truncated
+
+
+def _legacy_context_text(
+    context: RecognitionContext,
+) -> tuple[str, tuple[str, ...], bool, bool, bool, bool]:
+    """Build the lossy Legacy prompt while reserving space for hotwords."""
+
+    hotword_block, hotwords_truncated = _legacy_hotword_block(context)
+    separator_length = 2 if hotword_block else 0
+    context_budget = max(
+        0,
+        _LEGACY_CONTEXT_MAX_CHARS - len(hotword_block) - separator_length,
+    )
+
+    sections: list[tuple[str, str]] = []
     if context.background:
-        parts.append(context.background)
+        sections.append(("background", context.background))
     for item in context.text_items:
         label = (
             "assistant"
             if item.kind is TextContextKind.PRIOR_ASSISTANT_REPLY
             else "user"
         )
-        parts.append(f"{label}: {item.text}")
-    text = "\n".join(parts).replace("\x00", "").strip()
-    if len(text) <= _LEGACY_CONTEXT_MAX_CHARS:
-        return text, False
-    return text[:_LEGACY_CONTEXT_MAX_CHARS].rstrip(), True
+        sections.append(("text_context", f"{label}: {item.text}"))
+
+    selected: list[str] = []
+    encoded_features: set[str] = set()
+    truncated_features: set[str] = set()
+    used = 0
+    for index, (feature, raw_text) in enumerate(sections):
+        text = raw_text.replace("\x00", "").strip()
+        if not text:
+            continue
+        separator = 1 if selected else 0
+        available = context_budget - used - separator
+        if available <= 0:
+            truncated_features.update(
+                remaining_feature
+                for remaining_feature, _remaining_text in sections[index:]
+            )
+            break
+        if len(text) > available:
+            text = text[:available].rstrip()
+            truncated_features.add(feature)
+            truncated_features.update(
+                remaining_feature
+                for remaining_feature, _remaining_text in sections[index + 1 :]
+            )
+        if text:
+            selected.append(text)
+            encoded_features.add(feature)
+            used += separator + len(text)
+        if truncated_features:
+            break
+
+    context_text = "\n".join(selected)
+    if context_text and hotword_block:
+        text = f"{context_text}\n\n{hotword_block}"
+    else:
+        text = context_text or hotword_block
+    return (
+        text,
+        tuple(
+            feature
+            for feature in ("background", "text_context")
+            if feature in truncated_features
+        ),
+        "background" in encoded_features,
+        "text_context" in encoded_features,
+        bool(hotword_block),
+        hotwords_truncated,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -501,7 +594,18 @@ class QwenAsrLegacyProfile:
                 documented=False,
                 max_chars=_LEGACY_CONTEXT_MAX_CHARS,
             ),
-            hotwords=FeatureSupport(),
+            hotwords=_support(
+                SupportStatus.CONDITIONAL,
+                MappingKind.LOSSY,
+                transport=(
+                    "system_message"
+                    if model.input_mode is InputMode.FILE_UPLOAD
+                    else "sdk_corpus_text"
+                ),
+                documented=False,
+                format="hot-word prompt block",
+                shared_max_chars=_LEGACY_CONTEXT_MAX_CHARS,
+            ),
             language_hints=_support(
                 SupportStatus.GUARANTEED,
                 MappingKind.LOSSY,
@@ -523,7 +627,14 @@ class QwenAsrLegacyProfile:
         unsupported = _unsupported_requested_options(options)
         payload: dict[str, Any] = {}
 
-        context_text, context_truncated = _legacy_context_text(context)
+        (
+            context_text,
+            context_truncated_features,
+            background_encoded,
+            text_context_encoded,
+            hotwords_encoded,
+            hotwords_truncated,
+        ) = _legacy_context_text(context)
         if context_text:
             if model.input_mode is InputMode.FILE_UPLOAD:
                 payload["messages"] = [
@@ -531,16 +642,18 @@ class QwenAsrLegacyProfile:
                 ]
             else:
                 payload["transcription_params"] = {"corpus_text": context_text}
-            if context.background:
+            if background_encoded:
                 encoded.append("background")
                 conditional.append("background")
-            if context.text_items:
+            if text_context_encoded:
                 encoded.append("text_context")
                 conditional.append("text_context")
-        if context_truncated:
-            truncated.append("text_context")
-        if context.hotwords:
-            unsupported.append("hotwords")
+            if hotwords_encoded:
+                encoded.append("hotwords")
+                conditional.append("hotwords")
+        truncated.extend(context_truncated_features)
+        if hotwords_truncated:
+            truncated.append("hotwords")
 
         languages = context.language_hints or _configured_languages(model)
         if languages:

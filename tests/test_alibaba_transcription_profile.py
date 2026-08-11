@@ -8,6 +8,7 @@ from src.transcribe.contracts import (
     EndpointingOptions,
     HintStrength,
     HotwordHint,
+    MappingKind,
     RecognitionContext,
     RecognitionOptions,
     SupportStatus,
@@ -195,7 +196,7 @@ def test_qwen_audio_3_context_enforces_per_role_and_round_limits():
     assert "text_context" in projection.report.truncated
 
 
-def test_qwen_asr_legacy_marks_context_conditional_and_hotwords_unsupported():
+def test_qwen_asr_legacy_appends_hotwords_to_lossy_file_context():
     profile = ALIBABA_PROFILES["qwen-audio-legacy"]
     model = _model(
         "qwen-audio-legacy",
@@ -221,19 +222,32 @@ def test_qwen_asr_legacy_marks_context_conditional_and_hotwords_unsupported():
 
     assert capabilities.background.status is SupportStatus.CONDITIONAL
     assert capabilities.background.constraints["documented"] is False
-    assert capabilities.hotwords.status is SupportStatus.UNSUPPORTED
+    assert capabilities.hotwords.status is SupportStatus.CONDITIONAL
+    assert capabilities.hotwords.mapping is MappingKind.LOSSY
     assert projection.payload["messages"] == [
         {
             "role": "system",
-            "content": [{"text": "安全领域\nuser: 上一句"}],
+            "content": [
+                {
+                    "text": (
+                        "安全领域\nuser: 上一句\n\n"
+                        "<hot-word>\n\n- CapsWriter\n\n</hot-word>"
+                    )
+                }
+            ],
         }
     ]
     assert projection.payload["asr_options"] == {
         "language": "zh",
         "enable_itn": False,
     }
-    assert set(projection.report.conditional) == {"background", "text_context"}
-    assert "hotwords" in projection.report.unsupported
+    assert set(projection.report.conditional) == {
+        "background",
+        "text_context",
+        "hotwords",
+    }
+    assert "hotwords" in projection.report.encoded
+    assert "hotwords" not in projection.report.unsupported
     assert "language_hints" in projection.report.truncated
 
 
@@ -247,7 +261,11 @@ def test_qwen_asr_legacy_live_projects_single_language_and_vad_controls():
     projection = profile.project(
         _target("qwen-audio-legacy", InputMode.LIVE_AUDIO),
         model,
-        RecognitionContext(background="领域词表", language_hints=("zh",)),
+        RecognitionContext(
+            background="领域词表",
+            hotwords=(HotwordHint("CapsWriter"), HotwordHint("OpenRouter")),
+            language_hints=("zh",),
+        ),
         RecognitionOptions(
             endpointing=EndpointingOptions(
                 enabled=False,
@@ -258,7 +276,9 @@ def test_qwen_asr_legacy_live_projects_single_language_and_vad_controls():
     )
 
     assert projection.payload["transcription_params"] == {
-        "corpus_text": "领域词表",
+        "corpus_text": (
+            "领域词表\n\n<hot-word>\n\n- CapsWriter\n- OpenRouter\n\n</hot-word>"
+        ),
         "language": "zh",
     }
     assert projection.payload["endpointing"] == {
@@ -266,7 +286,31 @@ def test_qwen_asr_legacy_live_projects_single_language_and_vad_controls():
         "silence_ms": 900,
         "sensitivity": -0.25,
     }
-    assert projection.report.conditional == ("background",)
+    assert projection.report.conditional == ("background", "hotwords")
+
+
+def test_qwen_asr_legacy_reserves_prompt_budget_for_hotwords():
+    profile = ALIBABA_PROFILES["qwen-audio-legacy"]
+    model = _model(
+        "qwen-audio-legacy",
+        InputMode.FILE_UPLOAD,
+        "qwen3-asr-flash",
+    )
+    projection = profile.project(
+        _target("qwen-audio-legacy", InputMode.FILE_UPLOAD),
+        model,
+        RecognitionContext(
+            background="背景" * 7000,
+            hotwords=(HotwordHint("CapsWriter"),),
+        ),
+        RecognitionOptions(),
+    )
+
+    text = projection.payload["messages"][0]["content"][0]["text"]
+    assert len(text) <= 12000
+    assert text.endswith("<hot-word>\n\n- CapsWriter\n\n</hot-word>")
+    assert "background" in projection.report.truncated
+    assert "hotwords" not in projection.report.truncated
 
 
 def test_qwen_asr_legacy_request_builder_consumes_projection(monkeypatch):
