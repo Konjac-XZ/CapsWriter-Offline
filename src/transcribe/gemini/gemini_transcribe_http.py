@@ -4,13 +4,16 @@ import asyncio
 import base64
 import io
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import httpx
 
 from src.provider.provider_settings import get_float as ps_get_float
 from src.provider.provider_settings import get_prompt as ps_get_prompt
 from src.provider.provider_settings import get_str as ps_get_str
+
+if TYPE_CHECKING:
+    from src.transcribe.contracts import BackendProjection
 
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 _HTTP2_ENABLED = True
@@ -173,6 +176,26 @@ def _build_request_body(
     return request
 
 
+def build_request_body_from_projection(
+    payload_mime: str,
+    audio_b64: str,
+    model: str,
+    projection: BackendProjection,
+    *,
+    fallback_prompt: str = "",
+) -> Dict[str, Any]:
+    """Build a Gemini request from a typed backend projection.
+
+    Only the profile's ``prompt`` field is a Gemini transport input.  Report
+    metadata such as ``mapping`` and ``response_contract`` remains local and is
+    deliberately not copied into the upstream JSON body.
+    """
+    prompt = projection.payload.get("prompt", fallback_prompt)
+    if not isinstance(prompt, str):
+        raise TypeError("Gemini projection prompt must be a string")
+    return _build_request_body(payload_mime, audio_b64, prompt, model)
+
+
 def _should_retry(status_code: int) -> bool:
     return status_code in (0, 408, 429, 500, 502, 503, 504)
 
@@ -185,6 +208,7 @@ async def transcribe_with_retries(
     record_stop: float,
     max_retries: int,
     base_delay: float,
+    projection: BackendProjection | None = None,
 ) -> Tuple[str, int, float, float, bool]:
     """
     Send audio to Gemini and return (text, status_code, t_submit, t_complete, http2_flag).
@@ -205,7 +229,16 @@ async def transcribe_with_retries(
 
     audio_b64 = _encode_audio(payload_buf)
     prompt_text = ps_get_prompt()
-    request_body = _build_request_body(payload_mime, audio_b64, prompt_text, model)
+    if projection is None:
+        request_body = _build_request_body(payload_mime, audio_b64, prompt_text, model)
+    else:
+        request_body = build_request_body_from_projection(
+            payload_mime,
+            audio_b64,
+            model,
+            projection,
+            fallback_prompt=prompt_text,
+        )
     headers = build_headers(api_key)
 
     client = get_http_client()
