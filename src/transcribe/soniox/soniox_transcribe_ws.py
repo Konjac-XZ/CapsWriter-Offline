@@ -6,8 +6,13 @@ import time
 from typing import Tuple
 
 from src.infra.cosmic import console
-from src.transcribe.openai.openai_transcribe_http import emit_transcript_delta
 from src.provider.provider_config import provider_manager
+from src.transcribe.contracts import PreparedRequestExtensions
+from src.transcribe.openai.openai_transcribe_http import emit_transcript_delta
+from src.transcribe.provider_profiles.soniox import (
+    SONIOX_REALTIME_PROFILE_ID,
+    get_soniox_projection_payload,
+)
 
 
 def _get_ws_url() -> str:
@@ -86,32 +91,21 @@ async def _ws_transcribe(
     task_id: str,
     time_start: float,
     record_stop: float,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> Tuple[str, int, float, float]:
     import websockets
 
     url = _get_ws_url()
     api_key = _get_api_key()
     model = _get_model()
-    lang_hints = _get_language_hints()
-    context = _get_context()
     non_final = _get_enable_non_final_tokens(enable_incremental_results)
-    endpoint_det = _get_enable_endpoint_detection()
-    diar = _get_enable_diarization()
-
-    # Build config message per Soniox docs
-    cfg: dict = {
-        "api_key": api_key,
-        "model": model,
-        "audio_format": "auto",
-        "enable_non_final_tokens": bool(non_final),
-        "enable_endpoint_detection": bool(endpoint_det),
-        "enable_speaker_diarization": bool(diar),
-        "client_reference_id": task_id,
-    }
-    if lang_hints:
-        cfg["language_hints"] = lang_hints
-    if context:
-        cfg["context"] = context
+    cfg = build_websocket_config(
+        api_key=api_key,
+        model=model,
+        task_id=task_id,
+        enable_non_final_tokens=non_final,
+        extensions=extensions,
+    )
 
     # Prepare audio bytes
     try:
@@ -234,6 +228,42 @@ async def _ws_transcribe(
     return current_text, status_code, t_submit, t_complete
 
 
+def build_websocket_config(
+    *,
+    api_key: str,
+    model: str,
+    task_id: str,
+    enable_non_final_tokens: bool,
+    extensions: PreparedRequestExtensions | None = None,
+) -> dict:
+    """Build realtime config, consuming only the matching typed projection."""
+
+    cfg: dict = {
+        "api_key": api_key,
+        "model": model,
+        "audio_format": "auto",
+        "enable_non_final_tokens": bool(enable_non_final_tokens),
+        "enable_endpoint_detection": bool(_get_enable_endpoint_detection()),
+        "enable_speaker_diarization": bool(_get_enable_diarization()),
+        "client_reference_id": task_id,
+    }
+    if extensions is None:
+        lang_hints = _get_language_hints()
+        if lang_hints:
+            cfg["language_hints"] = lang_hints
+        context = _get_context()
+        if context:
+            cfg["context"] = context
+    else:
+        cfg.update(
+            get_soniox_projection_payload(
+                extensions,
+                expected_profile_id=SONIOX_REALTIME_PROFILE_ID,
+            )
+        )
+    return cfg
+
+
 async def transcribe_with_retries(
     payload_buf: io.BytesIO,
     payload_mime: str,
@@ -243,6 +273,7 @@ async def transcribe_with_retries(
     record_stop: float,
     max_retries: int,
     base_delay: float,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> Tuple[str, int, float, float]:
     """Retry wrapper for Soniox WebSocket transcription with optional incremental results.
 
@@ -268,6 +299,7 @@ async def transcribe_with_retries(
                 task_id,
                 time_start,
                 record_stop,
+                extensions,
             )
             # If success or client error, stop retrying
             if status_code < 500 and status_code not in (408, 429):

@@ -13,6 +13,11 @@ from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_prompt as ps_get_prompt,
 )
+from src.transcribe.contracts import PreparedRequestExtensions
+from src.transcribe.provider_profiles.soniox import (
+    SONIOX_ASYNC_PROFILE_ID,
+    get_soniox_projection_payload,
+)
 
 
 _HTTP_CLIENT: httpx.AsyncClient | None = None
@@ -237,22 +242,13 @@ async def _upload_audio_file(
 
 
 async def _create_transcription(
-    client: httpx.AsyncClient, file_id: str, task_id: str | None
+    client: httpx.AsyncClient,
+    file_id: str,
+    task_id: str | None,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> tuple[str | None, int, str | None]:
     url = f"{get_api_base()}/v1/transcriptions"
-    body: dict = {
-        "model": get_model(),
-        "file_id": file_id,
-        "client_reference_id": task_id,
-        "enable_speaker_diarization": get_enable_diarization(),
-        "enable_language_identification": get_enable_language_identification(),
-    }
-    hints = get_language_hints()
-    if hints:
-        body["language_hints"] = hints
-    ctx = get_context()
-    if ctx:
-        body["context"] = ctx
+    body = build_transcription_body(file_id, task_id, extensions)
 
     resp = await client.post(url, json=body)
     status = resp.status_code
@@ -269,6 +265,37 @@ async def _create_transcription(
     except Exception:
         obj = {}
     return obj.get("id"), status, obj.get("status")
+
+
+def build_transcription_body(
+    file_id: str,
+    task_id: str | None,
+    extensions: PreparedRequestExtensions | None = None,
+) -> dict:
+    """Build a Soniox async request, consuming one typed projection if present."""
+
+    body: dict = {
+        "model": get_model(),
+        "file_id": file_id,
+        "client_reference_id": task_id,
+        "enable_speaker_diarization": get_enable_diarization(),
+        "enable_language_identification": get_enable_language_identification(),
+    }
+    if extensions is None:
+        hints = get_language_hints()
+        if hints:
+            body["language_hints"] = hints
+        ctx = get_context()
+        if ctx:
+            body["context"] = ctx
+    else:
+        body.update(
+            get_soniox_projection_payload(
+                extensions,
+                expected_profile_id=SONIOX_ASYNC_PROFILE_ID,
+            )
+        )
+    return body
 
 
 async def _get_transcription_status(
@@ -309,6 +336,7 @@ async def transcribe_with_retries(
     record_stop: float,
     max_retries: int,
     base_delay: float,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> Tuple[str, int, float, float, bool]:
     """Soniox REST transcription flow with upload->create->poll->fetch transcript.
 
@@ -356,7 +384,7 @@ async def transcribe_with_retries(
             # 2) Create transcription
             t_submit = time.time()
             t_id, create_status, init_state = await _create_transcription(
-                client, file_id, task_id
+                client, file_id, task_id, extensions
             )
             if not t_id:
                 status_code = create_status
