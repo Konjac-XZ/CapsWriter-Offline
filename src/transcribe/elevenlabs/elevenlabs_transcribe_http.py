@@ -8,6 +8,7 @@ from typing import Tuple
 import httpx
 
 from src.infra.cosmic import console
+from src.transcribe.contracts import PreparedRequestExtensions
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_float as ps_get_float,
@@ -70,6 +71,37 @@ def get_num_speakers() -> int | None:
 
 def get_temperature() -> float | None:
     return ps_get_float("temperature", default=None)
+
+
+def build_transcription_form(
+    extensions: PreparedRequestExtensions | None = None,
+) -> dict[str, object]:
+    """Build the multipart form from settings and typed request hints."""
+    form: dict[str, object] = {
+        "model_id": get_model(),
+        "tag_audio_events": json.dumps(get_tag_audio_events()),
+        "diarize": json.dumps(get_diarize()),
+    }
+    lang = get_language_code()
+    if lang:
+        form["language_code"] = lang
+    temp = get_temperature()
+    if temp is not None:
+        form["temperature"] = str(float(temp))
+    ns = get_num_speakers()
+    if ns is not None:
+        form["num_speakers"] = str(int(ns))
+
+    if extensions is not None:
+        for projection in extensions.backend_projections:
+            if projection.target.profile_id.strip().lower() != "elevenlabs":
+                continue
+            for key, value in projection.payload.items():
+                if key in {"tag_audio_events", "diarize"} and isinstance(value, bool):
+                    form[key] = json.dumps(value)
+                else:
+                    form[key] = value
+    return form
 
 
 def build_limits() -> httpx.Limits:
@@ -205,27 +237,13 @@ async def transcribe_with_retries(
     record_stop: float,
     max_retries: int,
     base_delay: float,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> Tuple[str, int, float, float, bool]:
     """Retry wrapper for ElevenLabs synchronous STT.
 
     Returns (text_result, status_code, t_submit, t_complete, http2_enabled).
     """
-    # Build form
-    form: dict = {
-        "model_id": get_model(),
-        # Tagging audio events on by default, can be toggled
-        "tag_audio_events": json.dumps(get_tag_audio_events()),
-        "diarize": json.dumps(get_diarize()),
-    }
-    lang = get_language_code()
-    if lang:
-        form["language_code"] = lang
-    temp = get_temperature()
-    if temp is not None:
-        form["temperature"] = str(float(temp))
-    ns = get_num_speakers()
-    if ns is not None:
-        form["num_speakers"] = str(int(ns))
+    form = build_transcription_form(extensions)
 
     # File field
     fname = "mic.mp3" if payload_mime == "audio/mpeg" else "mic.wav"

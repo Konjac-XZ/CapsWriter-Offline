@@ -6,6 +6,7 @@ import random
 from typing import Tuple
 
 from src.infra.cosmic import console
+from src.transcribe.contracts import PreparedRequestExtensions
 from src.transcribe.openai.openai_transcribe_http import emit_transcript_delta
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
@@ -135,6 +136,31 @@ def _make_audio_input_data_uri(payload_bytes: bytes, payload_mime: str) -> str:
     return f"data:{mime};base64,{encoded}"
 
 
+def build_transcription_inputs(
+    audio_input: object,
+    language: str,
+    prompt: str | None = None,
+    temperature: float | None = None,
+    extensions: PreparedRequestExtensions | None = None,
+) -> dict[str, object]:
+    """Build model inputs and consume a schema-specific projection."""
+    inputs: dict[str, object] = {
+        "language": language,
+        _get_input_key(): audio_input,
+    }
+    projected: dict[str, object] = {}
+    if extensions is not None:
+        for projection in extensions.backend_projections:
+            if projection.target.profile_id.strip().lower() == "replicate":
+                projected.update(projection.payload)
+    if prompt and not ({"prompt", "initial_prompt"} & projected.keys()):
+        inputs["prompt"] = prompt
+    if temperature is not None:
+        inputs["temperature"] = float(temperature)
+    inputs.update(projected)
+    return inputs
+
+
 async def _incremental_results_run(
     audio_input,
     language: str,
@@ -143,6 +169,7 @@ async def _incremental_results_run(
     record_stop: float,
     prompt: str | None = None,
     temperature: float | None = None,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> Tuple[str, int, float, float]:
     import replicate
 
@@ -153,11 +180,9 @@ async def _incremental_results_run(
     except Exception:
         pass
     _log_send_info(model, input_key, audio_input, None)
-    inputs = {"language": language, input_key: audio_input}
-    if prompt:
-        inputs["prompt"] = prompt
-    if temperature is not None:
-        inputs["temperature"] = float(temperature)
+    inputs = build_transcription_inputs(
+        audio_input, language, prompt, temperature, extensions
+    )
 
     t_submit = time.time()
     current = ""
@@ -190,6 +215,7 @@ async def _nonstream_run(
     language: str,
     prompt: str | None = None,
     temperature: float | None = None,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> Tuple[str, int, float, float]:
     import replicate
 
@@ -200,11 +226,9 @@ async def _nonstream_run(
     except Exception:
         pass
     _log_send_info(model, input_key, audio_input, None)
-    inputs = {"language": language, input_key: audio_input}
-    if prompt:
-        inputs["prompt"] = prompt
-    if temperature is not None:
-        inputs["temperature"] = float(temperature)
+    inputs = build_transcription_inputs(
+        audio_input, language, prompt, temperature, extensions
+    )
 
     t_submit = time.time()
     try:
@@ -234,6 +258,7 @@ async def transcribe_with_retries(
     base_delay: float,
     prompt: str | None = None,
     temperature: float | None = None,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> Tuple[str, int, float, float]:
     """Replicate retry wrapper. Tries incremental results first, then falls back with backoff."""
     _ensure_token()
@@ -278,13 +303,14 @@ async def transcribe_with_retries(
                     record_stop,
                     prompt,
                     temperature,
+                    extensions,
                 )
                 if status_code == 200:
                     break
             # Non-incremental path or retry after incremental result delivery failure
             run_input = _build_audio_input()
             text_result, status_code, t_submit, t_complete = await _nonstream_run(
-                run_input, language, prompt, temperature
+                run_input, language, prompt, temperature, extensions
             )
             if status_code == 200:
                 break

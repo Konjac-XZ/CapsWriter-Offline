@@ -7,6 +7,7 @@ import time
 from typing import Tuple
 
 import httpx
+from src.transcribe.contracts import PreparedRequestExtensions
 from src.infra.response_parse import (
     extract_text_from_body,
     extract_json_from_labeled_line,
@@ -68,6 +69,20 @@ def get_language() -> str:
     return (
         ps_get_str("language", env="OPENAI_TRANSCRIBE_LANGUAGE", default="zh") or "zh"
     )
+
+
+def apply_request_extensions(
+    data_form: dict[str, object],
+    extensions: PreparedRequestExtensions | None,
+) -> dict[str, object]:
+    """Overlay the typed OpenAI projection on a multipart request form."""
+    prepared = dict(data_form)
+    if extensions is None:
+        return prepared
+    for projection in extensions.backend_projections:
+        if projection.target.profile_id.strip().lower() == "openai":
+            prepared.update(projection.payload)
+    return prepared
 
 
 def is_incremental_results_enabled() -> bool:
@@ -469,6 +484,7 @@ async def transcribe_with_retries(
     record_stop: float,
     max_retries: int,
     base_delay: float,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> tuple[str, int, float, float, bool]:
     """Retry wrapper that recreates the persistent client before each retry.
 
@@ -479,6 +495,7 @@ async def transcribe_with_retries(
     status_code = 0
     t_submit = time.time()
     t_complete = t_submit
+    prepared_data_form = apply_request_extensions(data_form_base, extensions)
 
     from httpx import (
         ReadTimeout,
@@ -511,7 +528,7 @@ async def transcribe_with_retries(
             if attempt == 0
             else (enable_incremental_results and (attempt == 1))
         )
-        data_form = dict(data_form_base)
+        data_form = dict(prepared_data_form)
         # Provider requires the 'stream' option to be sent as a string; always include it explicitly
         data_form["stream"] = "true" if attempt_incremental_results else "false"
         files = {"file": (fname, payload_buf, payload_mime)}
