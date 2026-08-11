@@ -83,7 +83,12 @@ class HotwordHint:
 
 @dataclass(frozen=True, slots=True)
 class RecognitionContext:
-    """Immutable semantic hints captured for one logical ASR request."""
+    """Immutable semantic hints captured for one logical ASR request.
+
+    ``text_items`` are ordered chronologically from oldest to newest.  Backend
+    profiles that require a different wire order must transform that order at
+    projection time.
+    """
 
     background: str | None = None
     text_items: tuple[TextContextItem, ...] = ()

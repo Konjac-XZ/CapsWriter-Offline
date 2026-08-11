@@ -1,6 +1,7 @@
 from types import MappingProxyType
 
 from src.provider.domain import InputMode, ModelRef, ResolvedModel
+from src.provider import provider_settings
 from src.transcribe.context_builder import (
     build_recognition_context,
     build_recognition_options,
@@ -44,8 +45,8 @@ def test_builder_keeps_background_hotwords_and_languages_semantically_separate(
     assert [hint.text for hint in context.hotwords] == ["CapsWriter", "OpenRouter"]
     assert context.language_hints == ("zh", "en")
     assert [(item.kind, item.text) for item in context.text_items] == [
-        (TextContextKind.FOREGROUND_TEXT, "current editor text"),
         (TextContextKind.PRIOR_USER_TRANSCRIPT, "earlier dictation"),
+        (TextContextKind.FOREGROUND_TEXT, "current editor text"),
     ]
     assert context.captured_at == 123.0
 
@@ -88,12 +89,16 @@ def test_options_builder_reads_only_canonical_cross_provider_controls():
 def test_builder_preserves_explicit_cross_role_context_order(monkeypatch):
     monkeypatch.setattr("src.transcribe.context_builder.load_words", lambda: [])
     ordered = (
-        # Some backends require newest-to-oldest while others preserve dialog
-        # order. The capture layer, not this builder, owns that decision.
-        TextContextItem(TextContextKind.PRIOR_ASSISTANT_REPLY, "new reply"),
         TextContextItem(TextContextKind.PRIOR_USER_TRANSCRIPT, "older input"),
+        TextContextItem(TextContextKind.PRIOR_ASSISTANT_REPLY, "new reply"),
     )
 
     context = build_recognition_context(_resolved({}), text_items=ordered)
 
     assert context.text_items == ordered
+
+
+def test_legacy_prompt_reader_does_not_append_user_lexicon(monkeypatch):
+    monkeypatch.setattr(provider_settings, "get_context_prompt", lambda: "meeting")
+
+    assert provider_settings.get_prompt() == "meeting"

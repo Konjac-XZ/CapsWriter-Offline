@@ -172,9 +172,11 @@ def get_context_prompt() -> str:
 
 
 def get_prompt() -> str:
-    from src.infra.user_lexicon import (
-        get_hot_word_block,
-    )  # local import to avoid circular deps
+    """Return only semantic background context for legacy prompt consumers.
 
-    base = get_context_prompt()
-    return base + get_hot_word_block() if base else base
+    User lexicon entries are hotword hints, not prompt text.  The typed ASR
+    request builder loads them separately and each backend profile decides
+    whether they map to a native hotword field, a lossy prompt, or nowhere.
+    """
+
+    return get_context_prompt()

@@ -72,6 +72,7 @@ class UnsupportedBackendProfile:
 
 _UNSUPPORTED_PROFILE = UnsupportedBackendProfile()
 _PROFILES: dict[str, BackendProfile] = {}
+_BUILTINS_LOADED = False
 
 
 def register_backend_profile(profile_id: str, profile: BackendProfile) -> None:
@@ -83,5 +84,18 @@ def register_backend_profile(profile_id: str, profile: BackendProfile) -> None:
     _PROFILES[normalized] = profile
 
 
+def load_builtin_backend_profiles() -> None:
+    """Register bundled profiles once, after the registry is initialized."""
+    global _BUILTINS_LOADED
+    if _BUILTINS_LOADED:
+        return
+    from src.transcribe.provider_profiles import BUILTIN_BACKEND_PROFILES
+
+    for profile_id, profile in BUILTIN_BACKEND_PROFILES.items():
+        register_backend_profile(profile_id, profile)
+    _BUILTINS_LOADED = True
+
+
 def get_backend_profile(profile_id: str) -> BackendProfile:
+    load_builtin_backend_profiles()
     return _PROFILES.get(str(profile_id).strip().lower(), _UNSUPPORTED_PROFILE)

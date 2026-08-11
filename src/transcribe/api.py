@@ -3,6 +3,10 @@ from typing import Any, Dict, Tuple
 
 from src.provider.domain import ResolvedModel, TranscriptionRequest
 from src.transcribe.contracts import RecognitionContext, RecognitionOptions
+from src.transcribe.context_builder import (
+    build_recognition_context,
+    build_recognition_options,
+)
 from src.transcribe.openai.openai_transcribe_http import (
     is_incremental_results_enabled as _get_incremental_results_flag,
 )
@@ -44,7 +48,6 @@ async def transcribe_audio(
     base_delay: float,
     context: RecognitionContext | None = None,
     options: RecognitionOptions | None = None,
-    request_context: Any = None,
     resolved_model: ResolvedModel | None = None,
 ) -> Tuple[str, int, float, float, Dict[str, Any]]:
     """Provider-agnostic transcription entry point.
@@ -60,6 +63,8 @@ async def transcribe_audio(
             raise RuntimeError("Transcription provider catalog is unavailable")
         resolved_model = provider_manager.resolve_model()
     provider = make_provider(resolved_model.adapter_type)
+    resolved_context = context or build_recognition_context(resolved_model)
+    resolved_options = options or build_recognition_options(resolved_model)
     request = TranscriptionRequest(
         payload_buf=payload_buf,
         payload_mime=payload_mime,
@@ -69,9 +74,8 @@ async def transcribe_audio(
         max_retries=max_retries,
         base_delay=base_delay,
         model=resolved_model,
-        context=context or RecognitionContext(),
-        options=options or RecognitionOptions(),
-        request_context=request_context,
+        context=resolved_context,
+        options=resolved_options,
     )
     result = await provider.transcribe_request(request)
     return (

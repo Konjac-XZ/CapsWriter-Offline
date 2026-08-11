@@ -133,10 +133,6 @@ class TranscriptionRequest:
     extensions: PreparedRequestExtensions = field(
         default_factory=PreparedRequestExtensions.empty
     )
-    # Transitional bridge for providers that have not migrated from the
-    # PolishRequestContext-shaped payload yet. Remove after every adapter reads
-    # ``context`` and ``options`` instead.
-    request_context: Any = None
 
     def with_prepared_extensions(
         self,
@@ -156,7 +152,6 @@ class TranscriptionRequest:
             options=self.options,
             execution_plan=plan,
             extensions=extensions,
-            request_context=self.request_context,
         )
 
 

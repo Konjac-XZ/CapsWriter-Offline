@@ -68,16 +68,7 @@ def build_recognition_context(
     with use_resolved_model(model):
         background = get_context_prompt()
 
-    ordered_items: list[TextContextItem] = []
-    if foreground_text and foreground_text.strip():
-        ordered_items.append(
-            TextContextItem(
-                TextContextKind.FOREGROUND_TEXT,
-                foreground_text,
-                priority=100,
-            )
-        )
-    ordered_items.extend(text_items)
+    ordered_items: list[TextContextItem] = list(text_items)
     ordered_items.extend(
         TextContextItem(
             TextContextKind.PRIOR_USER_TRANSCRIPT,
@@ -96,6 +87,14 @@ def build_recognition_context(
         for text in prior_assistant_replies
         if str(text).strip()
     )
+    if foreground_text and foreground_text.strip():
+        ordered_items.append(
+            TextContextItem(
+                TextContextKind.FOREGROUND_TEXT,
+                foreground_text,
+                priority=100,
+            )
+        )
     kwargs: dict[str, Any] = {}
     if captured_at is not None:
         kwargs["captured_at"] = captured_at
@@ -158,15 +157,6 @@ def enrich_recognition_context(
     if captured is None:
         return base
     items = list(base.text_items)
-    textbox = captured.captured_textbox_context
-    if textbox is not None and textbox.text.strip():
-        items.append(
-            TextContextItem(
-                TextContextKind.FOREGROUND_TEXT,
-                textbox.text,
-                priority=100,
-            )
-        )
     items.extend(
         TextContextItem(
             TextContextKind.PRIOR_USER_TRANSCRIPT,
@@ -176,6 +166,15 @@ def enrich_recognition_context(
         for text in captured.asr_history
         if text.strip()
     )
+    textbox = captured.captured_textbox_context
+    if textbox is not None and textbox.text.strip():
+        items.append(
+            TextContextItem(
+                TextContextKind.FOREGROUND_TEXT,
+                textbox.text,
+                priority=100,
+            )
+        )
     return RecognitionContext(
         background=base.background,
         text_items=tuple(items),

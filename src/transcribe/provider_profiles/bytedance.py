@@ -65,9 +65,9 @@ def _context_payload(
     if context.hotwords:
         body["hotwords"] = [{"word": hint.text} for hint in context.hotwords]
 
-    # The API requires newest-to-oldest ordering.  RecognitionContext preserves
-    # capture order, so do not sort by kind or priority at the provider seam.
-    context_data = [{"text": item.text} for item in context.text_items]
+    # RecognitionContext is chronological, while this API requires
+    # newest-to-oldest dialogue context.
+    context_data = [{"text": item.text} for item in reversed(context.text_items)]
     if context.background:
         context_data.append({"text": context.background})
     truncated = len(context_data) > _MAX_CONTEXT_TURNS

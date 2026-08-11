@@ -87,6 +87,25 @@ class _PromptProfile:
         )
 
 
+class _LossyPromptProfile(_PromptProfile):
+    def project(
+        self,
+        target: BackendTarget,
+        model: ResolvedModel,
+        context: RecognitionContext,
+        options: RecognitionOptions,
+    ) -> BackendProjection:
+        projection = super().project(target, model, context, options)
+        return BackendProjection(
+            target=target,
+            payload=projection.payload,
+            report=ProjectionReport(
+                encoded=("hotwords",),
+                conditional=("hotwords",),
+            ),
+        )
+
+
 class _PreparedAdapter(_Adapter):
     received_request: TranscriptionRequest | None = None
 
@@ -159,3 +178,35 @@ def test_request_is_projected_once_before_the_transport_receives_it():
     assert dict(prepared.extensions.backend_projections[0].payload) == {
         "hotwords": ["CapsWriter"]
     }
+
+
+def test_conditional_projection_never_becomes_a_guaranteed_request():
+    register_backend_profile("lossy-prompt-test", _LossyPromptProfile())
+
+    class LossyAdapter(_PreparedAdapter):
+        def resolve_execution_plan(self, model: ResolvedModel) -> ExecutionPlan:
+            del model
+            return ExecutionPlan.single(
+                adapter_type=self.name(),
+                endpoint="file_upload",
+                provider_slug="lossy-prompt-test",
+                profile_id="lossy-prompt-test",
+            )
+
+    adapter = LossyAdapter()
+    request = TranscriptionRequest(
+        payload_buf=io.BytesIO(b"audio"),
+        payload_mime="audio/wav",
+        task_id="task",
+        time_start=0.0,
+        record_stop=1.0,
+        max_retries=1,
+        base_delay=0.0,
+        model=_resolved(),
+        context=RecognitionContext(hotwords=(HotwordHint("CapsWriter"),)),
+    )
+
+    asyncio.run(adapter.transcribe_request(request))
+
+    assert adapter.received_request is not None
+    assert adapter.received_request.extensions.guarantee is SupportStatus.CONDITIONAL

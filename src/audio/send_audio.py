@@ -28,9 +28,18 @@ from src.transcribe.openai.openai_transcribe_audio import preprocess_audio
 from src.transcribe.openai.openai_transcribe_audio import make_audio_payload
 from src.transcribe.openai.openai_transcribe_audio import get_mp3_bitrate
 from src.transcribe.api import transcribe_audio
+from src.transcribe.context_builder import (
+    build_recognition_context,
+    build_recognition_options,
+    enrich_recognition_context,
+)
 from src.transcribe.providers import make_provider
 from src.transcribe.streaming import StreamingTranscriptionSession
-from src.polish.llm_polish import prefetch_request_context, should_polish_text
+from src.polish.llm_polish import (
+    PolishRequestContext,
+    prefetch_request_context,
+    should_polish_text,
+)
 
 
 def _emit_status_overlay(action: str, state: str | None = None) -> None:
@@ -259,8 +268,12 @@ async def _submit_payload(
             name=f"request_context:{task_id}",
         )
         owns_context_task = True
-    request_context, asr_context_timed_out = await _await_qwen_asr_context(
+    captured_context, asr_context_timed_out = await _await_qwen_asr_context(
         context_task, resolved_model
+    )
+    recognition_context = enrich_recognition_context(
+        build_recognition_context(resolved_model),
+        captured_context,
     )
 
     t_presubmit = time.time()
@@ -279,7 +292,8 @@ async def _submit_payload(
         record_stop,
         max_retries,
         base_delay,
-        request_context=request_context,
+        context=recognition_context,
+        options=build_recognition_options(resolved_model),
         resolved_model=resolved_model,
     )
     if isinstance(transport_info, dict):
@@ -352,7 +366,7 @@ async def _submit_payload(
 async def _await_qwen_asr_context(
     context_task: asyncio.Task | None,
     resolved_model: ResolvedModel,
-) -> tuple[object | None, bool]:
+) -> tuple[PolishRequestContext | None, bool]:
     if resolved_model.adapter_type != "qwen-audio" or context_task is None:
         return None, False
     try:

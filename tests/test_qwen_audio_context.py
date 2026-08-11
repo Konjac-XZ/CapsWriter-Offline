@@ -9,6 +9,7 @@ from src.polish import llm_polish
 from src.polish import context_providers
 from src.polish.textbox_context import TextBoxContext
 from src.provider.domain import InputMode, ModelRef, ResolvedModel
+from src.transcribe.contracts import RecognitionContext, TextContextKind
 from src.transcribe.qwen_audio import qwen_audio_transcribe_http as qwen_audio
 
 
@@ -281,7 +282,14 @@ def test_asr_context_timeout_does_not_cancel_shared_capture(monkeypatch):
 
 
 def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
-    marker = object()
+    marker = SimpleNamespace(
+        captured_textbox_context=TextBoxContext(
+            text="current editor context",
+            source="test",
+        ),
+        asr_history=["previous transcript"],
+        prepared_at=123.0,
+    )
     received = {}
 
     monkeypatch.setattr(
@@ -292,7 +300,7 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
     monkeypatch.setattr(send_audio, "should_polish_text", lambda text: False)
 
     async def fake_transcribe_audio(*args, **kwargs):
-        received["context"] = kwargs.get("request_context")
+        received["context"] = kwargs.get("context")
         now = time.time()
         return "识别结果", 200, now, now, {"http2": True}
 
@@ -325,6 +333,7 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
                     input_modes={InputMode.FILE_UPLOAD},
                     ref=ModelRef("qwen", "flash"),
                     incremental_output=False,
+                    settings={},
                 ),
             ),
         )
@@ -334,7 +343,13 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
     submitted, message = asyncio.run(run_case())
 
     assert submitted is True
-    assert received["context"] is marker
+    context = received["context"]
+    assert isinstance(context, RecognitionContext)
+    assert context.captured_at == 123.0
+    assert [(item.kind, item.text) for item in context.text_items] == [
+        (TextContextKind.PRIOR_USER_TRANSCRIPT, "previous transcript"),
+        (TextContextKind.FOREGROUND_TEXT, "current editor context"),
+    ]
     assert message["text"] == "识别结果"
 
 

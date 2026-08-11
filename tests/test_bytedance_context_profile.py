@@ -57,12 +57,12 @@ def _extensions(profile_id: str, mode: InputMode) -> PreparedRequestExtensions:
             background="技术会议，讨论 CapsWriter",
             text_items=(
                 TextContextItem(
-                    TextContextKind.PRIOR_ASSISTANT_REPLY,
-                    "最近一轮助手回答",
-                ),
-                TextContextItem(
                     TextContextKind.PRIOR_USER_TRANSCRIPT,
                     "最近一轮用户提问",
+                ),
+                TextContextItem(
+                    TextContextKind.PRIOR_ASSISTANT_REPLY,
+                    "最近一轮助手回答",
                 ),
             ),
             hotwords=(HotwordHint("CapsWriter"), HotwordHint("豆包")),
@@ -143,8 +143,8 @@ def test_profile_caps_dialogue_at_twenty_entries_and_reports_truncation():
     context_json = projection.payload["request"]["corpus"]["context"]
     context_data = json.loads(context_json)["context_data"]
     assert len(context_data) == 20
-    assert context_data[0] == {"text": "turn 0"}
-    assert context_data[-1] == {"text": "turn 19"}
+    assert context_data[0] == {"text": "turn 20"}
+    assert context_data[-1] == {"text": "turn 1"}
     assert set(projection.report.truncated) == {"background", "text_context"}
     assert projection.report.omitted == ("background",)
 
