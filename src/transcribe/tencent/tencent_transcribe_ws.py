@@ -9,7 +9,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Mapping
-from typing import Any, Dict, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Tuple
 from urllib.parse import urlencode
 
 import numpy as np
@@ -21,12 +21,19 @@ from src.provider.provider_settings import (
     get_int as ps_get_int,
     get_str as ps_get_str,
 )
+from src.transcribe.contracts import PreparedRequestExtensions
 from src.transcribe.streaming import StreamingTranscriptionSession
+
+if TYPE_CHECKING:
+    from src.provider.domain import StreamingTranscriptionRequest
 
 _DEFAULT_HOST = "asr.cloud.tencent.com"
 _DEFAULT_ENGINE = "Hy-ASR-3.0-preview"
 _SAMPLE_RATE = 16000
 _MAX_AUDIO_SECONDS = 60
+_EXTENSION_QUERY_FIELDS = frozenset(
+    {"convert_num_mode", "filter_modal", "filter_punc", "needvad"}
+)
 
 
 class TencentProtocolError(RuntimeError):
@@ -88,11 +95,29 @@ def should_emit_deltas() -> bool:
     )
 
 
+def query_options_from_extensions(
+    extensions: PreparedRequestExtensions,
+) -> dict[str, int]:
+    """Extract allowlisted Tencent query fields from a prepared projection."""
+    for projection in extensions.backend_projections:
+        slug = (projection.target.provider_slug or "").strip().casefold()
+        profile_id = projection.target.profile_id.strip().casefold()
+        if slug != "tencent" and not profile_id.startswith("tencent"):
+            continue
+        return {
+            key: int(value)
+            for key, value in projection.payload.items()
+            if key in _EXTENSION_QUERY_FIELDS
+        }
+    return {}
+
+
 def build_query_params(
     voice_id: str,
     *,
     timestamp: int | None = None,
     nonce: int | None = None,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> dict[str, str | int]:
     now = int(time.time()) if timestamp is None else timestamp
     params: dict[str, str | int] = {
@@ -111,6 +136,8 @@ def build_query_params(
     convert_num_mode = ps_get_int("convert_num_mode", default=1)
     if convert_num_mode is not None:
         params["convert_num_mode"] = convert_num_mode
+    if extensions is not None:
+        params.update(query_options_from_extensions(extensions))
     return params
 
 
@@ -128,6 +155,7 @@ def build_websocket_url(
     *,
     timestamp: int | None = None,
     nonce: int | None = None,
+    extensions: PreparedRequestExtensions | None = None,
 ) -> str:
     app_id = get_app_id()
     secret_id = get_secret_id()
@@ -138,7 +166,12 @@ def build_websocket_url(
             "and secret_key, or set TENCENT_ASR_APP_ID, "
             "TENCENT_ASR_SECRET_ID, and TENCENT_ASR_SECRET_KEY."
         )
-    params = build_query_params(voice_id, timestamp=timestamp, nonce=nonce)
+    params = build_query_params(
+        voice_id,
+        timestamp=timestamp,
+        nonce=nonce,
+        extensions=extensions,
+    )
     params["signature"] = sign_query(app_id, params, secret_key)
     return f"wss://{get_host()}/asr/v2/{app_id}?{urlencode(sorted(params.items()))}"
 
@@ -184,7 +217,13 @@ def join_segments(segments: Mapping[int, str]) -> str:
 
 
 class TencentStreamingSession(StreamingTranscriptionSession):
-    def __init__(self, task_id: str, time_start: float) -> None:
+    def __init__(
+        self,
+        task_id: str,
+        time_start: float,
+        *,
+        extensions: PreparedRequestExtensions | None = None,
+    ) -> None:
         self.task_id = task_id
         self.time_start = time_start
         self.record_stop = time_start
@@ -198,15 +237,28 @@ class TencentStreamingSession(StreamingTranscriptionSession):
         self._chunk_bytes = _SAMPLE_RATE * 2 * get_chunk_ms() // 1000
         self._audio_bytes_sent = 0
         self._segments: dict[int, str] = {}
+        self._segment_timestamps: dict[int, tuple[int, int]] = {}
         self._last_text = ""
         self._emitted_deltas = False
         self._closed = False
+        self._extensions = extensions or PreparedRequestExtensions.empty()
+
+    @classmethod
+    def from_request(
+        cls,
+        request: StreamingTranscriptionRequest,
+    ) -> TencentStreamingSession:
+        return cls(
+            request.task_id,
+            request.time_start,
+            extensions=request.extensions,
+        )
 
     async def start(self) -> None:
         if self._websocket is not None:
             return
         self._connection = websockets.connect(
-            build_websocket_url(self._voice_id),
+            build_websocket_url(self._voice_id, extensions=self._extensions),
             open_timeout=get_timeout_seconds(),
             close_timeout=5,
             max_size=8 * 1024 * 1024,
@@ -261,6 +313,10 @@ class TencentStreamingSession(StreamingTranscriptionSession):
                 text = str(result.get("voice_text_str") or "").strip()
                 if text:
                     self._segments[index] = text
+                    start_time = result.get("start_time")
+                    end_time = result.get("end_time")
+                    if isinstance(start_time, int) and isinstance(end_time, int):
+                        self._segment_timestamps[index] = (start_time, end_time)
                     full_text = join_segments(self._segments)
                     if full_text and full_text != self._last_text:
                         self._last_text = full_text
@@ -337,5 +393,16 @@ class TencentStreamingSession(StreamingTranscriptionSession):
             "audio_bytes_sent": self._audio_bytes_sent,
             "streaming": True,
             "emitted_deltas": self._emitted_deltas,
+            "sentence_timestamps": tuple(
+                {
+                    "index": index,
+                    "start_time": timing[0],
+                    "end_time": timing[1],
+                }
+                for index, timing in sorted(self._segment_timestamps.items())
+            ),
+            "projected_query_options": tuple(
+                sorted(query_options_from_extensions(self._extensions))
+            ),
             "error": error,
         }

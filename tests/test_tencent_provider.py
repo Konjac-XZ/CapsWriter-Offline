@@ -78,12 +78,33 @@ def test_response_revisions_replace_same_index_and_join_stable_segments(monkeypa
         def __init__(self):
             self.responses = iter(
                 (
-                    {"code": 0, "result": {"index": 0, "voice_text_str": "实时"}},
                     {
                         "code": 0,
-                        "result": {"index": 0, "voice_text_str": "实时语音"},
+                        "result": {
+                            "index": 0,
+                            "start_time": 0,
+                            "end_time": 100,
+                            "voice_text_str": "实时",
+                        },
                     },
-                    {"code": 0, "result": {"index": 1, "voice_text_str": "识别"}},
+                    {
+                        "code": 0,
+                        "result": {
+                            "index": 0,
+                            "start_time": 0,
+                            "end_time": 200,
+                            "voice_text_str": "实时语音",
+                        },
+                    },
+                    {
+                        "code": 0,
+                        "result": {
+                            "index": 1,
+                            "start_time": 210,
+                            "end_time": 300,
+                            "voice_text_str": "识别",
+                        },
+                    },
                     {"code": 0, "final": 1},
                 )
             )
@@ -112,6 +133,10 @@ def test_response_revisions_replace_same_index_and_join_stable_segments(monkeypa
         "实时语音识别",
     ]
     assert messages[-1]["transcript_revision_mode"] == "full_text"
+    assert session._metadata(error=None)["sentence_timestamps"] == (
+        {"index": 0, "start_time": 0, "end_time": 200},
+        {"index": 1, "start_time": 210, "end_time": 300},
+    )
 
 
 def test_protocol_error_exposes_upstream_code():
