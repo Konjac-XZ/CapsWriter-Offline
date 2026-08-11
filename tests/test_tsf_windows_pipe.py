@@ -25,7 +25,7 @@ def test_pipe_server_does_not_cap_loaded_tip_clients_at_sixteen():
     assert PIPE_UNLIMITED_INSTANCES == 255
 
 
-def test_tsf_transport_uses_event_waits_instead_of_fixed_polling():
+def test_tsf_transport_uses_event_waits_with_bounded_background_recovery():
     broker_source = inspect.getsource(WindowsNamedPipeBroker)
     native_source = (
         Path(__file__).parents[1]
@@ -39,7 +39,9 @@ def test_tsf_transport_uses_event_waits_instead_of_fixed_polling():
     assert "wait(0.01)" not in broker_source
     assert "WaitForMultipleObjects" in broker_source
     assert "PeekNamedPipe" not in native_source
-    assert "kBackgroundPollMs" not in native_source
+    assert "constexpr DWORD kBackgroundRecoveryPollMs = 1000;" in native_source
+    assert "WaitForPipeWake(kBackgroundRecoveryPollMs);" in native_source
+    assert "WaitForPipeWake(INFINITE);" not in native_source
     assert "kConnectedPollMs" not in native_source
     assert "SetWinEventHook" in native_source
     assert "FILE_FLAG_OVERLAPPED" in native_source

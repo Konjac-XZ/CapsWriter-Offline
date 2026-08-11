@@ -75,6 +75,11 @@ constexpr std::size_t kTrackingMaximumPrefixRecoveryCharacters = 16;
 constexpr LONG kTrackingSnapshotSurroundingCharacters = 1024;
 constexpr DWORD kDisconnectedRetryInitialMs = 100;
 constexpr DWORD kDisconnectedRetryMaximumMs = 5000;
+// Foreground WinEvents are the fast path, but Electron startup can briefly
+// transfer focus between sibling processes and coalesce a foreground wake.
+// Keep a low-frequency recovery check so a loaded TIP cannot sleep forever
+// after missing that transition.
+constexpr DWORD kBackgroundRecoveryPollMs = 1000;
 constexpr std::size_t kMaximumOutgoingFrames = 256;
 constexpr LONG kContextSurroundingCharacters = 4096;
 constexpr std::size_t kContextSelectionCharacters = 4096;
@@ -2110,7 +2115,7 @@ private:
         DWORD retry_delay_ms = kDisconnectedRetryInitialMs;
         while (!stop_pipe_.load()) {
             if (!IsForegroundProcess()) {
-                WaitForPipeWake(INFINITE);
+                WaitForPipeWake(kBackgroundRecoveryPollMs);
                 continue;
             }
             HANDLE connected_pipe = CreateFileW(
