@@ -21,6 +21,7 @@ from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_float as ps_get_float,
 )
+from src.transcribe.openai.request_headers import get_openai_gateway_headers
 
 
 # 全局可复用 HTTP 客户端，启用 keep-alive/可选 HTTP/2，减少重复握手
@@ -142,6 +143,7 @@ def build_headers() -> dict:
         "Accept": "application/json",
         "Authorization": f"Bearer {get_api_key()}",
     }
+    headers.update(get_openai_gateway_headers())
     if not should_reuse_http_client():
         headers["Connection"] = "close"
     return headers

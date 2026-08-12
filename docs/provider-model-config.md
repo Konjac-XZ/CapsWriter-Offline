@@ -132,6 +132,52 @@ The older provider uses `name: OpenAI Legacy` and exposes only
 same API key and base URL today while remaining independently configurable for
 a future compatible endpoint.
 
+## Vercel and Cloudflare AI Gateway placeholders
+
+The local catalog also contains `vercel-ai-gateway.yaml` and
+`cloudflare-ai-gateway.yaml`. Both deliberately remain experimental and are not
+selected by default. Their target models are the current `GPT Live Transcribe`
+and `GPT Transcribe`; `GPT-4o Transcribe` is not used as a substitute.
+
+Vercel's public model catalog does not yet expose either target model. Its live
+transcription catalog does expose `openai/gpt-realtime-whisper`, so the local
+`vercel-ai-gateway/gpt-live-transcribe` entry keeps the target display identity
+but temporarily routes to that upstream model. The file-transcription entry is
+declared as `openai/gpt-transcribe` ahead of availability and can return
+`model_not_found` until Vercel publishes it. Vercel uses its AI SDK v4
+transcription protocol rather than OpenAI's wire format:
+
+- file audio is JSON-posted to
+  `https://ai-gateway.vercel.sh/v4/ai/transcription-model` with Base64 audio,
+  `mediaType`, model headers, and `providerOptions.openai`;
+- live audio opens the matching `/transcription-model?ai-model-id=...`
+  WebSocket, sends a `transcription-stream.start` JSON frame, raw 24 kHz PCM16
+  binary frames, and a `transcription-stream.audio-done` frame;
+- the desktop client may authenticate the WebSocket directly with its Gateway
+  API key. The short-lived browser token flow is not needed because CapsWriter
+  is not exposing credentials to browser code.
+
+Cloudflare uses the provider-native OpenAI route:
+
+```text
+https://gateway.ai.cloudflare.com/v1/<account-id>/<gateway-id>/openai
+wss://gateway.ai.cloudflare.com/v1/<account-id>/<gateway-id>/openai?model=gpt-live-transcribe
+```
+
+Set `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_GATEWAY_ID`,
+`CLOUDFLARE_AI_GATEWAY_API_TOKEN`, and `OPENAI_API_KEY`. The OpenAI key remains
+in `Authorization`; the Cloudflare authenticated-gateway token is sent as
+`cf-aig-authorization`. This provider-native path intentionally keeps the exact
+upstream model names `gpt-live-transcribe` and `gpt-transcribe`, even while the
+public Cloudflare model catalog and upstream availability are still catching
+up. If the OpenAI key is stored in Cloudflare BYOK instead, adjust the local
+credential fields according to the gateway's authentication mode before use.
+
+These gateway entries are configuration and protocol readiness, not live
+service validation. Before enabling either one, re-check the gateway model
+catalog, account entitlement, billing/BYOK configuration, and current event
+schema, then perform a short real-audio test.
+
 Every provider supports `dump_request_json`, and the setting defaults to
 `false`. Set it to `true` in that provider's top-level `settings` to write one
 provider-bound request dump under the system temporary directory at

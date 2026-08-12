@@ -18,6 +18,7 @@ from src.provider.provider_settings import (
     get_str as ps_get_str,
 )
 from src.transcribe.openai.openai_transcribe_http import get_api_base, get_api_key
+from src.transcribe.openai.request_headers import get_openai_gateway_headers
 from src.transcribe.streaming import StreamingTranscriptionSession
 
 if TYPE_CHECKING:
@@ -135,6 +136,7 @@ def should_emit_deltas() -> bool:
 
 def build_headers() -> dict[str, str]:
     headers = {"Authorization": f"Bearer {get_api_key()}"}
+    headers.update(get_openai_gateway_headers())
     safety_identifier = ps_get_str(
         "safety_identifier",
         env="OPENAI_SAFETY_IDENTIFIER",

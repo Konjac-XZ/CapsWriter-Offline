@@ -155,6 +155,26 @@ def test_current_openai_transcribe_models_use_prompt_keywords_and_languages() ->
     )
 
 
+def test_gateway_qualified_current_model_uses_current_context_schema() -> None:
+    profile = OPENAI_FAMILY_PROFILES["openai"]
+    model = _model("vercel-ai-gateway", "openai/gpt-transcribe")
+    projection = profile.project(
+        _target("openai"),
+        model,
+        RecognitionContext(
+            hotwords=(HotwordHint("CapsWriter"),),
+            language_hints=("zh-cn", "en"),
+        ),
+        RecognitionOptions(),
+    )
+
+    assert projection.payload == {
+        "keywords": ["CapsWriter"],
+        "languages": ["zh-cn", "en"],
+    }
+    assert "language" not in projection.payload
+
+
 def test_openai_diarize_model_does_not_send_unsupported_prompt() -> None:
     profile = OPENAI_FAMILY_PROFILES["openai"]
     model = _model("openai", "gpt-4o-transcribe-diarize")

@@ -41,6 +41,7 @@ from src.transcribe.request_dump import (
     dump_transcription_request,
     should_dump_request_json,
 )
+from src.transcribe.openai.model_names import is_current_transcription_model
 
 
 class TranscriptionProvider(ABC):
@@ -292,7 +293,7 @@ class OpenAIProvider(TranscriptionProvider):
         model = _get_model()
         # Build base form fields; allow providers to omit response_format if upstream adds it automatically
         data_form_base: dict[str, Any] = {"model": model}
-        if model.strip().lower() not in {"gpt-transcribe", "gpt-live-transcribe"}:
+        if not is_current_transcription_model(model):
             data_form_base.update(
                 {
                     "prompt": _get_prompt(),
@@ -332,6 +333,98 @@ class OpenAIProvider(TranscriptionProvider):
             extensions,
         )
         return text_result, status_code, t_submit, t_complete, {"http2": http2_flag}
+
+    async def _transcribe_request_tuple(
+        self, request: TranscriptionRequest
+    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+        return await self.transcribe(
+            request.payload_buf,
+            request.payload_mime,
+            request.task_id,
+            request.time_start,
+            request.record_stop,
+            request.max_retries,
+            request.base_delay,
+            request.extensions,
+        )
+
+
+class CloudflareAIGatewayProvider(OpenAIProvider):
+    """Cloudflare's provider-native OpenAI gateway surface."""
+
+    def name(self) -> str:
+        return "cloudflare-ai-gateway"
+
+    def resolve_execution_plan(self, model: ResolvedModel) -> ExecutionPlan:
+        return ExecutionPlan.single(
+            adapter_type=self.name(),
+            endpoint=model.input_mode.value,
+            provider_slug="openai",
+            profile_id="openai",
+        )
+
+
+class VercelAIGatewayProvider(TranscriptionProvider):
+    """Vercel AI SDK v4 transcription-model HTTP/WebSocket adapter."""
+
+    def name(self) -> str:
+        return "vercel-ai-gateway"
+
+    def resolve_execution_plan(self, model: ResolvedModel) -> ExecutionPlan:
+        return ExecutionPlan.single(
+            adapter_type=self.name(),
+            endpoint=model.input_mode.value,
+            provider_slug="openai",
+            profile_id="openai",
+        )
+
+    def create_streaming_session(
+        self,
+        task_id: str,
+        time_start: float,
+    ) -> StreamingTranscriptionSession:
+        from src.transcribe.vercel_ai_gateway import VercelAIStreamingSession
+
+        return VercelAIStreamingSession(task_id, time_start)
+
+    def create_prepared_streaming_session(
+        self,
+        request: StreamingTranscriptionRequest,
+    ) -> StreamingTranscriptionSession:
+        from src.transcribe.vercel_ai_gateway import VercelAIStreamingSession
+
+        return VercelAIStreamingSession.from_request(request)
+
+    def build_request_dump_body(self, request: TranscriptionRequest) -> Any | None:
+        from src.transcribe.vercel_ai_gateway.vercel_transcribe import (
+            build_request_dump_body,
+        )
+
+        return build_request_dump_body(request)
+
+    async def transcribe(
+        self,
+        payload_buf: io.BytesIO,
+        payload_mime: str,
+        task_id: str,
+        time_start: float,
+        record_stop: float,
+        max_retries: int,
+        base_delay: float,
+        extensions: PreparedRequestExtensions | None = None,
+    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+        from src.transcribe.vercel_ai_gateway import transcribe_with_retries
+
+        return await transcribe_with_retries(
+            payload_buf,
+            payload_mime,
+            task_id,
+            time_start,
+            record_stop,
+            max_retries,
+            base_delay,
+            extensions,
+        )
 
     async def _transcribe_request_tuple(
         self, request: TranscriptionRequest
@@ -985,6 +1078,8 @@ class TencentProvider(TranscriptionProvider):
 
 _PROVIDER_REGISTRY: dict[str, Type[TranscriptionProvider]] = {
     "openai": OpenAIProvider,
+    "cloudflare-ai-gateway": CloudflareAIGatewayProvider,
+    "vercel-ai-gateway": VercelAIGatewayProvider,
     "replicate": ReplicateProvider,
     "elevenlabs": ElevenLabsProvider,
     "qwen-audio-legacy": QwenAudioLegacyProvider,
@@ -999,6 +1094,10 @@ _PROVIDER_REGISTRY: dict[str, Type[TranscriptionProvider]] = {
 
 _PROVIDER_ALIASES = {
     "oai": "openai",
+    "cloudflare": "cloudflare-ai-gateway",
+    "cloudflare-ai": "cloudflare-ai-gateway",
+    "vercel": "vercel-ai-gateway",
+    "vercel-ai": "vercel-ai-gateway",
     "eleven-labs": "elevenlabs",
     "xi": "elevenlabs",
     "dashscope": "qwen-audio-legacy",

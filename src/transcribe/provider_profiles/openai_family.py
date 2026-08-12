@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from src.provider.domain import ResolvedModel
+from src.transcribe.openai.model_names import (
+    is_current_transcription_model,
+    openai_model_slug,
+)
 from src.transcribe.contracts import (
     BackendProjection,
     BackendTarget,
@@ -73,10 +77,7 @@ def _context_feature_names(context: RecognitionContext) -> list[str]:
 
 
 def _is_current_transcribe_model(model: ResolvedModel) -> bool:
-    return model.upstream_model.strip().lower() in {
-        "gpt-transcribe",
-        "gpt-live-transcribe",
-    }
+    return is_current_transcription_model(model.upstream_model)
 
 
 def _valid_openai_keyword(value: str) -> bool:
@@ -116,7 +117,8 @@ class OpenAIFileProfile:
                 },
                 dynamic_context_update=(
                     model.input_mode.value == "live_audio"
-                    and model.upstream_model.strip().lower() == "gpt-live-transcribe"
+                    and openai_model_slug(model.upstream_model)
+                    in {"gpt-live-transcribe", "gpt-realtime-whisper"}
                 ),
             )
         diarize_model = model.upstream_model.strip().lower() == (
