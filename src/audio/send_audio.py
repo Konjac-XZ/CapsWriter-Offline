@@ -382,6 +382,7 @@ async def _submit_payload(
     await machine.emit_result(
         result,
         polish_prefetch_task=context_task if context_task_attached else None,
+        recording_stopped_at=record_stop,
     )
     if (
         owns_context_task
@@ -689,6 +690,7 @@ async def send_audio():
                     with _timed_realtime_step("queue_final_result"):
                         await machine.emit_result(
                             realtime_result,
+                            recording_stopped_at=record_stop,
                             polish_prefetch_task=(
                                 polish_prefetch_task
                                 if realtime_result.text

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 import uuid
 from contextlib import contextmanager
@@ -15,8 +16,10 @@ from src.audio.stream import stream_reopen
 from src.infra.config import config as Config
 from src.infra.gui_output import gui_event
 from src.infra.my_status import Status
+from src.infra.runtime_logging import log_event
 from src.polish.context_settings import toggle_textbox_context_enabled
 
+_LOGGER = logging.getLogger("capswriter.keyboard.shortcut_handler")
 task = asyncio.Future()
 status = Status("开始录音", spinner="point")
 unpause_needed = False
@@ -265,6 +268,13 @@ def launch_task():
         status.start()
     with _timed_step("launch:overlay_show_listening"):
         _emit_status_overlay("show", "listening")
+    log_event(
+        _LOGGER,
+        "INFO",
+        "recording.listening_started",
+        "正在聆听……",
+        started_at=t1,
+    )
 
     # 启动识别任务
     global task

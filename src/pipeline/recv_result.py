@@ -120,11 +120,22 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         raise RuntimeError("Final transcription event is missing timing")
     raw_asr = event.text
     text = raw_asr
+    log_event(
+        logger,
+        "INFO",
+        "transcription.asr_result",
+        f"ASR 原文：{raw_asr}",
+        task_id=event.task_id,
+        chars=len(raw_asr),
+    )
     _emit_status_overlay("show", "polishing")
     polish_started = time.monotonic()
-    if should_polish_text(text):
+    polish_requested = should_polish_text(text)
+    polish_succeeded = False
+    if polish_requested:
         try:
             text = await polish_text(text, prepared_context=event.polish_prefetch_task)
+            polish_succeeded = True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -137,7 +148,37 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 task_id=event.task_id,
             )
             text = raw_asr
+    polish_elapsed = time.monotonic() - polish_started
     text = pangu.spacing_text(regex_replace(text))
+    result_label = "润色结果" if polish_succeeded else "识别结果"
+    log_event(
+        logger,
+        "INFO",
+        "polish.result" if polish_succeeded else "transcription.final_text",
+        f"{result_label}：{text}",
+        task_id=event.task_id,
+        chars=len(text),
+        polish_requested=polish_requested,
+        polish_succeeded=polish_succeeded,
+        changed=text != raw_asr,
+    )
+    asr_started_at = (
+        event.recording_stopped_at
+        if event.recording_stopped_at is not None
+        else event.timing.submitted_at or event.timing.started_at
+    )
+    asr_elapsed = max(0.0, event.timing.completed_at - asr_started_at)
+    total_elapsed = asr_elapsed + polish_elapsed
+    log_event(
+        logger,
+        "INFO",
+        "transcription.total_elapsed",
+        f"总耗时：{total_elapsed:.2f}s = {asr_elapsed:.2f}s + {polish_elapsed:.2f}s",
+        task_id=event.task_id,
+        total_elapsed_ms=round(total_elapsed * 1000, 1),
+        asr_elapsed_ms=round(asr_elapsed * 1000, 1),
+        polish_elapsed_ms=round(polish_elapsed * 1000, 1),
+    )
     delivery = await _deliver_final(tsf_bridge, event.task_id, text)
     if delivery in {DeliveryOutcome.SUPPRESSED, DeliveryOutcome.FAILED}:
         event_id = log_event(
@@ -175,14 +216,14 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     play_completion_sound()
     log_event(
         logger,
-        "INFO",
+        "DEBUG",
         "transcription.delivered",
         "语音识别结果已上屏",
         task_id=event.task_id,
         recognition="success",
         delivery=delivery.value,
         chars=len(text),
-        polish_elapsed_ms=round((time.monotonic() - polish_started) * 1000, 1),
+        polish_elapsed_ms=round(polish_elapsed * 1000, 1),
     )
 
 

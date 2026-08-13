@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -10,6 +11,66 @@ from src.keyboard import shortcut_handler
 class _RunningTask:
     def done(self) -> bool:
         return False
+
+
+def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
+    previous_loop = Cosmic.loop
+    previous_on = Cosmic.on
+    previous_active_task_id = Cosmic.active_task_id
+    previous_transcribe_busy = Cosmic.transcribe_busy
+    previous_active_send_task = Cosmic.active_send_task
+    had_queue_in = hasattr(Cosmic, "queue_in")
+    previous_queue_in = getattr(Cosmic, "queue_in", None)
+    events: list[tuple[str, str, str]] = []
+
+    def submit(coroutine, _loop, **_kwargs):
+        coroutine.close()
+        return None
+
+    monkeypatch.setattr(shortcut_handler, "submit_coroutine_threadsafe", submit)
+    monkeypatch.setattr(
+        shortcut_handler, "_has_unfinished_nonrecording_task", lambda: False
+    )
+    monkeypatch.setattr(shortcut_handler.status, "start", lambda: None)
+    monkeypatch.setattr(shortcut_handler, "_emit_status_overlay", lambda *_args: None)
+    monkeypatch.setattr(shortcut_handler.Config, "play_start_music", False)
+    monkeypatch.setattr(
+        shortcut_handler.Config,
+        "only_enable_microphones_when_pressed_record_shortcut",
+        False,
+    )
+    monkeypatch.setattr(shortcut_handler.Config, "mute_other_audio", False)
+    monkeypatch.setattr(shortcut_handler.Config, "pause_other_audio", False)
+    monkeypatch.setattr(
+        shortcut_handler,
+        "log_event",
+        lambda _logger, level, event, message, **_fields: events.append(
+            (level, event, message)
+        ),
+    )
+    loop = asyncio.new_event_loop()
+    Cosmic.loop = loop
+    Cosmic.on = False
+    Cosmic.active_task_id = None
+    Cosmic.transcribe_busy = False
+    Cosmic.active_send_task = None
+    Cosmic.queue_in = asyncio.Queue()
+
+    try:
+        shortcut_handler.launch_task()
+    finally:
+        loop.close()
+        Cosmic.loop = previous_loop
+        Cosmic.on = previous_on
+        Cosmic.active_task_id = previous_active_task_id
+        Cosmic.transcribe_busy = previous_transcribe_busy
+        Cosmic.active_send_task = previous_active_send_task
+        if had_queue_in:
+            Cosmic.queue_in = cast(Any, previous_queue_in)
+        else:
+            del Cosmic.queue_in
+
+    assert events == [("INFO", "recording.listening_started", "正在聆听……")]
 
 
 def test_launch_does_not_overlap_unfinished_audio_consumer(monkeypatch) -> None:

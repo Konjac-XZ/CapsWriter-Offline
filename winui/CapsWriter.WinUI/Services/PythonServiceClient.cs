@@ -554,7 +554,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                         "DEBUG",
                         "backend.protocol_connected",
                         Guid.NewGuid().ToString(),
-                        "Python 后端协议 v2 已连接。");
+                        "Python 后端协议 v2 已连接");
                     break;
                 case "log_event":
                     RouteLogEvent(root);

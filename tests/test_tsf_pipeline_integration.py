@@ -198,6 +198,62 @@ def test_final_commit_gates_history_stats_and_completion_sound(monkeypatch):
     assert recorded and played == [True]
 
 
+def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
+    now = time.time()
+    bridge = FakeBridge()
+    bridge.owned = "task"
+    records: list[tuple[str, str, str, dict[str, Any]]] = []
+
+    async def fake_polish(_text, **_kwargs):
+        return "润色后的文本"
+
+    def capture_log(_logger, level, event, message, **fields):
+        records.append((level, event, message, fields))
+        return event
+
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(pipeline, "log_event", capture_log)
+    monkeypatch.setattr(
+        pipeline, "record_input_characters", lambda *_args, **_kwargs: 3
+    )
+    monkeypatch.setattr(
+        pipeline, "record_finalized_text", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(pipeline.Config, "save_audio", False)
+    monkeypatch.setattr(pipeline.Config, "save_markdown", False)
+    import src.keyboard.play_music as play_music
+
+    monkeypatch.setattr(play_music, "play_completion_sound", lambda: None)
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task",
+            timing=TranscriptionTiming(now - 2.0, now - 0.4, now - 0.2),
+            recording_stopped_at=now - 0.5,
+            text="ASR 原始文本",
+        ),
+        bridge,
+    )
+
+    info_records = [record for record in records if record[0] == "INFO"]
+    assert [event for _, event, _message, _fields in info_records] == [
+        "transcription.asr_result",
+        "polish.result",
+        "transcription.total_elapsed",
+    ]
+    assert info_records[0][2] == "ASR 原文：ASR 原始文本"
+    assert info_records[1][2] == "润色结果：润色后的文本"
+    timing = next(
+        fields
+        for _, event, _message, fields in info_records
+        if event == "transcription.total_elapsed"
+    )
+    assert timing["asr_elapsed_ms"] == 300.0
+    assert timing["total_elapsed_ms"] >= timing["asr_elapsed_ms"]
+    assert info_records[-1][2].startswith("总耗时：")
+
+
 def test_unconfirmed_rollback_suppresses_final_paste_and_history(monkeypatch):
     now = time.time()
     bridge = FakeBridge(commit=False, cancel=False)

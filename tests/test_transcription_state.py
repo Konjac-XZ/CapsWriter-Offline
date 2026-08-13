@@ -27,13 +27,16 @@ def test_task_machine_emits_revisions_then_exactly_one_terminal():
         )
         now = time.time()
         assert await machine.emit_result(
-            TranscriptionResult.success("one two", TranscriptionTiming(now, now, now))
+            TranscriptionResult.success("one two", TranscriptionTiming(now, now, now)),
+            recording_stopped_at=now,
         )
         assert not await machine.emit_result(
             TranscriptionResult.empty(TranscriptionTiming(now, now, now))
         )
         assert isinstance(await queue.get(), TranscriptionRevisionEvent)
-        assert isinstance(await queue.get(), TranscriptionFinalEvent)
+        final = await queue.get()
+        assert isinstance(final, TranscriptionFinalEvent)
+        assert final.recording_stopped_at == now
         assert queue.empty()
         assert machine.state is TranscriptionTaskState.SUCCEEDED
 

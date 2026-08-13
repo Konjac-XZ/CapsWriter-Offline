@@ -198,11 +198,11 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                     last_request_ids["retry"] = retry_request_id
                     if Cosmic.on or getattr(Cosmic, "transcribe_busy", False):
                         console.print(
-                            "当前正在识别，稍后再重试。", style="bright_yellow"
+                            "当前正在识别，稍后再重试", style="bright_yellow"
                         )
                     elif retry_task is not None and not retry_task.done():
                         console.print(
-                            "当前已有重试请求正在进行。", style="bright_yellow"
+                            "当前已有重试请求正在进行", style="bright_yellow"
                         )
                     elif _request_claimed(
                         claim_retry_request(retry_request_id), RetryClaimState.CLAIMED
@@ -238,12 +238,12 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                         cleared = clear_finalized_history()
                         if cleared is None:
                             console.print(
-                                "清除最近上屏消息记录失败。", style="bright_red"
+                                "清除最近上屏消息记录失败", style="bright_red"
                             )
                         elif cleared > 0:
-                            console.print(f"已清除最近上屏消息记录：{cleared} 条。")
+                            console.print(f"已清除最近上屏消息记录：{cleared} 条")
                         else:
-                            console.print("最近上屏消息记录本来就是空的。", style="dim")
+                            console.print("最近上屏消息记录本来就是空的", style="dim")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -432,7 +432,7 @@ def init_mic():
         )
         if not startup_slot_acquired:
             console.print(
-                "无法完成 CapsWriter 后台录音进程替换，本次启动已退出。",
+                "无法完成 CapsWriter 后台录音进程替换，本次启动已退出",
                 style="bright_red",
             )
             return

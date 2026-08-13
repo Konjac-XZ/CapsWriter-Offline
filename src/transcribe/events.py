@@ -37,6 +37,7 @@ class TranscriptionRevisionEvent(TranscriptionEventBase):
 class TranscriptionFinalEvent(TranscriptionEventBase):
     text: str = ""
     timing: TranscriptionTiming | None = None
+    recording_stopped_at: float | None = None
     polish_prefetch_task: asyncio.Task[Any] | None = None
 
     def __post_init__(self) -> None:
