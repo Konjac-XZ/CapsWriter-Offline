@@ -23,6 +23,7 @@
 #include "display_attributes.h"
 #include "edit_record_policy.h"
 #include "context_snapshot.h"
+#include "diagnostic_log.h"
 #include "edit_session_watchdog.h"
 #include "outgoing_frame_queue.h"
 #include "protocol.h"
@@ -401,7 +402,14 @@ public:
         ITfThreadMgr* thread_manager,
         TfClientId client_id,
         DWORD /*flags*/) override {
+        auto& diagnostics = caps_writer::diagnostics::NativeDiagnosticSink();
+        diagnostics.EnsureInitialized();
         if (thread_manager == nullptr || thread_manager_ != nullptr) {
+            diagnostics.Log(
+                caps_writer::diagnostics::Level::Error,
+                "capswriter.tsf.service",
+                "tsf.activation.invalid_argument",
+                "TSF activation received an invalid thread manager or duplicate activation");
             return E_INVALIDARG;
         }
         thread_manager_ = thread_manager;
@@ -410,6 +418,13 @@ public:
         activation_thread_id_ = GetCurrentThreadId();
         const HRESULT window_result = CreateDispatchWindow();
         if (FAILED(window_result)) {
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Error,
+                "capswriter.tsf.service",
+                "tsf.activation.dispatch_window_failed",
+                "Failed to create the TSF dispatch window",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "HRESULT", "CreateDispatchWindow failed", window_result));
             SafeRelease(thread_manager_);
             client_id_ = TF_CLIENTID_NULL;
             return window_result;
@@ -417,7 +432,15 @@ public:
         stop_pipe_.store(false);
         pipe_wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (pipe_wake_event_ == nullptr) {
-            const HRESULT result = HRESULT_FROM_WIN32(GetLastError());
+            const DWORD error = GetLastError();
+            const HRESULT result = HRESULT_FROM_WIN32(error);
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Error,
+                "capswriter.tsf.service",
+                "tsf.activation.wake_event_failed",
+                "Failed to create the TIP pipe wake event",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "Win32Error", "CreateEventW failed", result, error));
             DestroyWindow(dispatch_window_);
             dispatch_window_ = nullptr;
             SafeRelease(thread_manager_);
@@ -438,6 +461,13 @@ public:
             const HRESULT result = error == ERROR_SUCCESS
                 ? E_FAIL
                 : HRESULT_FROM_WIN32(error);
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Error,
+                "capswriter.tsf.service",
+                "tsf.activation.foreground_hook_failed",
+                "Failed to install the foreground window hook",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "Win32Error", "SetWinEventHook failed", result, error));
             CloseHandle(pipe_wake_event_);
             pipe_wake_event_ = nullptr;
             DestroyWindow(dispatch_window_);
@@ -451,19 +481,78 @@ public:
             std::scoped_lock lock(foreground_hooks_mutex_);
             foreground_hooks_[foreground_hook_] = this;
         }
-        try {
-            pipe_thread_ = std::thread([this] { PipeLoop(); });
-        } catch (...) {
+        const auto cleanup_failed_activation = [this]() noexcept {
             UnregisterForegroundHook();
-            CloseHandle(pipe_wake_event_);
-            pipe_wake_event_ = nullptr;
-            DestroyWindow(dispatch_window_);
-            dispatch_window_ = nullptr;
+            if (pipe_wake_event_ != nullptr) {
+                CloseHandle(pipe_wake_event_);
+                pipe_wake_event_ = nullptr;
+            }
+            if (dispatch_window_ != nullptr) {
+                DestroyWindow(dispatch_window_);
+                dispatch_window_ = nullptr;
+            }
             SafeRelease(thread_manager_);
             client_id_ = TF_CLIENTID_NULL;
             activation_thread_id_ = 0;
-            return E_OUTOFMEMORY;
+        };
+        try {
+            pipe_thread_ = std::thread([this] { PipeThreadMain(); });
+        } catch (const std::bad_alloc& exception) {
+            const HRESULT result =
+                caps_writer::diagnostics::ThreadCreationFailureHresult(exception);
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Critical,
+                "capswriter.tsf.service",
+                "tsf.pipe_thread.creation_failed",
+                "Failed to allocate the TIP pipe thread",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "std::bad_alloc", exception.what(), result));
+            cleanup_failed_activation();
+            return result;
+        } catch (const std::system_error& exception) {
+            const HRESULT result =
+                caps_writer::diagnostics::ThreadCreationFailureHresult(exception);
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Critical,
+                "capswriter.tsf.service",
+                "tsf.pipe_thread.creation_failed",
+                "The operating system rejected TIP pipe thread creation",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "std::system_error", exception.what(), result,
+                    static_cast<DWORD>(exception.code().value()),
+                    "thread_creation_system_error"));
+            cleanup_failed_activation();
+            return result;
+        } catch (const std::exception& exception) {
+            const HRESULT result =
+                caps_writer::diagnostics::ThreadCreationFailureHresult(exception);
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Critical,
+                "capswriter.tsf.service",
+                "tsf.pipe_thread.creation_failed",
+                "TIP pipe thread creation failed",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "std::exception", exception.what(), result));
+            cleanup_failed_activation();
+            return result;
+        } catch (...) {
+            const HRESULT result =
+                caps_writer::diagnostics::UnknownThreadCreationFailureHresult();
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Critical,
+                "capswriter.tsf.service",
+                "tsf.pipe_thread.creation_failed",
+                "TIP pipe thread creation failed with an unknown exception",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "<unknown>", "<no message>", result));
+            cleanup_failed_activation();
+            return result;
         }
+        diagnostics.Log(
+            caps_writer::diagnostics::Level::Info,
+            "capswriter.tsf.service",
+            "tsf.activation.completed",
+            "Native TSF speech service activated");
         InitializeDisplayAttributes();
         return S_OK;
     }
@@ -2146,6 +2235,18 @@ private:
                 WaitForPipeWake(retry_delay_ms);
                 continue;
             }
+            auto& diagnostics = caps_writer::diagnostics::NativeDiagnosticSink();
+            const std::string connected_event_id = diagnostics.Log(
+                caps_writer::diagnostics::Level::Debug,
+                "capswriter.tsf.pipe",
+                "tsf.pipe.connected",
+                "Native TIP connected to the core TSF pipe");
+            SendNativeDiagnostic(
+                connected_pipe,
+                diagnostics.run_id(),
+                connected_event_id,
+                "tsf.pipe.connected",
+                "Native TIP connected to the core TSF pipe");
             while (!stop_pipe_.load()) {
                 if (!FlushOutgoing(connected_pipe)) {
                     break;
@@ -2194,6 +2295,58 @@ private:
         ClearOutgoing();
     }
 
+    void PipeThreadMain() noexcept {
+        auto& diagnostics = caps_writer::diagnostics::NativeDiagnosticSink();
+        try {
+            PipeLoop();
+            if (!stop_pipe_.load()) {
+                diagnostics.Log(
+                    caps_writer::diagnostics::Level::Critical,
+                    "capswriter.tsf.pipe",
+                    "tsf.pipe_thread.unexpected_return",
+                    "TIP pipe thread returned while the service was still active");
+            }
+        } catch (const std::bad_alloc& exception) {
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Critical,
+                "capswriter.tsf.pipe",
+                "tsf.pipe_thread.failed",
+                "TIP pipe thread ran out of memory",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "std::bad_alloc", exception.what(), E_OUTOFMEMORY));
+        } catch (const std::system_error& exception) {
+            const HRESULT result =
+                caps_writer::diagnostics::ThreadCreationFailureHresult(exception);
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Critical,
+                "capswriter.tsf.pipe",
+                "tsf.pipe_thread.failed",
+                "TIP pipe thread failed in an operating-system operation",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "std::system_error", exception.what(), result,
+                    static_cast<DWORD>(exception.code().value()),
+                    "pipe_thread_system_error"));
+        } catch (const std::exception& exception) {
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Critical,
+                "capswriter.tsf.pipe",
+                "tsf.pipe_thread.failed",
+                "TIP pipe thread failed",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "std::exception", exception.what(), E_FAIL));
+        } catch (...) {
+            diagnostics.LogException(
+                caps_writer::diagnostics::Level::Critical,
+                "capswriter.tsf.pipe",
+                "tsf.pipe_thread.failed",
+                "TIP pipe thread failed with an unknown exception",
+                caps_writer::diagnostics::MakeExceptionInfo(
+                    "<unknown>", "<no message>", E_FAIL));
+        }
+        connected_.store(false);
+        ClearOutgoing();
+    }
+
     static bool SendHello(HANDLE pipe) {
         FrameHeader hello{};
         hello.magic = caps_writer::tsf::kMagic;
@@ -2201,6 +2354,38 @@ private:
         hello.operation = static_cast<std::uint16_t>(Operation::Hello);
         hello.status = GetCurrentProcessId();
         return WriteExact(pipe, &hello, sizeof(hello));
+    }
+
+    static void SendNativeDiagnostic(
+        HANDLE pipe,
+        std::string_view run_id,
+        std::string_view event_id,
+        std::string_view event,
+        std::string_view message) noexcept {
+        try {
+            const std::string json =
+                "{\"schema_version\":1,\"run_id\":\"" + std::string(run_id) +
+                "\",\"event_id\":\"" + std::string(event_id) +
+                "\",\"event\":\"" + std::string(event) +
+                "\",\"message\":\"" + std::string(message) + "\"}";
+            Frame frame{};
+            frame.header.magic = caps_writer::tsf::kMagic;
+            frame.header.version = caps_writer::tsf::kVersion;
+            frame.header.operation = static_cast<std::uint16_t>(
+                Operation::NativeDiagnostic);
+            frame.header.status = static_cast<std::uint32_t>(Status::Applied);
+            frame.text.assign(json.begin(), json.end());
+            frame.header.text_bytes = static_cast<std::uint32_t>(
+                frame.text.size() * sizeof(wchar_t));
+            if (!WriteExact(pipe, &frame.header, sizeof(frame.header))) {
+                return;
+            }
+            if (frame.header.text_bytes > 0) {
+                WriteExact(pipe, frame.text.data(), frame.header.text_bytes);
+            }
+        } catch (...) {
+            // Local JSONL/text remains canonical; IPC diagnostics are best effort.
+        }
     }
 
     void SendAck(
@@ -2595,7 +2780,14 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void*) {
 }
 
 STDAPI DllCanUnloadNow() {
-    return g_object_count.load() == 0 && g_lock_count.load() == 0 ? S_OK : S_FALSE;
+    const bool unloadable =
+        g_object_count.load() == 0 && g_lock_count.load() == 0;
+    if (unloadable) {
+        // DllCanUnloadNow is invoked outside loader lock and is the last safe
+        // opportunity to close the lazy session. DllMain remains side-effect free.
+        caps_writer::diagnostics::NativeDiagnosticSink().Close();
+    }
+    return unloadable ? S_OK : S_FALSE;
 }
 
 STDAPI DllGetClassObject(

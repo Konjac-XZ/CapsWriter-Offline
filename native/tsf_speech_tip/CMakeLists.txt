@@ -3,6 +3,7 @@ project(CapsWriterSpeechTip LANGUAGES CXX)
 
 add_library(CapsWriterSpeechTip SHARED
     CapsWriterSpeechTip.def
+    src/diagnostic_log.cpp
     src/speech_tip.cpp
 )
 
@@ -23,6 +24,25 @@ set_target_properties(CapsWriterSpeechTip PROPERTIES
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(DiagnosticLogTest
+        src/diagnostic_log.cpp
+        tests/diagnostic_log_test.cpp
+    )
+    target_compile_features(DiagnosticLogTest PRIVATE cxx_std_20)
+    target_compile_definitions(DiagnosticLogTest PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+    )
+    target_compile_options(DiagnosticLogTest PRIVATE /W4 /permissive- /EHsc)
+    target_include_directories(DiagnosticLogTest PRIVATE src)
+    target_link_libraries(DiagnosticLogTest PRIVATE ole32)
+    add_test(
+        NAME DiagnosticLogTest
+        COMMAND DiagnosticLogTest $<TARGET_FILE:CapsWriterSpeechTip>
+    )
+
     add_executable(EditSessionQueueTest
         tests/edit_session_queue_test.cpp
     )

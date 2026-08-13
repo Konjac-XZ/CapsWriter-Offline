@@ -24,6 +24,7 @@ enum class Operation : std::uint16_t {
     TrackedTextChanged = 9,
     TrackingDiagnostic = 10,
     TrackingSnapshot = 11,
+    NativeDiagnostic = 12,
     AckFlag = 0x8000,
 };
 
