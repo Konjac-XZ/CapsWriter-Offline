@@ -225,17 +225,6 @@ public sealed partial class DiagnosticsPage : Page
         OpenHighestSegment(sessionDirectory, "log");
     }
 
-    private void OpenCoreJsonLog_Click(object sender, RoutedEventArgs e)
-    {
-        string? sessionDirectory = _client.CurrentCoreSessionDirectory;
-        if (sessionDirectory is null)
-        {
-            ShowStatus("当前 core 日志 session 未知。", InfoBarSeverity.Error);
-            return;
-        }
-        OpenHighestSegment(sessionDirectory, "jsonl");
-    }
-
     private void OpenWinUiTextLog_Click(object sender, RoutedEventArgs e)
     {
         if (WinUiDiagnostics.Session is not { } session)
@@ -244,16 +233,6 @@ public sealed partial class DiagnosticsPage : Page
             return;
         }
         OpenHighestSegment(session.SessionDirectory, "log");
-    }
-
-    private void OpenWinUiJsonLog_Click(object sender, RoutedEventArgs e)
-    {
-        if (WinUiDiagnostics.Session is not { } session)
-        {
-            ShowStatus("当前 WinUI 日志 session 未知。", InfoBarSeverity.Error);
-            return;
-        }
-        OpenHighestSegment(session.SessionDirectory, "jsonl");
     }
 
     private void OpenHighestSegment(string sessionDirectory, string extension)

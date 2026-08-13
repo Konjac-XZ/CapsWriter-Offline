@@ -17,24 +17,36 @@
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                 <StackPanel Spacing="12">
                     <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="快捷操作" />
-                    <Grid ColumnSpacing="10" RowSpacing="8">
+                    <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <Button HorizontalAlignment="Stretch" Click="OpenRepositoryInVsCode_Click" Content="使用 VS Code 打开源目录" />
-                        <Button Grid.Column="1" HorizontalAlignment="Stretch" Click="OpenPolishConfigInNotepadPlusPlus_Click" Content="使用 Notepad++ 打开 polish.yaml" />
-                        <Button Grid.Row="1" HorizontalAlignment="Stretch" Click="OpenRuntimeLogDirectoryInVsCode_Click" Content="打开日志根目录" />
-                        <Button Grid.Row="1" Grid.Column="1" HorizontalAlignment="Stretch" Click="OpenCoreTextLog_Click" Content="打开当前后端文本日志" />
-                        <Button Grid.Row="2" HorizontalAlignment="Stretch" Click="OpenCoreJsonLog_Click" Content="打开当前后端 JSONL" />
-                        <Button Grid.Row="2" Grid.Column="1" HorizontalAlignment="Stretch" Click="OpenWinUiTextLog_Click" Content="打开当前 WinUI 文本日志" />
-                        <Button Grid.Row="3" HorizontalAlignment="Stretch" Click="OpenWinUiJsonLog_Click" Content="打开当前 WinUI JSONL" />
+
+                        <Border Padding="14" Background="{ThemeResource SubtleFillColorSecondaryBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8">
+                            <StackPanel Spacing="8">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <SymbolIcon Symbol="Folder" />
+                                    <TextBlock Style="{StaticResource BodyStrongTextBlockStyle}" Text="文件夹" />
+                                </StackPanel>
+                                <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="使用 VS Code 打开" />
+                                <Button HorizontalAlignment="Stretch" Click="OpenRepositoryInVsCode_Click" Content="源代码目录" />
+                                <Button HorizontalAlignment="Stretch" Click="OpenRuntimeLogDirectoryInVsCode_Click" Content="日志根目录" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Grid.Column="1" Padding="14" Background="{ThemeResource SubtleFillColorSecondaryBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8">
+                            <StackPanel Spacing="8">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <SymbolIcon Symbol="Document" />
+                                    <TextBlock Style="{StaticResource BodyStrongTextBlockStyle}" Text="文件" />
+                                </StackPanel>
+                                <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="使用 Notepad++ 打开" />
+                                <Button HorizontalAlignment="Stretch" Click="OpenPolishConfigInNotepadPlusPlus_Click" Content="润色配置 polish.yaml" />
+                                <Button HorizontalAlignment="Stretch" Click="OpenCoreTextLog_Click" Content="当前后端文本日志" />
+                                <Button HorizontalAlignment="Stretch" Click="OpenWinUiTextLog_Click" Content="当前 WinUI 文本日志" />
+                            </StackPanel>
+                        </Border>
                     </Grid>
                 </StackPanel>
             </Border>
