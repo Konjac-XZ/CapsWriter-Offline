@@ -203,5 +203,5 @@ def record_input_characters(
             last_logged_count + 1,
             interval,
         ):
-            event_logger.info("Daily input milestone reached: characters=%d", milestone)
+            event_logger.info("今日累计输入达到 %d 字", milestone)
     return count

@@ -177,7 +177,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         logger,
         "INFO",
         "transcription.delivered",
-        "Transcription completed and was delivered",
+        "语音识别结果已上屏",
         task_id=event.task_id,
         recognition="success",
         delivery=delivery.value,
@@ -188,18 +188,11 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
 
 async def _handle_empty(tsf_bridge, event: TranscriptionEmptyEvent) -> None:
     await _cancel_composition(tsf_bridge, event.task_id)
-    event_id = log_event(
+    log_event(
         logger,
         "INFO",
         "transcription.empty",
-        "Transcription completed without speech text",
-        task_id=event.task_id,
-    )
-    gui_log_event(
-        "INFO",
-        "transcription.empty",
         "未识别到语音",
-        event_id,
         task_id=event.task_id,
     )
 

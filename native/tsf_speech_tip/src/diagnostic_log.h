@@ -45,7 +45,7 @@ struct DiagnosticRecord {
     std::string run_id;
     std::uint64_t sequence = 0;
     std::string event_id;
-    Level level = Level::Info;
+    Level level = Level::Debug;
     std::string component = "tip";
     std::uint32_t process_id = 0;
     std::string process_name;
@@ -70,6 +70,12 @@ std::string UuidV4();
 std::string TimestampUtc();
 std::string SerializeJsonLine(const DiagnosticRecord& record);
 std::string SerializeTextLine(const DiagnosticRecord& record);
+std::string SerializeNativeDiagnosticPayload(
+    Level level,
+    std::string_view run_id,
+    std::string_view event_id,
+    std::string_view event,
+    std::string_view message);
 ExceptionInfo MakeExceptionInfo(
     std::string_view type,
     std::string_view message,

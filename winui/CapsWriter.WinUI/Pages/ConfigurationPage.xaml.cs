@@ -235,7 +235,7 @@ public sealed partial class ConfigurationPage : Page
             }
             _client.ReportLocalLog(
                 $"剪贴板写入成功：operation={operation} editor={editor} text_length={selectedText.Length}",
-                "INFO",
+                "DEBUG",
                 "clipboard.write_completed");
         }
         catch (Exception exception)
@@ -454,7 +454,7 @@ public sealed partial class ConfigurationPage : Page
                     $"配置读回不一致：请求 {requested}，实际 {persisted}。");
             }
             _client.ReportLocalLog(
-                $"上下文设置已确认：{name}={persisted}",
+                $"已{(persisted ? "启用" : "关闭")}{ContextSettingDisplayName(name)}。",
                 "INFO",
                 "configuration.context_applied");
             ShowStatus("上下文设置已保存并立即生效。", InfoBarSeverity.Success);
@@ -474,6 +474,15 @@ public sealed partial class ConfigurationPage : Page
             await LoadConfigurationAsync();
         }
     }
+
+    private static string ContextSettingDisplayName(string name) => name switch
+    {
+        "history" => "最近上屏内容上下文",
+        "textbox" => "文本框上下文",
+        "textbox_state" => "活动文本框状态",
+        "vision" => "视觉上下文",
+        _ => "上下文设置",
+    };
 
     private async Task SaveLexiconAsync()
     {

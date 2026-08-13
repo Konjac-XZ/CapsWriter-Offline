@@ -549,7 +549,7 @@ public:
             return result;
         }
         diagnostics.Log(
-            caps_writer::diagnostics::Level::Info,
+            caps_writer::diagnostics::Level::Debug,
             "capswriter.tsf.service",
             "tsf.activation.completed",
             "Native TSF speech service activated");
@@ -2237,12 +2237,13 @@ private:
             }
             auto& diagnostics = caps_writer::diagnostics::NativeDiagnosticSink();
             const std::string connected_event_id = diagnostics.Log(
-                caps_writer::diagnostics::Level::Debug,
+                caps_writer::diagnostics::Level::Trace,
                 "capswriter.tsf.pipe",
                 "tsf.pipe.connected",
                 "Native TIP connected to the core TSF pipe");
             SendNativeDiagnostic(
                 connected_pipe,
+                caps_writer::diagnostics::Level::Trace,
                 diagnostics.run_id(),
                 connected_event_id,
                 "tsf.pipe.connected",
@@ -2358,16 +2359,15 @@ private:
 
     static void SendNativeDiagnostic(
         HANDLE pipe,
+        caps_writer::diagnostics::Level level,
         std::string_view run_id,
         std::string_view event_id,
         std::string_view event,
         std::string_view message) noexcept {
         try {
             const std::string json =
-                "{\"schema_version\":1,\"run_id\":\"" + std::string(run_id) +
-                "\",\"event_id\":\"" + std::string(event_id) +
-                "\",\"event\":\"" + std::string(event) +
-                "\",\"message\":\"" + std::string(message) + "\"}";
+                caps_writer::diagnostics::SerializeNativeDiagnosticPayload(
+                    level, run_id, event_id, event, message);
             Frame frame{};
             frame.header.magic = caps_writer::tsf::kMagic;
             frame.header.version = caps_writer::tsf::kVersion;

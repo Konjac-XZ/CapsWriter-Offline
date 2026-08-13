@@ -106,8 +106,8 @@ def update_context_setting(name: str, enabled: bool) -> dict[str, object]:
             persisted,
         )
         raise OSError(f"context setting readback mismatch: {name}")
-    _LOGGER.info(
-        "Context setting update confirmed name=%s enabled=%s",
+    _LOGGER.debug(
+        "上下文设置已确认：name=%s enabled=%s",
         name,
         persisted,
     )

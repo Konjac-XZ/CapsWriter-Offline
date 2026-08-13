@@ -68,8 +68,8 @@ def _emit_warning(message: str) -> None:
         pass
 
 
-def _emit_info(message: str) -> None:
-    _LOGGER.info(message)
+def _emit_debug(message: str) -> None:
+    _LOGGER.debug(message)
 
 
 def _emit_trace(message: str) -> None:
@@ -179,7 +179,7 @@ class OpenRouterPolishProvider:
                 if read.high_confidence_idle:
                     confidence = guard.confidence
                     stream_closed = await close_async_stream(stream)
-                    _emit_info(
+                    _emit_debug(
                         "[LLM 润色][OpenRouter] 高置信度静默后提前完成"
                         f"（request_id={request_id}, model={request.model}, "
                         f"elapsed={time.perf_counter() - stream_started_at:.2f}s, "

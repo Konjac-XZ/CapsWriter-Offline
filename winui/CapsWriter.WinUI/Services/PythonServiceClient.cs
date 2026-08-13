@@ -64,7 +64,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     private void Diagnostics_HealthChanged(object? sender, LoggingSinkHealth health)
     {
         string level = string.Equals(health.State, "healthy", StringComparison.Ordinal)
-            ? "INFO"
+            ? "DEBUG"
             : "WARNING";
         AddLog(
             level,
@@ -77,8 +77,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public void ReportLocalLog(
         string text,
-        string level = "INFO",
-        string eventName = "winui.user_visible")
+        string level = "DEBUG",
+        string eventName = "winui.diagnostic")
     {
         DiagnosticLevel diagnosticLevel = level.ToUpperInvariant() switch
         {
@@ -87,7 +87,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             "WARNING" => DiagnosticLevel.Warning,
             "ERROR" => DiagnosticLevel.Error,
             "CRITICAL" => DiagnosticLevel.Critical,
-            _ => DiagnosticLevel.Info,
+            _ => DiagnosticLevel.Debug,
         };
         DiagnosticRecord record = WinUiDiagnostics.Log(
             diagnosticLevel,
@@ -187,7 +187,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             generation.ExitTask = ObserveExitAsync(generation, lifetime.Token);
             generation.OwnerTask = ObserveGenerationAsync(generation);
             WinUiDiagnostics.Log(
-                DiagnosticLevel.Info,
+                DiagnosticLevel.Debug,
                 "backend.generation_started",
                 "Python backend generation started",
                 new Dictionary<string, object?>
@@ -551,7 +551,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                     generation.HelloAt = DateTimeOffset.UtcNow;
                     SetConnectionState("已连接");
                     AddLog(
-                        "INFO",
+                        "DEBUG",
                         "backend.protocol_connected",
                         Guid.NewGuid().ToString(),
                         "Python 后端协议 v2 已连接。");

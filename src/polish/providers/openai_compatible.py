@@ -202,8 +202,8 @@ class OpenAICompatiblePolishProvider:
 
         text = current_text if current_text.strip() else None
         if early_confidence is not None:
-            _LOGGER.info(
-                "Polish stream completed after high-confidence idle "
+            _LOGGER.debug(
+                "润色流在高置信度静默后完成 "
                 "provider=openai_compatible model=%s idle_ms=%d source_chars=%d "
                 "output_chars=%d source_coverage=%.4f output_coverage=%.4f "
                 "head_coverage=%.4f tail_coverage=%.4f response_closed=true "

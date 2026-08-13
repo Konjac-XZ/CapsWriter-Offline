@@ -97,7 +97,7 @@ from src.infra.task_supervisor import ServiceHealthEvent, TaskSupervisor
 def _forward_diagnostic_record_to_gui(record: Mapping[str, object]) -> None:
     fields = record.get("fields")
     gui_log_event(
-        str(record.get("level") or "INFO"),
+        str(record.get("level") or "DEBUG"),
         str(record.get("event") or "log.message"),
         str(record.get("message") or ""),
         str(record.get("event_id") or ""),
@@ -109,9 +109,9 @@ if gui_protocol_enabled():
     _logging_session.set_record_listener(_forward_diagnostic_record_to_gui)
     log_event(
         _LOGGER,
-        "INFO",
+        "DEBUG",
         "backend.logging_connected",
-        "Backend diagnostic stream connected",
+        "后端诊断日志流已连接",
     )
 
 Cosmic.transcribe_subtitles = bool(sys.argv[1:])
@@ -289,11 +289,19 @@ async def main_mic():
     graceful_shutdown = asyncio.Event()
 
     def publish_health(event: ServiceHealthEvent) -> None:
+        health_presentation = {
+            "healthy": ("DEBUG", "后台服务已启动"),
+            "restarting": ("WARNING", "后台服务异常，正在重启"),
+            "degraded": ("WARNING", "后台服务持续异常，已进入降级状态"),
+            "recovered": ("INFO", "后台服务已恢复"),
+            "stopping": ("DEBUG", "后台服务正在停止"),
+        }
+        level, message = health_presentation[event.state.value]
         log_event(
             _LOGGER,
-            "WARNING" if event.state.value in {"restarting", "degraded"} else "INFO",
+            level,
             "service.health_changed",
-            "Background service health changed",
+            message,
             task=event.task,
             state=event.state.value,
             failure_count=event.failure_count,

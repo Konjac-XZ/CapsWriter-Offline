@@ -792,6 +792,26 @@ std::string SerializeTextLine(const DiagnosticRecord& record) {
     return output;
 }
 
+std::string SerializeNativeDiagnosticPayload(
+    Level level,
+    std::string_view run_id,
+    std::string_view event_id,
+    std::string_view event,
+    std::string_view message) {
+    std::string output = "{\"schema_version\":1,\"level\":";
+    AppendJsonEscaped(output, LevelName(level));
+    output += ",\"run_id\":";
+    AppendJsonEscaped(output, run_id);
+    output += ",\"event_id\":";
+    AppendJsonEscaped(output, event_id);
+    output += ",\"event\":";
+    AppendJsonEscaped(output, event);
+    output += ",\"message\":";
+    AppendJsonEscaped(output, message.empty() ? "<no message>" : message);
+    output += ",\"fields\":{}}";
+    return output;
+}
+
 ExceptionInfo MakeExceptionInfo(
     std::string_view type,
     std::string_view message,
@@ -1172,7 +1192,7 @@ void DiagnosticSink::Close() noexcept {
                 .run_id = run_id_,
                 .sequence = sequence_,
                 .event_id = UuidV4(),
-                .level = Level::Info,
+                .level = Level::Debug,
                 .process_id = GetCurrentProcessId(),
                 .process_name = ProcessName(),
                 .thread_id = GetCurrentThreadId(),

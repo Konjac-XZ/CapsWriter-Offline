@@ -22,7 +22,7 @@ public static class Program
         try
         {
             WinUiDiagnostics.Log(
-                DiagnosticLevel.Info,
+                DiagnosticLevel.Debug,
                 "winui.starting",
                 "CapsWriter WinUI is starting");
             WinRT.ComWrappersSupport.InitializeComWrappers();

@@ -105,11 +105,15 @@ class TsfSpeechTipBridge:
                 if not isinstance(payload, dict):
                     raise ValueError("native diagnostic payload must be an object")
                 fields = payload.get("fields")
+                event_name = str(payload.get("event", "tsf.native_diagnostic"))
+                message = str(payload.get("message", "原生 TSF 输入法诊断事件"))
+                if event_name == "tsf.pipe.connected":
+                    message = "原生 TSF 输入法已连接到后端"
                 log_event(
                     _LOGGER,
-                    str(payload.get("level", "INFO")),
-                    str(payload.get("event", "tsf.native_diagnostic")),
-                    str(payload.get("message", "Native TSF TIP diagnostic")),
+                    str(payload.get("level", "DEBUG")),
+                    event_name,
+                    message,
                     native_run_id=payload.get("run_id"),
                     native_event_id=payload.get("event_id"),
                     native_fields=fields if isinstance(fields, dict) else {},

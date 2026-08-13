@@ -164,7 +164,7 @@ def test_openai_compatible_completes_hanging_stream_without_fallback(
         "aconnect_sse",
         lambda *_args, **_kwargs: context,
     )
-    caplog.set_level(logging.INFO, logger="capswriter.polish.openai_compatible")
+    caplog.set_level(logging.DEBUG, logger="capswriter.polish.openai_compatible")
 
     async def exercise():
         provider = OpenAICompatiblePolishProvider(
@@ -253,7 +253,7 @@ def test_openrouter_completes_hanging_stream_closes_response_and_skips_fallback(
     monkeypatch.setattr(stream_completion, "HIGH_CONFIDENCE_IDLE_SECONDS", 0.02)
     monkeypatch.setattr(openrouter_provider, "OpenRouter", _FakeOpenRouter)
     monkeypatch.setattr(openrouter_provider.httpx, "AsyncClient", _FakeAsyncClient)
-    caplog.set_level(logging.INFO, logger="capswriter.polish.openrouter")
+    caplog.set_level(logging.DEBUG, logger="capswriter.polish.openrouter")
 
     async def exercise():
         provider = OpenRouterPolishProvider(

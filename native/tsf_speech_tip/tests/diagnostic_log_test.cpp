@@ -72,6 +72,22 @@ void TestSerialization() {
     const std::string invalid_fields = SerializeJsonLine(record);
     assert(invalid_fields.find("\"fields\":{\"serialization_error\":true}") !=
         std::string::npos);
+
+    DiagnosticRecord default_record{};
+    default_record.timestamp_utc = "2026-08-13T12:01:32.123Z";
+    const std::string default_json = SerializeJsonLine(default_record);
+    assert(default_json.find("\"level\":\"DEBUG\"") != std::string::npos);
+
+    const std::string native_payload = SerializeNativeDiagnosticPayload(
+        Level::Trace,
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+        "tsf.pipe.connected",
+        "connected\ninternal");
+    assert(native_payload.find("\"level\":\"TRACE\"") != std::string::npos);
+    assert(native_payload.find("\"message\":\"connected\\ninternal\"") !=
+        std::string::npos);
+    assert(native_payload.find('\n') == std::string::npos);
 }
 
 void TestDllMainDoesNotInitializeLogging(const std::filesystem::path& dll_path) {
@@ -103,7 +119,7 @@ void TestLazySessionRolloverAndIsolation() {
         assert(!first.initialized());
 
         const std::string first_event = first.Log(
-            Level::Info, "capswriter.tsf.test", "test.first", "first");
+            Level::Debug, "capswriter.tsf.test", "test.first", "first");
         assert(!first_event.empty());
         assert(first.initialized());
         assert(std::filesystem::exists(first.session_directory() / L"session.lock"));
@@ -136,10 +152,15 @@ void TestLazySessionRolloverAndIsolation() {
         assert(second.EnsureInitialized());
         assert(second.run_id() != first_run);
         assert(second.session_directory() != first_session);
-        second.Log(Level::Info, "capswriter.tsf.test", "test.second", "second");
+        second.Log(Level::Debug, "capswriter.tsf.test", "test.second", "second");
         const auto second_session = second.session_directory();
         second.Close();
         assert(std::filesystem::exists(second_session / L"session.closed.json"));
+        const std::string closed_marker =
+            ReadFile(second_session / L"session.closed.json");
+        assert(closed_marker.find("\"event\":\"logging.session_closed\"") !=
+            std::string::npos);
+        assert(closed_marker.find("\"level\":\"DEBUG\"") != std::string::npos);
 
         const std::uint32_t final_segment = first.segment_index();
         first.Close();

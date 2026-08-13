@@ -450,7 +450,7 @@ public sealed class LogEntry
         return level switch
         {
             "TRACE" or "DEBUG" or "INFO" or "WARNING" or "ERROR" or "CRITICAL" => level,
-            _ => "INFO",
+            _ => "DEBUG",
         };
     }
 

@@ -1075,7 +1075,7 @@ def configure_runtime_logging(component: str) -> LoggingSession:
             logger,
             logging.INFO,
             "logging.session_started",
-            "Runtime logging initialized",
+            "运行时日志会话已初始化",
             component=component,
             session_directory=str(session_directory),
         )

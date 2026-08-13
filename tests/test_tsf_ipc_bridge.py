@@ -142,7 +142,7 @@ def test_bridge_exposes_broker_lifecycle(enable_bridge):
     asyncio.run(exercise())
 
 
-def test_native_diagnostic_without_level_defaults_to_info(enable_bridge, caplog):
+def test_native_diagnostic_without_level_defaults_to_debug(enable_bridge, caplog):
     broker = FakeBroker()
     TsfSpeechTipBridge(broker)
     payload = json.dumps(
@@ -154,15 +154,15 @@ def test_native_diagnostic_without_level_defaults_to_info(enable_bridge, caplog)
         }
     )
 
-    with caplog.at_level(logging.INFO, logger="capswriter.tsf.bridge"):
+    with caplog.at_level(logging.DEBUG, logger="capswriter.tsf.bridge"):
         broker.emit_event(
             Frame(Operation.NATIVE_DIAGNOSTIC, uuid.uuid4(), 0, text=payload)
         )
 
     record = next(
-        item for item in caplog.records if item.message.startswith("Native TIP")
+        item for item in caplog.records if item.message == "原生 TSF 输入法已连接到后端"
     )
-    assert record.levelno == logging.INFO
+    assert record.levelno == logging.DEBUG
 
 
 def test_applied_request_is_hidden_from_info_and_available_at_trace(

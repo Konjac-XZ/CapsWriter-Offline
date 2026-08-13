@@ -302,8 +302,8 @@ async def _process_reflection_batch(
             outcome="success",
             response_hash=response_hash,
         )
-        _LOGGER.info(
-            "Personalization reflection completed events=%d applied=%d stale=%d",
+        _LOGGER.debug(
+            "个性化反思处理完成：events=%d applied=%d stale=%d",
             len(events),
             applied,
             stale,
