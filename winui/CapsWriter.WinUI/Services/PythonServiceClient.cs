@@ -546,7 +546,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                     if (protocolVersion != 2)
                     {
                         throw new InvalidDataException(
-                            $"不支持的 Python GUI 协议版本 {protocolVersion}；需要版本 2。");
+                            $"不支持的 Python 后端协议版本 {protocolVersion}；需要版本 2。");
                     }
                     generation.HelloAt = DateTimeOffset.UtcNow;
                     SetConnectionState("已连接");

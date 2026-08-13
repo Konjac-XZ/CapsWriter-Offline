@@ -10,10 +10,6 @@ from pathlib import Path
 _PYTEST_LOG_DIRECTORY = Path(tempfile.mkdtemp(prefix="capswriter-pytest-logs-"))
 
 
-# Pytest exercises Qt widget logic but must never create windows on the desktop.
-# This is set during conftest loading, before any test module imports PySide6.
-os.environ["QT_QPA_PLATFORM"] = "offscreen"
-
 # Runtime modules configure logging during test collection.  Redirect every
 # pytest process before those imports so fake provider errors and synthetic TSF
 # traffic never enter the user's real Local AppData log.

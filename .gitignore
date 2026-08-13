@@ -54,7 +54,6 @@ native/tsf_speech_tip/installed/
 native/tsf_speech_tip/signing/*.cer
 native/tsf_speech_tip/signing/*.pfx
 native/tsf_speech_tip/signing/*.p12
-start_client_gui.exe
 
 site-packages/
 tmp_dashscope/
@@ -62,12 +61,6 @@ tmp_dashscope/
 
 _internal/
 dist/
-profiles/
-
-start_client_gui_launcher*
-
-!start_client_gui_launcher.cpp
-
 .tmp
 .env
 .tmp

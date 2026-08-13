@@ -2,21 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import ctypes
 import json
 import os
 import platform
 import re
+import struct
 import sys
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
 import yaml
-from PySide6.QtCore import QBuffer, QIODevice
-from PySide6.QtGui import QImage
 
 from src.infra.cosmic import Cosmic, console
 from src.infra.response_parse import extract_text_from_body
@@ -607,22 +608,43 @@ def _capture_window_png(hwnd: int, width: int, height: int) -> bytes | None:
 def _bitmap_to_png(
     bitmap_bytes: bytes, width: int, height: int, bytes_per_line: int
 ) -> bytes | None:
-    if not bitmap_bytes or width <= 0 or height <= 0 or bytes_per_line <= 0:
+    if (
+        not bitmap_bytes
+        or width <= 0
+        or height <= 0
+        or bytes_per_line < width * 4
+        or len(bitmap_bytes) < bytes_per_line * height
+    ):
         return None
 
-    image = QImage(
-        bitmap_bytes, width, height, bytes_per_line, QImage.Format.Format_ARGB32
+    scanlines = bytearray()
+    for source_row in range(height - 1, -1, -1):
+        offset = source_row * bytes_per_line
+        bgra = bitmap_bytes[offset : offset + width * 4]
+        rgba = bytearray(width * 4)
+        rgba[0::4] = bgra[2::4]
+        rgba[1::4] = bgra[1::4]
+        rgba[2::4] = bgra[0::4]
+        rgba[3::4] = bgra[3::4]
+        scanlines.append(0)  # PNG filter type: None
+        scanlines.extend(rgba)
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        checksum = binascii.crc32(kind + payload) & 0xFFFFFFFF
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", checksum)
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(bytes(scanlines)))
+        + chunk(b"IEND", b"")
     )
-    if image.isNull():
-        return None
-
-    image = image.copy().mirrored(False, True)
-    buffer = QBuffer()
-    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly):
-        return None
-    if not image.save(buffer, b"PNG"):
-        return None
-    return bytes(cast(Any, buffer.data()))
 
 
 # ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private const int OverlayWidth = 246;
     private const int OverlayHeight = 38;
     private const int OverlayBottomOffset = 80;
-    // Match the legacy Qt meter's 16 ms animation steps: 22% attack and 10% release.
+    // Use 16 ms animation steps with 22% attack and 10% release.
     private const double LevelAttackTimeConstantSeconds = 0.064;
     private const double LevelReleaseTimeConstantSeconds = 0.152;
     private const int MonitorDefaultToNearest = 2;

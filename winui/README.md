@@ -92,9 +92,9 @@ lexicon editing, recent-history clearing, provider reload, recent-recording
 retry/playback lookup, abandon-current-task, and learned-preference listing,
 editing, deletion, and clearing.
 
-## Legacy GUI parity
+## Native GUI capabilities
 
-| Legacy capability | Native shell status |
+| Capability | Native shell status |
 | --- | --- |
 | Large live log and clear action | Connected; virtualized and bounded to 500 entries |
 | Temporary task instruction | Connected; 400 ms debounce and backend acknowledgement |
@@ -124,9 +124,8 @@ The following still require an interactive Windows session and real devices:
 - playback against an actual `.tmp/retry_audio/latest.wav`;
 - packaged installation/update behavior outside the repository checkout.
 
-The old Qt entry point remains available during migration. Do not run both GUI
-shells against the same checkout at the same time because both attempt to own a
-`core_client.py` process.
+The WinUI shell is the repository's only desktop GUI. `core_client.py` remains
+available as a backend-only development and file-transcription entry point.
 
 ## Primary platform references
 

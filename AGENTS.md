@@ -1,8 +1,8 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- `core_server.py` runs the speech-to-text back-end, while `core_client.py` and `start_client_gui*.py` expose CLI and GUI clients for keyboard-driven capture.
-- Reusable logic lives in `src/` (websocket streams, GUI/helpers, clipboard integrations); extend these modules first when adding shared behavior.
+- `core_client.py` runs the Python speech-to-text backend; `winui/CapsWriter.WinUI` is the only desktop GUI and owns that backend process.
+- Reusable Python logic lives in `src/` (audio, providers, pipelines, native-GUI API, and clipboard integrations); extend these modules first when adding shared behavior.
 - Configuration defaults sit in `config.toml` and supporting schemas under `config/`; UI art and documentation assets live in `assets/`.
 - Models and cached downloads live under `models/` and `downloads/`; keep large binaries out of commits unless intentionally updated.
 
@@ -10,10 +10,10 @@
 - `uv sync` installs all dependencies into a managed virtual environment.
 - `uv run python core_server.py` starts the offline ASR server using the model selected in `config.toml` (note: server functionality has been removed).
 - `uv run python core_client.py` launches the microphone listener; pass a media path to transcribe a file instead of live input.
-- `uv run python start_client_gui.py` opens the Qt UI for verifying changes.
+- `winui\deploy-local.cmd -Launch` builds, registers, and launches the native WinUI GUI.
 
 ## Coding Style & Naming Conventions
-- Follow PEP 8 with 4-space indentation, snake_case for functions/modules, and CapWords for Qt/PySide widget classes.
+- Follow PEP 8 with 4-space indentation and snake_case for Python functions/modules; use standard .NET naming conventions for WinUI code.
 - Prefer explicit type hints and structured logging via `rich` and `typer`; reserve bare `print` calls for bootstrap diagnostics.
 - Keep configuration keys lowercase_with_underscores to align with `config.Config` parsing.
 
@@ -22,7 +22,7 @@
 - Use `uv run ty check` frequently to catch type regressions, especially after changing shared data structures, async task flow, provider interfaces, or test doubles.
 - Use `python test_replicate.py <audio>` to exercise external provider uploads; mock network calls when promoting these flows to automated tests.
 - Place new automated checks in `tests/` and target async flows with `pytest` plus `pytest-asyncio`; mirror filenames from `src/` for traceability.
-- Verify GUI edits by running `start_client_gui.py`, then capture before/after screenshots of modified dialogs.
+- Verify GUI edits by deploying the native WinUI application, then capture before/after screenshots of modified dialogs.
 - Unless the user gives different instructions or an exceptional obstacle prevents it (for example, a required resource is in use), always rebuild, deploy, and launch the new version before reporting that the work is complete.
 - Computer Use is optional and should be used only when GUI interaction is
   necessary for the requested task and the user has not asked to keep control

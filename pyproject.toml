@@ -17,8 +17,6 @@ dependencies = [
     "httpx[http2]>=0.28.1,<0.29",
     "httpx-sse>=0.4.0,<0.5",
     "openrouter>=1.1.24,<2",
-    "pyside6>=6.8,<6.9",
-    "qt-material==2.14",
     "comtypes==1.4.13",
     "pycaw==20240210",
     "pywin32==308",
@@ -32,7 +30,6 @@ dependencies = [
     "cn2an>=0.5.23",
     "ruff>=0.15.10",
     "ty>=0.0.29",
-    "qtmonaco[pyside6]>=0.8.4",
     "pyright>=1.1.409",
     "pydantic>=2.12,<3",
     "rapidfuzz>=3.14,<4",
@@ -42,12 +39,6 @@ dependencies = [
 dev = [
     "pytest>=9.1.1",
 ]
-profiling = [
-    "pyinstrument>=5.0.0",
-    "viztracer>=0.16.3",
-    "yappi>=1.7.3",
-    "snakeviz>=2.2.2",
-]
 
 [tool.pytest.ini_options]
 addopts = "-s"
@@ -55,18 +46,9 @@ pythonpath = ["."]
 
 [tool.ruff.lint.per-file-ignores]
 "core_client.py" = ["E402"]
-"start_client_gui.py" = ["E402"]
 
 [tool.ruff.format]
 line-ending = "lf"
-
-[[tool.ty.overrides]]
-include = ["start_client_gui.py"]
-
-[tool.ty.overrides.rules]
-unresolved-attribute = "ignore"
-unresolved-import = "ignore"
-unresolved-global = "ignore"
 
 [[tool.ty.overrides]]
 include = ["src/polish/vision_context.py"]

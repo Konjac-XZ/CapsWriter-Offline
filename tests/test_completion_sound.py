@@ -4,12 +4,6 @@ from types import SimpleNamespace
 from src.keyboard import play_music
 
 
-def test_candidate_roots_include_pyinstaller_bundle(monkeypatch, tmp_path):
-    monkeypatch.setattr(play_music.sys, "_MEIPASS", str(tmp_path), raising=False)
-
-    assert tmp_path in play_music._candidate_project_roots()
-
-
 def test_play_completion_sound_uses_native_async_wav(monkeypatch, tmp_path):
     sound_file = tmp_path / "bubble.wav"
     sound_file.write_bytes(b"test")
@@ -56,7 +50,7 @@ def test_native_gui_feedback_emits_cue_without_starting_player(monkeypatch):
     ]
 
 
-def test_legacy_gui_feedback_keeps_existing_player(monkeypatch, tmp_path):
+def test_standalone_backend_feedback_keeps_existing_player(monkeypatch, tmp_path):
     calls = []
     sound_file = tmp_path / "SpeechOff.mp3"
     monkeypatch.delenv("CAPSWRITER_GUI_PROTOCOL", raising=False)

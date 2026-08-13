@@ -64,10 +64,6 @@ def _candidate_project_roots() -> list[Path]:
     cwd = Path.cwd()
     roots.append(cwd)
     roots.append(Path(__file__).resolve().parents[2])
-    if bundle_root := getattr(sys, "_MEIPASS", None):
-        roots.append(Path(bundle_root))
-    if getattr(sys, "frozen", False):
-        roots.append(Path(sys.executable).resolve().parent)
     return list(dict.fromkeys(roots))
 
 
@@ -96,15 +92,6 @@ def _resolve_audio_file(file_path: Path) -> Path | None:
             candidate = root / relative
             if candidate.exists():
                 return candidate
-        dist_assets = root / "dist" / "start_client_gui" / "_internal" / "assets"
-        if name in legacy_map:
-            candidate = dist_assets / legacy_map[name]
-            if candidate.exists():
-                return candidate
-        candidate = dist_assets / path.name
-        if candidate.exists():
-            return candidate
-
     return None
 
 
