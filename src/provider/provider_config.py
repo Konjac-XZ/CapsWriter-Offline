@@ -377,7 +377,7 @@ class ProviderManager:
         if model is None:
             raise KeyError(ref.key)
         preferred = self._mode_preferences.get(ref.key)
-        if preferred in model.input_modes:
+        if preferred is not None and preferred in model.input_modes:
             return preferred
         if model.default_mode in model.input_modes:
             return model.default_mode

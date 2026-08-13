@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any, cast
+
 from src.audio import stream as audio_stream
 from src.infra.cosmic import Cosmic
 
@@ -22,7 +24,7 @@ class FakeStream:
 def test_stream_reopen_uses_stream_only_fast_path(monkeypatch) -> None:
     old_stream = FakeStream()
     new_stream = FakeStream()
-    Cosmic.stream = old_stream
+    Cosmic.stream = cast(Any, old_stream)
 
     monkeypatch.setattr(audio_stream, "stream_open", lambda: new_stream)
     reload_calls: list[None] = []
@@ -44,7 +46,7 @@ def test_stream_reopen_uses_stream_only_fast_path(monkeypatch) -> None:
 def test_stream_reopen_refreshes_portaudio_after_open_failure(monkeypatch) -> None:
     old_stream = FakeStream()
     recovered_stream = FakeStream()
-    Cosmic.stream = old_stream
+    Cosmic.stream = cast(Any, old_stream)
 
     open_results = iter((RuntimeError("device unavailable"), recovered_stream))
 
@@ -75,7 +77,7 @@ def test_stream_reopen_refreshes_portaudio_after_start_failure(monkeypatch) -> N
     old_stream = FakeStream()
     failed_stream = FakeStream(start_error=RuntimeError("start failed"))
     recovered_stream = FakeStream()
-    Cosmic.stream = old_stream
+    Cosmic.stream = cast(Any, old_stream)
 
     streams = iter((failed_stream, recovered_stream))
     monkeypatch.setattr(audio_stream, "stream_open", lambda: next(streams))

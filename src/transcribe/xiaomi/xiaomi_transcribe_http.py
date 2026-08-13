@@ -204,7 +204,8 @@ def _provider_error_metadata(resp: httpx.Response) -> tuple[str | None, str | No
 
 
 class TextResponse(Protocol):
-    text: str
+    @property
+    def text(self) -> str: ...
 
     def json(self) -> Any: ...
 

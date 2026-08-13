@@ -65,13 +65,15 @@ async def transcribe_audio(
     if isinstance(payload_buf, (bytes, bytearray, memoryview)):
         payload_buf = io.BytesIO(bytes(payload_buf))
 
-    if resolved_model is None:
-        if provider_manager is None:
+    model = resolved_model
+    if model is None:
+        manager = provider_manager
+        if manager is None:
             raise RuntimeError("Transcription provider catalog is unavailable")
-        resolved_model = provider_manager.resolve_model()
-    provider = make_provider(resolved_model.adapter_type)
-    resolved_context = context or build_recognition_context(resolved_model)
-    resolved_options = options or build_recognition_options(resolved_model)
+        model = manager.resolve_model()
+    provider = make_provider(model.adapter_type)
+    resolved_context = context or build_recognition_context(model)
+    resolved_options = options or build_recognition_options(model)
     request = TranscriptionRequest(
         payload_buf=payload_buf,
         payload_mime=payload_mime,
@@ -80,7 +82,7 @@ async def transcribe_audio(
         record_stop=record_stop,
         max_retries=max_retries,
         base_delay=base_delay,
-        model=resolved_model,
+        model=model,
         context=resolved_context,
         options=resolved_options,
         revision_sink=revision_sink,
@@ -88,7 +90,7 @@ async def transcribe_audio(
     with bind_diagnostic_context(
         task_id=task_id,
         request_id=task_id,
-        provider_id=resolved_model.ref.provider_id,
-        model_id=resolved_model.ref.model_id,
+        provider_id=model.ref.provider_id,
+        model_id=model.ref.model_id,
     ):
         return await provider.transcribe_request(request)

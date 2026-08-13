@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Protocol
+from typing import Protocol, cast
 
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Levenshtein
@@ -260,7 +260,9 @@ def _has_substantive_trailing_deletion(previous: str, observed: str) -> bool:
     opcodes = Levenshtein.opcodes(previous.strip(), observed.strip())
     if not opcodes:
         return False
-    tag, source_start, source_end, dest_start, dest_end = opcodes[-1]
+    tag, source_start, source_end, dest_start, dest_end = cast(
+        tuple[str, int, int, int, int], opcodes[-1]
+    )
     if (
         tag not in {"delete", "replace"}
         or source_end != len(previous.strip())

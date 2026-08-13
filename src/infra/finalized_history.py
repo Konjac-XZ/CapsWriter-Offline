@@ -107,25 +107,24 @@ def _load_legacy_items() -> list[FinalizedHistoryItem]:
             continue
         if not isinstance(current, str):
             continue
+        asr_text = item.get("asr_text")
+        session_id = item.get("session_id")
+        tracking_status = item.get("tracking_status")
+        if not isinstance(tracking_status, str) or tracking_status not in {
+            "unchanged",
+            "edited",
+            "deleted",
+        }:
+            tracking_status = "unchanged"
         normalized.append(
             FinalizedHistoryItem(
                 original_text=original.strip(),
                 current_text=current.strip(),
-                asr_text=(
-                    item.get("asr_text").strip()
-                    if isinstance(item.get("asr_text"), str)
-                    else original.strip()
-                ),
-                session_id=(
-                    item.get("session_id")
-                    if isinstance(item.get("session_id"), str)
-                    else None
-                ),
-                tracking_status=(
-                    item.get("tracking_status")
-                    if item.get("tracking_status") in {"unchanged", "edited", "deleted"}
-                    else "unchanged"
-                ),
+                asr_text=asr_text.strip()
+                if isinstance(asr_text, str)
+                else original.strip(),
+                session_id=session_id if isinstance(session_id, str) else None,
+                tracking_status=tracking_status,
                 committed_at=_safe_timestamp(item.get("committed_at")),
                 modified_at=(
                     float(item["modified_at"])

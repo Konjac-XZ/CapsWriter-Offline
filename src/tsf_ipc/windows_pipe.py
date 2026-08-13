@@ -733,7 +733,7 @@ class WindowsNamedPipeBroker:
 
     @staticmethod
     def _set_future_exception(
-        future: asyncio.Future[BrokerReply], error: Exception
+        future: asyncio.Future[BrokerReply | None], error: Exception
     ) -> None:
         if not future.done():
             future.set_exception(error)
