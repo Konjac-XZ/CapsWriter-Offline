@@ -74,11 +74,11 @@
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
                         <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="学习到的偏好" />
                         <TextBlock x:Name="DisplayedPreferenceCountText" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <ProgressRing x:Name="PreferencesProgress" Width="20" Height="20" VerticalAlignment="Center" IsActive="False" />
                     </StackPanel>
                     <ComboBox x:Name="StatusFilter" Grid.Column="1" MinWidth="100" SelectionChanged="StatusFilter_SelectionChanged">
                         <ComboBoxItem Content="全部" Tag="all" />
@@ -87,12 +87,11 @@
                         <ComboBoxItem Content="已替代" Tag="superseded" />
                     </ComboBox>
                     <ComboBox x:Name="PreferenceSort" Grid.Column="2" MinWidth="150" SelectionChanged="PreferenceSort_SelectionChanged">
-                        <ComboBoxItem Content="使用次数：高到低" Tag="usage_desc" />
                         <ComboBoxItem Content="更新：近到远" Tag="updated_desc" />
+                        <ComboBoxItem Content="使用次数：高到低" Tag="usage_desc" />
                         <ComboBoxItem Content="偏好内容：字典升序" Tag="preferred_asc" />
                     </ComboBox>
                     <Button Grid.Column="3" Click="AddPreference_Click" Content="手动添加" />
-                    <ProgressRing x:Name="PreferencesProgress" Grid.Column="4" Width="20" Height="20" VerticalAlignment="Center" IsActive="False" />
                 </Grid>
 
                 <Grid Grid.Row="1">

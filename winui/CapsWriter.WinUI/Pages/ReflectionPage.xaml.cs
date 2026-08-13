@@ -321,7 +321,7 @@ public sealed partial class ReflectionPage : Page
         try
         {
             string status = SelectedTag(StatusFilter, "all");
-            string sort = SelectedTag(PreferenceSort, "usage_desc");
+            string sort = SelectedTag(PreferenceSort, "updated_desc");
             LearnedPreferencesResult result = await _client.GetLearnedPreferencesAsync(
                 PreferencePageSize,
                 0,
@@ -383,7 +383,7 @@ public sealed partial class ReflectionPage : Page
                 PreferencePageSize,
                 _allPreferences.Count,
                 SelectedTag(StatusFilter, "all"),
-                SelectedTag(PreferenceSort, "usage_desc"));
+                SelectedTag(PreferenceSort, "updated_desc"));
             _allPreferences = _allPreferences
                 .Concat(result.Items)
                 .DistinctBy(preference => preference.Id)
