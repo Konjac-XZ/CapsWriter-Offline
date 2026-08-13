@@ -15,9 +15,14 @@ from src.polish.providers.base import (
     PolishCompletionResult,
     PolishProviderConfig,
     PolishStreamCallback,
+    PolishTerminationReason,
     extract_polish_usage,
     invoke_callback,
     merge_polish_usage,
+)
+from src.polish.stream_completion import (
+    HighConfidenceStreamGuard,
+    close_async_stream,
 )
 
 
@@ -153,11 +158,46 @@ class OpenRouterPolishProvider:
         kwargs = self._build_kwargs(request)
         request_id = uuid.uuid4().hex[:8]
         stream_started_at = time.perf_counter()
+        stream = None
+        stream_closed = False
         try:
             stream = await self._client.chat.send_async(stream=True, **kwargs)
             current_text = ""
             usage = None
-            async for chunk in stream:
+            guard = HighConfidenceStreamGuard(request.source_text)
+            chunks = stream.__aiter__()
+            while True:
+                try:
+                    read = await guard.read_next(chunks)
+                except StopAsyncIteration:
+                    break
+                if read.high_confidence_idle:
+                    confidence = guard.confidence
+                    stream_closed = await close_async_stream(stream)
+                    _emit_info(
+                        "[LLM 润色][OpenRouter] 高置信度静默后提前完成"
+                        f"（request_id={request_id}, model={request.model}, "
+                        f"elapsed={time.perf_counter() - stream_started_at:.2f}s, "
+                        f"idle_ms={round(guard.idle_seconds * 1000)}, "
+                        f"source_chars={confidence.source_chars}, "
+                        f"output_chars={confidence.output_chars}, "
+                        f"source_coverage={confidence.source_coverage:.4f}, "
+                        f"output_coverage={confidence.output_coverage:.4f}, "
+                        f"head_coverage={confidence.head_coverage:.4f}, "
+                        f"tail_coverage={confidence.tail_coverage:.4f}, "
+                        f"response_closed={str(stream_closed).lower()}, "
+                        "usage_is_final=false）"
+                    )
+                    return PolishCompletionResult(
+                        current_text,
+                        200,
+                        usage,
+                        PolishTerminationReason.HIGH_CONFIDENCE_IDLE,
+                        usage_is_final=False,
+                    )
+                chunk = read.item
+                if chunk is None:
+                    continue
                 usage = merge_polish_usage(usage, extract_polish_usage(chunk))
                 delta = _extract_delta(chunk)
                 if not delta:
@@ -165,6 +205,7 @@ class OpenRouterPolishProvider:
                 current_text += delta
                 await invoke_callback(on_delta, delta)
                 await invoke_callback(on_text, current_text)
+                guard.observe_text(current_text)
             if current_text.strip():
                 _emit_info(
                     "[LLM 润色][OpenRouter] 流式请求成功"
@@ -187,6 +228,9 @@ class OpenRouterPolishProvider:
                 f"（request_id={request_id}, model={request.model}, "
                 f"elapsed={time.perf_counter() - stream_started_at:.2f}s）"
             )
+        finally:
+            if stream is not None and not stream_closed:
+                await close_async_stream(stream)
 
         fallback_started_at = time.perf_counter()
         _emit_info(
@@ -218,7 +262,12 @@ class OpenRouterPolishProvider:
                 f"elapsed={time.perf_counter() - fallback_started_at:.2f}s, "
                 f"chars={len(text)}）"
             )
-        return PolishCompletionResult(text, 200, usage)
+        return PolishCompletionResult(
+            text,
+            200,
+            usage,
+            PolishTerminationReason.NONSTREAM_FALLBACK,
+        )
 
     def _build_kwargs(self, request: PolishCompletionRequest) -> dict[str, Any]:
         kwargs: dict[str, Any] = {

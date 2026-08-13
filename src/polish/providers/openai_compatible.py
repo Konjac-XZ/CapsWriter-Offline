@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from typing import Any
 
@@ -13,10 +14,15 @@ from src.polish.providers.base import (
     PolishCompletionResult,
     PolishProviderConfig,
     PolishStreamCallback,
+    PolishTerminationReason,
     extract_polish_usage,
     invoke_callback,
     merge_polish_usage,
 )
+from src.polish.stream_completion import HighConfidenceStreamGuard
+
+
+_LOGGER = logging.getLogger("capswriter.polish.openai_compatible")
 
 
 def build_chat_completions_url(base_url: str) -> str:
@@ -102,6 +108,7 @@ class OpenAICompatiblePolishProvider:
                 body,
                 on_delta=on_delta,
                 on_text=on_text,
+                source_text=request.source_text,
             )
         except Exception:
             result = PolishCompletionResult(None, 0)
@@ -133,11 +140,14 @@ class OpenAICompatiblePolishProvider:
         *,
         on_delta: PolishStreamCallback | None,
         on_text: PolishStreamCallback | None,
+        source_text: str | None,
     ) -> PolishCompletionResult:
         streamed_body = dict(body)
         streamed_body["stream"] = True
         current_text = ""
         usage = None
+        guard = HighConfidenceStreamGuard(source_text)
+        early_confidence = None
 
         async with aconnect_sse(
             self._client,
@@ -150,7 +160,18 @@ class OpenAICompatiblePolishProvider:
             if status_code >= 400:
                 return PolishCompletionResult(None, status_code)
 
-            async for event in event_source.aiter_sse():
+            events = event_source.aiter_sse().__aiter__()
+            while True:
+                try:
+                    read = await guard.read_next(events)
+                except StopAsyncIteration:
+                    break
+                if read.high_confidence_idle:
+                    early_confidence = guard.confidence
+                    break
+                event = read.item
+                if event is None:
+                    continue
                 data = event.data.strip()
                 if data in ("[DONE]", "DONE"):
                     break
@@ -177,8 +198,32 @@ class OpenAICompatiblePolishProvider:
                     current_text = text_part
                 await invoke_callback(on_delta, delta)
                 await invoke_callback(on_text, current_text)
+                guard.observe_text(current_text)
 
         text = current_text if current_text.strip() else None
+        if early_confidence is not None:
+            _LOGGER.info(
+                "Polish stream completed after high-confidence idle "
+                "provider=openai_compatible model=%s idle_ms=%d source_chars=%d "
+                "output_chars=%d source_coverage=%.4f output_coverage=%.4f "
+                "head_coverage=%.4f tail_coverage=%.4f response_closed=true "
+                "usage_is_final=false",
+                streamed_body.get("model", "unknown"),
+                round(guard.idle_seconds * 1000),
+                early_confidence.source_chars,
+                early_confidence.output_chars,
+                early_confidence.source_coverage,
+                early_confidence.output_coverage,
+                early_confidence.head_coverage,
+                early_confidence.tail_coverage,
+            )
+            return PolishCompletionResult(
+                text,
+                status_code,
+                usage,
+                PolishTerminationReason.HIGH_CONFIDENCE_IDLE,
+                usage_is_final=False,
+            )
         return PolishCompletionResult(text, status_code, usage)
 
     async def _nonstream(
@@ -191,7 +236,11 @@ class OpenAICompatiblePolishProvider:
         nonstream_body["stream"] = False
         response = await self._client.post(url, headers=headers, json=nonstream_body)
         if response.status_code >= 400:
-            return PolishCompletionResult(None, response.status_code)
+            return PolishCompletionResult(
+                None,
+                response.status_code,
+                termination_reason=PolishTerminationReason.NONSTREAM_FALLBACK,
+            )
         usage = None
         try:
             payload = response.json()
@@ -202,4 +251,9 @@ class OpenAICompatiblePolishProvider:
         text = extract_text_from_body(body_text)
         if not isinstance(text, str) or not text.strip():
             text = None
-        return PolishCompletionResult(text, response.status_code, usage)
+        return PolishCompletionResult(
+            text,
+            response.status_code,
+            usage,
+            PolishTerminationReason.NONSTREAM_FALLBACK,
+        )

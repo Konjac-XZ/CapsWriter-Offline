@@ -1,10 +1,18 @@
 import asyncio
+import json
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
 from src.infra.cosmic import Cosmic
 from src.pipeline import recv_result as pipeline
+from src.polish.providers.base import (
+    PolishCompletionRequest,
+    PolishProviderConfig,
+    PolishTerminationReason,
+)
+from src.polish.providers.openai_compatible import OpenAICompatiblePolishProvider
 from src.tsf_ipc.bridge import TsfSpeechTipBridge
 from src.tsf_ipc.protocol import CompositionStyle
 from src.tsf_ipc.protocol import Frame, Operation, Status
@@ -551,6 +559,121 @@ def test_fast_polish_chunks_coalesce_behind_slow_ack_and_flush_before_commit(
         "首个快速结果",
     ]
     assert bridge.order[-1] == ("commit", "首个快速结果")
+
+
+def test_high_confidence_idle_flushes_final_revision_before_tsf_commit(
+    monkeypatch,
+):
+    import src.polish.providers.openai_compatible as compatible_provider
+    import src.polish.stream_completion as stream_completion
+
+    source = "这是已经完整返回的润色文本。"
+    order = []
+    finalized = []
+    played = []
+    response_exited = []
+
+    class OrderedBridge(FakeTsfBridge):
+        async def begin_or_revise(
+            self, task_id, text, style=CompositionStyle.TRANSCRIPTION
+        ):
+            result = await super().begin_or_revise(task_id, text, style)
+            order.append(("revision", text, style))
+            return result
+
+        async def commit(self, task_id, text):
+            order.append(("commit", text))
+            return await super().commit(task_id, text)
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            self.post_calls = []
+
+        async def post(self, *_args, **kwargs):
+            self.post_calls.append(kwargs)
+            raise AssertionError("high-confidence completion must not use fallback")
+
+        async def aclose(self):
+            return None
+
+    class Event:
+        def __init__(self, data):
+            self.data = data
+
+    class HangingEventSource:
+        response = SimpleNamespace(status_code=200)
+
+        async def aiter_sse(self):
+            payload = {"choices": [{"delta": {"content": source}}]}
+            yield Event(json.dumps(payload, ensure_ascii=False))
+            await asyncio.Future()
+
+    class SseContext:
+        async def __aenter__(self):
+            return HangingEventSource()
+
+        async def __aexit__(self, *_args):
+            response_exited.append(True)
+
+    monkeypatch.setattr(stream_completion, "HIGH_CONFIDENCE_IDLE_SECONDS", 0.02)
+    monkeypatch.setattr(compatible_provider.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(
+        compatible_provider,
+        "aconnect_sse",
+        lambda *_args, **_kwargs: SseContext(),
+    )
+
+    async def guarded_polish(text, *, on_text=None, **_kwargs):
+        provider = OpenAICompatiblePolishProvider(
+            PolishProviderConfig(
+                name="openai_compatible",
+                api_key="test-key",
+                base_url="https://example.test/v1",
+                timeout_s=10,
+            )
+        )
+        try:
+            result = await provider.complete(
+                PolishCompletionRequest(
+                    model="mimo-v2.5-pro",
+                    messages=[{"role": "user", "content": text}],
+                    source_text=text,
+                ),
+                on_text=on_text,
+            )
+        finally:
+            await provider.close()
+        assert result.termination_reason is PolishTerminationReason.HIGH_CONFIDENCE_IDLE
+        assert result.usage_is_final is False
+        return result.text or text
+
+    bridge = OrderedBridge()
+    message = _final_message("task-high-confidence-idle")
+    message["text"] = source
+    _configure_final_message_test(monkeypatch, bridge, message, guarded_polish)
+    monkeypatch.setattr(
+        pipeline,
+        "record_finalized_text",
+        lambda text, *_args, **_kwargs: finalized.append(text),
+    )
+    monkeypatch.setattr(
+        pipeline, "record_input_characters", lambda _text, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        "src.keyboard.play_music.play_completion_sound", lambda: played.append(True)
+    )
+
+    asyncio.run(pipeline.recv_result())
+
+    assert response_exited == [True]
+    assert order == [
+        ("revision", source, CompositionStyle.TRANSCRIPTION),
+        ("revision", source, CompositionStyle.POLISHING),
+        ("commit", source),
+    ]
+    assert bridge.commits == [("task-high-confidence-idle", source)]
+    assert finalized == [source]
+    assert played == [True]
 
 
 def _configure_final_message_test(monkeypatch, bridge, message, fake_polish):

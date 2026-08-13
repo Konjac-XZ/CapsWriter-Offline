@@ -1323,6 +1323,7 @@ async def polish_text(
             if context.max_output_tokens is not None
             else None
         ),
+        source_text=text,
     )
     # console.print(
     #     (
@@ -1365,7 +1366,7 @@ async def polish_text(
             _LOGGER.info(
                 "Polish token usage provider=%s model=%s prompt_tokens=%s "
                 "cached_tokens=%s cache_write_tokens=%s completion_tokens=%s "
-                "cache_hit_ratio=%s",
+                "cache_hit_ratio=%s usage_is_final=%s termination_reason=%s",
                 context.provider_name,
                 context.model,
                 prompt_tokens,
@@ -1373,6 +1374,8 @@ async def polish_text(
                 result.usage.cache_write_tokens,
                 result.usage.completion_tokens,
                 f"{cache_hit_ratio:.4f}" if cache_hit_ratio is not None else "unknown",
+                result.usage_is_final,
+                result.termination_reason,
             )
         polished = result.text
         _http_elapsed = time.monotonic() - _t_http

@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Protocol
 
 
@@ -26,6 +27,13 @@ class PolishCompletionRequest:
     messages: Sequence[Mapping[str, Any]]
     temperature: float | None = None
     max_output_tokens: int | None = None
+    source_text: str | None = None
+
+
+class PolishTerminationReason(StrEnum):
+    PROVIDER_DONE = "provider_done"
+    HIGH_CONFIDENCE_IDLE = "high_confidence_idle"
+    NONSTREAM_FALLBACK = "nonstream_fallback"
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +51,8 @@ class PolishCompletionResult:
     text: str | None
     status_code: int = 0
     usage: PolishUsage | None = None
+    termination_reason: PolishTerminationReason = PolishTerminationReason.PROVIDER_DONE
+    usage_is_final: bool = True
 
 
 def _value(obj: Any, key: str) -> Any:

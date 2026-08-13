@@ -12,6 +12,7 @@ from src.polish.providers.base import (
     PolishCompletionRequest,
     PolishCompletionResult,
     PolishProviderConfig,
+    PolishTerminationReason,
 )
 from src.polish.providers.openai_compatible import OpenAICompatiblePolishProvider
 from src.polish.providers.openrouter import OpenRouterPolishProvider
@@ -215,6 +216,8 @@ def test_openrouter_provider_uses_official_sdk_routing(
     assert result.usage.cached_tokens == 640
     assert result.usage.cache_write_tokens == 0
     assert result.usage.completion_tokens == 2
+    assert result.termination_reason is PolishTerminationReason.PROVIDER_DONE
+    assert result.usage_is_final is True
     assert deltas == ["润色", "完成"]
     assert accumulated == ["润色", "润色完成"]
 
@@ -302,6 +305,8 @@ def test_openai_compatible_provider_saves_streamed_cache_usage(
     assert result.usage.cached_tokens == 768
     assert result.usage.cache_write_tokens == 128
     assert result.usage.completion_tokens == 4
+    assert result.termination_reason is PolishTerminationReason.PROVIDER_DONE
+    assert result.usage_is_final is True
 
 
 def test_openai_compatible_provider_saves_nonstream_cache_usage(
@@ -377,6 +382,8 @@ def test_openai_compatible_provider_saves_nonstream_cache_usage(
     assert result.usage.prompt_tokens == 900
     assert result.usage.cached_tokens == 896
     assert result.usage.completion_tokens == 3
+    assert result.termination_reason is PolishTerminationReason.NONSTREAM_FALLBACK
+    assert result.usage_is_final is True
 
 
 def test_openrouter_provider_falls_back_to_nonstream(
