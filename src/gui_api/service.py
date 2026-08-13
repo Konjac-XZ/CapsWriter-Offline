@@ -118,6 +118,9 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         return await asyncio.to_thread(
             get_learned_preferences_snapshot,
             limit=int(payload.get("limit", 500)),
+            offset=int(payload.get("offset", 0)),
+            status=str(payload.get("status", "all")),
+            sort=str(payload.get("sort", "usage_desc")),
         )
     if command == "create_learned_preference":
         avoid_values = payload.get("avoid_values", [])

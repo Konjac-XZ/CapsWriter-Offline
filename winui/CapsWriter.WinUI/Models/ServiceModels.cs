@@ -165,6 +165,9 @@ public sealed class LearnedPreferencesResult
     [JsonPropertyName("total")]
     public int Total { get; init; }
 
+    [JsonPropertyName("filtered_total")]
+    public int FilteredTotal { get; init; }
+
     [JsonPropertyName("items")]
     public List<LearnedPreferenceState> Items { get; init; } = [];
 }

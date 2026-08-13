@@ -3,13 +3,18 @@ using CapsWriter_WinUI.Models;
 using CapsWriter_WinUI.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 
 namespace CapsWriter_WinUI.Pages;
 
 public sealed partial class ReflectionPage : Page
 {
+    private const int PreferencePageSize = 20;
     private readonly PythonServiceClient _client;
     private IReadOnlyList<LearnedPreferenceState> _allPreferences = [];
+    private ScrollViewer? _preferencesScrollViewer;
+    private int _filteredPreferenceTotal;
+    private bool _preferenceControlsReady;
     private bool _subscribed;
     private bool _loadingPreferences;
     private bool _mutatingPreferences;
@@ -22,6 +27,8 @@ public sealed partial class ReflectionPage : Page
         PreferencesList.ItemsSource = Preferences;
         _client = ((App)Application.Current).ServiceClient;
         StatusFilter.SelectedIndex = 0;
+        PreferenceSort.SelectedIndex = 0;
+        _preferenceControlsReady = true;
     }
 
     private async void Page_Loaded(object sender, RoutedEventArgs e)
@@ -46,6 +53,11 @@ public sealed partial class ReflectionPage : Page
         }
         _client.SnapshotReceived -= Client_SnapshotReceived;
         _subscribed = false;
+        if (_preferencesScrollViewer is not null)
+        {
+            _preferencesScrollViewer.ViewChanged -= PreferencesScrollViewer_ViewChanged;
+            _preferencesScrollViewer = null;
+        }
     }
 
     private void Client_SnapshotReceived(object? sender, ServiceSnapshot snapshot) =>
@@ -303,16 +315,28 @@ public sealed partial class ReflectionPage : Page
         }
         _loadingPreferences = true;
         PreferencesProgress.IsActive = true;
+        StatusFilter.IsEnabled = false;
+        PreferenceSort.IsEnabled = false;
         EmptyPreferencesText.Visibility = Visibility.Collapsed;
         try
         {
-            LearnedPreferencesResult result = await _client.GetLearnedPreferencesAsync();
+            string status = SelectedTag(StatusFilter, "all");
+            string sort = SelectedTag(PreferenceSort, "usage_desc");
+            LearnedPreferencesResult result = await _client.GetLearnedPreferencesAsync(
+                PreferencePageSize,
+                0,
+                status,
+                sort);
             _allPreferences = result.Items;
-            ApplyPreferenceFilter();
+            _filteredPreferenceTotal = result.FilteredTotal;
+            SynchronizePreferences(_allPreferences);
+            UpdatePreferenceListState();
             PreferenceText.Text = result.Total.ToString();
         }
         catch (Exception exception)
         {
+            _allPreferences = [];
+            _filteredPreferenceTotal = 0;
             Preferences.Clear();
             DisplayedPreferenceCountText.Text = string.Empty;
             EmptyPreferencesText.Text = $"读取偏好失败：{exception.Message}";
@@ -321,29 +345,121 @@ public sealed partial class ReflectionPage : Page
         finally
         {
             PreferencesProgress.IsActive = false;
+            StatusFilter.IsEnabled = true;
+            PreferenceSort.IsEnabled = true;
             _loadingPreferences = false;
         }
     }
 
-    private void StatusFilter_SelectionChanged(object sender, SelectionChangedEventArgs e) =>
-        ApplyPreferenceFilter();
-
-    private void ApplyPreferenceFilter()
+    private async void StatusFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        string status = StatusFilter.SelectedItem is ComboBoxItem item
-            ? item.Tag?.ToString() ?? "all"
-            : "all";
-        IEnumerable<LearnedPreferenceState> visible = status == "all"
-            ? _allPreferences
-            : _allPreferences.Where(preference => preference.Status == status);
-        SynchronizePreferences(visible.ToList());
-        DisplayedPreferenceCountText.Text = status == "all"
-            ? Preferences.Count.ToString()
-            : $"{Preferences.Count} / {_allPreferences.Count}";
+        if (_preferenceControlsReady)
+        {
+            await LoadPreferencesAsync();
+        }
+    }
+
+    private async void PreferenceSort_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_preferenceControlsReady)
+        {
+            await LoadPreferencesAsync();
+        }
+    }
+
+    private async Task LoadNextPreferencePageAsync()
+    {
+        if (_loadingPreferences || _allPreferences.Count >= _filteredPreferenceTotal)
+        {
+            return;
+        }
+        _loadingPreferences = true;
+        PreferencesProgress.IsActive = true;
+        StatusFilter.IsEnabled = false;
+        PreferenceSort.IsEnabled = false;
+        try
+        {
+            LearnedPreferencesResult result = await _client.GetLearnedPreferencesAsync(
+                PreferencePageSize,
+                _allPreferences.Count,
+                SelectedTag(StatusFilter, "all"),
+                SelectedTag(PreferenceSort, "usage_desc"));
+            _allPreferences = _allPreferences
+                .Concat(result.Items)
+                .DistinctBy(preference => preference.Id)
+                .ToList();
+            _filteredPreferenceTotal = result.FilteredTotal;
+            SynchronizePreferences(_allPreferences);
+            UpdatePreferenceListState();
+            PreferenceText.Text = result.Total.ToString();
+        }
+        catch (Exception exception)
+        {
+            EmptyPreferencesText.Text = $"继续读取偏好失败：{exception.Message}";
+            EmptyPreferencesText.Visibility = Visibility.Visible;
+        }
+        finally
+        {
+            PreferencesProgress.IsActive = false;
+            StatusFilter.IsEnabled = true;
+            PreferenceSort.IsEnabled = true;
+            _loadingPreferences = false;
+        }
+    }
+
+    private void UpdatePreferenceListState()
+    {
+        DisplayedPreferenceCountText.Text = $"{Preferences.Count} / {_filteredPreferenceTotal}";
         EmptyPreferencesText.Text = "还没有学习到偏好";
         EmptyPreferencesText.Visibility = Preferences.Count == 0
             ? Visibility.Visible
             : Visibility.Collapsed;
+    }
+
+    private static string SelectedTag(ComboBox comboBox, string fallback) =>
+        (comboBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? fallback;
+
+    private void PreferencesList_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (_preferencesScrollViewer is not null)
+        {
+            return;
+        }
+        _preferencesScrollViewer = FindDescendant<ScrollViewer>(PreferencesList);
+        if (_preferencesScrollViewer is not null)
+        {
+            _preferencesScrollViewer.ViewChanged += PreferencesScrollViewer_ViewChanged;
+        }
+    }
+
+    private async void PreferencesScrollViewer_ViewChanged(
+        object? sender,
+        ScrollViewerViewChangedEventArgs e)
+    {
+        if (_preferencesScrollViewer is not null
+            && _preferencesScrollViewer.ScrollableHeight > 0
+            && _preferencesScrollViewer.VerticalOffset >= _preferencesScrollViewer.ScrollableHeight - 24)
+        {
+            await LoadNextPreferencePageAsync();
+        }
+    }
+
+    private static T? FindDescendant<T>(DependencyObject parent) where T : DependencyObject
+    {
+        int childCount = VisualTreeHelper.GetChildrenCount(parent);
+        for (int index = 0; index < childCount; index++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(parent, index);
+            if (child is T match)
+            {
+                return match;
+            }
+            if (FindDescendant<T>(child) is { } descendant)
+            {
+                return descendant;
+            }
+        }
+        return null;
     }
 
     private void SynchronizePreferences(IReadOnlyList<LearnedPreferenceState> target)

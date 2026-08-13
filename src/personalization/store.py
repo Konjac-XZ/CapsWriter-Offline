@@ -854,20 +854,46 @@ def get_reflection_store_snapshot(*, now: float | None = None) -> dict[str, obje
     }
 
 
-def get_learned_preferences_snapshot(*, limit: int = 500) -> dict[str, object]:
+def get_learned_preferences_snapshot(
+    *,
+    limit: int = 500,
+    offset: int = 0,
+    status: str = "all",
+    sort: str = "usage_desc",
+) -> dict[str, object]:
     """Return learned preference details for the private, on-demand GUI view."""
     safe_limit = max(1, min(500, int(limit)))
+    safe_offset = max(0, int(offset))
+    safe_status = status.strip().lower()
+    if safe_status != "all" and safe_status not in ALLOWED_PREFERENCE_STATUSES:
+        raise ValueError("unsupported preference status")
+    order_by = {
+        "usage_desc": "match_count DESC, updated_at DESC, id DESC",
+        "updated_desc": "updated_at DESC, id DESC",
+        "preferred_asc": "preferred_value COLLATE NOCASE ASC, id ASC",
+    }.get(sort.strip().lower())
+    if order_by is None:
+        raise ValueError("unsupported preference sort")
+    where_clause = "" if safe_status == "all" else "WHERE status = ?"
+    query_parameters: tuple[object, ...] = (
+        () if safe_status == "all" else (safe_status,)
+    )
     with state_db.connection() as database:
         total = int(
             database.execute("SELECT COUNT(*) FROM learned_preferences").fetchone()[0]
+        )
+        filtered_total = int(
+            database.execute(
+                f"SELECT COUNT(*) FROM learned_preferences {where_clause}",
+                query_parameters,
+            ).fetchone()[0]
         )
         rows = database.execute(
             "SELECT id, kind, preferred_value, avoid_values_json, "
             "status, evidence_count, created_at, updated_at, last_matched_at, "
             "match_count FROM learned_preferences "
-            "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'candidate' THEN 1 "
-            "ELSE 2 END, updated_at DESC, id DESC LIMIT ?",
-            (safe_limit,),
+            f"{where_clause} ORDER BY {order_by} LIMIT ? OFFSET ?",
+            (*query_parameters, safe_limit, safe_offset),
         ).fetchall()
         preference_ids = [int(row["id"]) for row in rows]
         keywords_by_preference: dict[int, list[str]] = {
@@ -918,7 +944,7 @@ def get_learned_preferences_snapshot(*, limit: int = 500) -> dict[str, object]:
                 "match_count": int(row["match_count"]),
             }
         )
-    return {"total": total, "items": items}
+    return {"total": total, "filtered_total": filtered_total, "items": items}
 
 
 def _prepare_manual_preference(

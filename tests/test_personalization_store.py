@@ -85,6 +85,76 @@ def test_learned_preferences_snapshot_returns_displayable_details():
     assert "private raw text" not in repr(snapshot)
 
 
+def test_learned_preferences_snapshot_pages_filters_and_sorts():
+    ids = [
+        create_learned_preference(
+            kind="terminology",
+            preferred_value=value,
+            avoid_values=(),
+            keywords=(value,),
+            status=status,
+        )
+        for value, status in (
+            ("Zulu", "active"),
+            ("alpha", "candidate"),
+            ("Bravo", "active"),
+        )
+    ]
+    with state_db.connection() as database:
+        database.execute(
+            "UPDATE learned_preferences SET match_count = ?, updated_at = ? WHERE id = ?",
+            (2, 20, ids[0]),
+        )
+        database.execute(
+            "UPDATE learned_preferences SET match_count = ?, updated_at = ? WHERE id = ?",
+            (9, 10, ids[1]),
+        )
+        database.execute(
+            "UPDATE learned_preferences SET match_count = ?, updated_at = ? WHERE id = ?",
+            (5, 30, ids[2]),
+        )
+        database.commit()
+
+    first_page = get_learned_preferences_snapshot(limit=2, sort="usage_desc")
+    second_page = get_learned_preferences_snapshot(
+        limit=2,
+        offset=2,
+        sort="usage_desc",
+    )
+    active_by_name = get_learned_preferences_snapshot(
+        status="active",
+        sort="preferred_asc",
+    )
+    by_update = get_learned_preferences_snapshot(sort="updated_desc")
+
+    assert first_page["total"] == 3
+    assert first_page["filtered_total"] == 3
+    assert [
+        item["preferred_value"]
+        for item in cast(list[dict[str, object]], first_page["items"])
+    ] == ["alpha", "Bravo"]
+    assert [
+        item["preferred_value"]
+        for item in cast(list[dict[str, object]], second_page["items"])
+    ] == ["Zulu"]
+    assert active_by_name["total"] == 3
+    assert active_by_name["filtered_total"] == 2
+    assert [
+        item["preferred_value"]
+        for item in cast(list[dict[str, object]], active_by_name["items"])
+    ] == ["Bravo", "Zulu"]
+    assert [
+        item["preferred_value"]
+        for item in cast(list[dict[str, object]], by_update["items"])
+    ] == ["Bravo", "Zulu", "alpha"]
+
+
+@pytest.mark.parametrize("field,value", [("status", "unknown"), ("sort", "unknown")])
+def test_learned_preferences_snapshot_rejects_unknown_query_options(field, value):
+    with pytest.raises(ValueError, match=f"unsupported preference {field}"):
+        get_learned_preferences_snapshot(**{field: value})
+
+
 def test_manual_preference_can_be_created_and_retrieved():
     preference_id = create_learned_preference(
         kind="terminology",

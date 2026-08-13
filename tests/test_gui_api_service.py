@@ -102,14 +102,27 @@ def test_get_learned_preferences_is_loaded_on_demand(monkeypatch):
     monkeypatch.setattr(
         service,
         "get_learned_preferences_snapshot",
-        lambda *, limit: expected | {"limit": limit},
+        lambda **kwargs: expected | kwargs,
     )
 
     result = asyncio.run(
-        service._dispatch_command("get_learned_preferences", {"limit": 200})
+        service._dispatch_command(
+            "get_learned_preferences",
+            {
+                "limit": 30,
+                "offset": 60,
+                "status": "active",
+                "sort": "updated_desc",
+            },
+        )
     )
 
-    assert result == expected | {"limit": 200}
+    assert result == expected | {
+        "limit": 30,
+        "offset": 60,
+        "status": "active",
+        "sort": "updated_desc",
+    }
 
 
 def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
