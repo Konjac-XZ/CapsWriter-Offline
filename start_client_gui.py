@@ -1,4 +1,5 @@
 import argparse
+import logging
 import os
 import re
 import shutil
@@ -60,7 +61,11 @@ ensure_project_cwd()
 load_startup_env()
 
 from src.infra.config import config as Config
-from src.infra.runtime_logging import configure_runtime_logging, record_console_message
+from src.infra.runtime_logging import (
+    configure_runtime_logging,
+    log_event,
+    log_exception,
+)
 from src.infra.daily_input_stats import get_today_input_count
 from src.audio.control_requests import (
     write_abandon_request,
@@ -105,6 +110,7 @@ from src.system.startup_replacement import (
 )
 
 configure_runtime_logging("client_gui")
+_LOGGER = logging.getLogger("capswriter.legacy_qt")
 
 
 # AHK hint tooltip removed for leaner startup
@@ -305,7 +311,14 @@ class GUI(QMainWindow):
 
     def log_message(self, message: str, color: str = "#000000"):
         """Log a message - stores early messages in queue if UI not ready."""
-        record_console_message(message, style=color)
+        if str(message).strip():
+            log_event(
+                _LOGGER,
+                "INFO",
+                "legacy_qt.message",
+                str(message),
+                color=color,
+            )
         if hasattr(self, "text_box_client"):
             self.append_colored_line(message, color)
         else:
@@ -562,7 +575,7 @@ class GUI(QMainWindow):
         except Exception:
             count = 0
         self._daily_input_date = date.today()
-        self._set_daily_input_count(count)
+        self._set_daily_input_count(count if count is not None else 0)
 
     def _set_daily_input_count(self, count: int) -> None:
         self.daily_input_count_label.setText(f"今日已输入 {max(0, int(count))} 字")
@@ -750,9 +763,22 @@ class GUI(QMainWindow):
 
         if path == self._polish_config_path():
             try:
-                reload_polish_config()
-            except Exception:
-                pass
+                if not reload_polish_config():
+                    raise RuntimeError("runtime polish configuration reload failed")
+            except Exception as exc:
+                log_exception(
+                    _LOGGER,
+                    "ERROR",
+                    "polish.config_apply_failed",
+                    "Polish configuration was saved but could not be applied",
+                    exc,
+                    setting=".".join(key_path),
+                )
+                self.append_colored_line(
+                    f"{label}配置已写入，但运行时应用失败。", "#ff5555"
+                )
+                self._sync_context_toggle_states()
+                return
 
         state_text = "启用" if checked else "禁用"
         self.append_colored_line(f"已{state_text}{label}。", "#888888")
@@ -1423,7 +1449,12 @@ class GUI(QMainWindow):
         if self._gui_timing_reports >= 60:
             return
         self._gui_timing_reports += 1
-        record_console_message(f"[timing][gui] {message}", style="#888888")
+        log_event(
+            _LOGGER,
+            "TRACE",
+            "legacy_qt.timing",
+            str(message),
+        )
 
     def _log_queue_from_thread(self, text: str) -> None:
         try:

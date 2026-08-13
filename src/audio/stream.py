@@ -1,4 +1,3 @@
-import asyncio
 import sys
 import threading
 import time
@@ -9,6 +8,7 @@ import numpy as np
 import sounddevice as sd
 
 from src.audio.level_publisher import update_latest_level
+from src.infra.async_submission import submit_coroutine_threadsafe
 from src.infra.cosmic import Cosmic, console
 from src.infra.config import config as Config
 
@@ -51,7 +51,7 @@ def record_callback(
         return
     now = time.time()
     update_latest_level(indata)
-    asyncio.run_coroutine_threadsafe(
+    submit_coroutine_threadsafe(
         Cosmic.queue_in.put(
             {
                 "type": "data",
@@ -60,6 +60,7 @@ def record_callback(
             },
         ),
         Cosmic.loop,
+        operation="audio.queue_data",
     )
 
 

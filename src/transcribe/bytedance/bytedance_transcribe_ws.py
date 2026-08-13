@@ -3,16 +3,28 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import logging
 import struct
 import time
 import uuid
-from typing import Any, Awaitable, Callable, Dict, Tuple
+from dataclasses import replace
+from typing import Any, Awaitable, Callable
 
 import numpy as np
 import websockets
 
-from src.infra.cosmic import Cosmic
-from src.provider.domain import StreamingTranscriptionRequest
+from src.infra.runtime_logging import log_exception
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    StreamingTranscriptionRequest,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_int as ps_get_int,
@@ -33,6 +45,7 @@ _LAST_PACKET = 0x2
 _JSON = 0x1
 _NO_SERIALIZATION = 0x0
 _GZIP = 0x1
+_LOGGER = logging.getLogger("capswriter.transcribe.bytedance.streaming")
 
 
 class ByteDanceProtocolError(RuntimeError):
@@ -311,6 +324,7 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
         time_start: float,
         *,
         extensions: PreparedRequestExtensions | None = None,
+        revision_sink: RevisionSink | None = None,
     ) -> None:
         self.task_id = task_id
         self.time_start = time_start
@@ -329,6 +343,7 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
         self._closed = False
         self._log_id: str | None = None
         self._extensions = extensions
+        self._revision_sink = revision_sink
 
     async def start(self) -> None:
         if self._websocket is not None:
@@ -340,27 +355,37 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
             close_timeout=5,
             max_size=8 * 1024 * 1024,
         )
-        self._websocket = await self._connection
-        response_headers = getattr(self._websocket, "response_headers", {})
-        self._log_id = response_headers.get("X-Tt-Logid") if response_headers else None
-        self.t_submit = time.time()
-        await self._websocket.send(
-            build_full_request(build_request_payload(extensions=self._extensions))
-        )
-        self._receiver = asyncio.create_task(
-            _receive_responses(self._websocket, self._handle_text),
-            name=f"bytedance_stream_recv:{self.task_id}",
-        )
+        try:
+            self._websocket = await self._connection
+            response_headers = getattr(self._websocket, "response_headers", {})
+            self._log_id = (
+                response_headers.get("X-Tt-Logid") if response_headers else None
+            )
+            self.t_submit = time.time()
+            await self._websocket.send(
+                build_full_request(build_request_payload(extensions=self._extensions))
+            )
+            self._receiver = asyncio.create_task(
+                _receive_responses(self._websocket, self._handle_text),
+                name=f"bytedance_stream_recv:{self.task_id}",
+            )
+        except BaseException:
+            await self._close()
+            raise
 
     async def send_audio(self, audio_chunk: np.ndarray) -> None:
-        if self._websocket is None:
-            await self.start()
-        pcm = downmix_resample_to_pcm16(audio_chunk)
-        self._audio_buffer.extend(pcm)
-        while len(self._audio_buffer) >= self._chunk_bytes:
-            frame = bytes(self._audio_buffer[: self._chunk_bytes])
-            del self._audio_buffer[: self._chunk_bytes]
-            await self._send_frame(frame)
+        try:
+            if self._websocket is None:
+                await self.start()
+            pcm = downmix_resample_to_pcm16(audio_chunk)
+            self._audio_buffer.extend(pcm)
+            while len(self._audio_buffer) >= self._chunk_bytes:
+                frame = bytes(self._audio_buffer[: self._chunk_bytes])
+                del self._audio_buffer[: self._chunk_bytes]
+                await self._send_frame(frame)
+        except BaseException:
+            await self._close()
+            raise
 
     async def _send_frame(self, frame: bytes) -> None:
         if self._websocket is None or not frame:
@@ -372,53 +397,68 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
         self._last_text = text
         if not should_emit_deltas():
             return
-        await Cosmic.queue_out.put(
-            {
-                "task_id": self.task_id,
-                "is_final": False,
-                "is_transcript_delta": True,
-                "text": text,
-                "time_start": self.time_start,
-                "time_stop": self.record_stop,
-                "time_submit": self.t_submit,
-                "time_complete": time.time(),
-                "source": "mic",
-                "stream": True,
-                "transcript_revision_mode": "full_text",
-            }
+        if self._revision_sink is None:
+            return
+        await self._revision_sink(
+            TranscriptionRevision(text, RevisionStability.REVISABLE)
         )
         self._emitted_deltas = True
 
-    async def finish(self) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def finish(self) -> TranscriptionResult:
         self.record_stop = time.time()
         if self._websocket is None or self._receiver is None:
             now = time.time()
-            return "", 204, now, now, self._metadata(None)
-        if self._audio_buffer:
-            await self._send_frame(bytes(self._audio_buffer))
-            self._audio_buffer.clear()
+            return TranscriptionResult.empty(
+                TranscriptionTiming(self.time_start, None, now),
+                transport=self._metadata(None),
+            )
         try:
+            if self._audio_buffer:
+                await self._send_frame(bytes(self._audio_buffer))
+                self._audio_buffer.clear()
             await self._websocket.send(build_audio_request(b"", final=True))
             text, sequence = await asyncio.wait_for(
                 self._receiver, timeout=get_timeout_seconds()
             )
             self._last_text = text or self._last_text
-            status = 200 if self._last_text else 204
             error = None
         except asyncio.CancelledError:
+            await self._close()
             raise
         except Exception as exc:
-            status = 502
             sequence = None
-            error = f"{exc.__class__.__name__}: {exc}"
+            error = exc
         self.t_complete = time.time()
         await self._close()
-        return (
-            self._last_text if status == 200 else "",
-            status,
-            self.t_submit,
-            self.t_complete,
-            self._metadata(sequence, error=error),
+        timing = TranscriptionTiming(
+            self.time_start, self.t_submit or None, self.t_complete
+        )
+        if error is not None:
+            event_id = log_exception(
+                _LOGGER,
+                "ERROR",
+                "transcription.streaming_failed",
+                "ByteDance streaming transcription failed",
+                error,
+                provider_id="bytedance",
+            )
+            return TranscriptionResult.failure(
+                replace(
+                    _stream_failure(error, log_id=self._log_id),
+                    event_id=event_id,
+                ),
+                timing,
+                transport=self._metadata(sequence),
+            )
+        if not self._last_text:
+            return TranscriptionResult.empty(
+                timing,
+                transport=self._metadata(sequence),
+            )
+        return TranscriptionResult.success(
+            self._last_text,
+            timing,
+            transport=self._metadata(sequence),
         )
 
     async def cancel(self) -> None:
@@ -428,8 +468,9 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
         if self._closed:
             return
         self._closed = True
-        if self._receiver is not None and not self._receiver.done():
-            self._receiver.cancel()
+        if self._receiver is not None:
+            if not self._receiver.done():
+                self._receiver.cancel()
             await asyncio.gather(self._receiver, return_exceptions=True)
         if self._websocket is not None:
             try:
@@ -437,9 +478,7 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
             except Exception:
                 pass
 
-    def _metadata(
-        self, sequence: int | None, *, error: str | None = None
-    ) -> Dict[str, Any]:
+    def _metadata(self, sequence: int | None) -> dict[str, Any]:
         return {
             "provider": "bytedance",
             "via": "doubao-asr-2.0-websocket",
@@ -451,7 +490,6 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
             "audio_bytes_sent": self._audio_bytes_sent,
             "streaming": True,
             "emitted_deltas": self._emitted_deltas,
-            "error": error,
         }
 
 
@@ -464,4 +502,28 @@ def create_prepared_streaming_session(
         request.task_id,
         request.time_start,
         extensions=request.extensions,
+        revision_sink=request.revision_sink,
+    )
+
+
+def _stream_failure(
+    exc: Exception, *, log_id: str | None = None
+) -> TranscriptionFailure:
+    if isinstance(exc, asyncio.TimeoutError):
+        category, code = FailureCategory.TIMEOUT, FailureCode.TIMED_OUT
+    elif isinstance(exc, ByteDanceProtocolError):
+        category, code = FailureCategory.PROTOCOL, FailureCode.PROTOCOL_ERROR
+    elif isinstance(exc, OSError):
+        category, code = FailureCategory.CONNECTION, FailureCode.CONNECT_FAILED
+    else:
+        category, code = FailureCategory.PROVIDER, FailureCode.PROVIDER_ERROR
+    return TranscriptionFailure.create(
+        category,
+        code,
+        "豆包实时转录失败",
+        retryable=True,
+        provider_code=(
+            str(exc.code) if isinstance(exc, ByteDanceProtocolError) else None
+        ),
+        log_id=log_id,
     )

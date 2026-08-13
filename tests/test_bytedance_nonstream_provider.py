@@ -2,9 +2,18 @@ import asyncio
 import base64
 import io
 import json
+from types import SimpleNamespace
+from typing import cast
 
 import httpx
 
+from src.provider.domain import (
+    FailureCode,
+    TranscriptionOutcome,
+    TranscriptionResult,
+    TranscriptionTiming,
+    TranscriptionRequest,
+)
 from src.transcribe.bytedance import bytedance_transcribe_http as bytedance
 from src.transcribe.providers import ByteDanceProvider, make_provider
 
@@ -38,25 +47,32 @@ def test_realtime_switch_stays_inside_bytedance_provider(monkeypatch):
 def test_same_provider_uses_http_after_recording(monkeypatch):
     calls = []
 
-    async def fake_transcribe(*args):
+    async def fake_transcribe(*args, **kwargs):
         calls.append(args)
-        return "HTTP final", 200, 2.0, 3.0, {"streaming": False}
+        assert kwargs["extensions"] is None
+        return TranscriptionResult.success(
+            "HTTP final",
+            TranscriptionTiming(1.0, 2.0, 3.0),
+            transport={"streaming": False},
+        )
 
     monkeypatch.setattr(bytedance, "transcribe_with_retries", fake_transcribe)
+    request = SimpleNamespace(
+        payload_buf=io.BytesIO(b"wav-audio"),
+        payload_mime="audio/wav",
+        task_id="task",
+        time_start=1.0,
+        record_stop=1.5,
+        max_retries=2,
+        base_delay=0.1,
+        extensions=None,
+    )
     result = asyncio.run(
-        ByteDanceProvider().transcribe(
-            io.BytesIO(b"wav-audio"),
-            "audio/wav",
-            "task",
-            1.0,
-            1.5,
-            2,
-            0.1,
-        )
+        bytedance.transcribe_prepared_request(cast(TranscriptionRequest, request))
     )
 
-    assert result[0] == "HTTP final"
-    assert result[4] == {"streaming": False}
+    assert result.text == "HTTP final"
+    assert result.transport == {"streaming": False}
     assert len(calls) == 1
 
 
@@ -132,15 +148,15 @@ def test_transcribe_posts_once_and_reads_api_status_headers(monkeypatch):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             return await bytedance._transcribe_once(client, b"wav-audio", "audio/wav")
 
-    text, status, _submit, _complete, meta = asyncio.run(run_case())
+    result = asyncio.run(run_case())
 
-    assert text == "非流式结果"
-    assert status == 200
+    assert result.text == "非流式结果"
+    assert result.status == 200
     assert captured["headers"]["x-api-sequence"] == "-1"
     assert base64.b64decode(captured["body"]["audio"]["data"]) == b"wav-audio"
-    assert meta["api_status_code"] == "20000000"
-    assert meta["log_id"] == "log-test"
-    assert meta["audio_info"] == {"duration": 1800}
+    assert result.metadata["api_status_code"] == "20000000"
+    assert result.metadata["log_id"] == "log-test"
+    assert result.metadata["audio_info"] == {"duration": 1800}
 
 
 def test_non_success_api_code_returns_diagnostic_metadata(monkeypatch):
@@ -172,9 +188,12 @@ def test_non_success_api_code_returns_diagnostic_metadata(monkeypatch):
         )
     )
 
-    text, status, _submit, _complete, meta = result
-    assert text == ""
-    assert status == 502
-    assert meta["api_status_code"] == "45000151"
-    assert meta["log_id"] == "log-error"
-    assert "audio format is invalid" in meta["error"]
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.code is FailureCode.PROVIDER_ERROR
+    assert result.failure.provider_code == "45000151"
+    assert result.failure.log_id == "log-error"
+    assert result.transport["api_status_code"] == "45000151"
+    assert result.transport["log_id"] == "log-error"
+    assert "error" not in result.transport

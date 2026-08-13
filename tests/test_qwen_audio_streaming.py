@@ -7,8 +7,15 @@ from typing import Any
 
 import numpy as np
 import dashscope
+import pytest
 
 from src.infra.cosmic import Cosmic
+from src.provider.domain import (
+    FailureCode,
+    TranscriptionOutcome,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
 from src.transcribe.providers import QwenAudioProvider
 from src.transcribe.qwen_audio import qwen_audio_transcribe_sdk as streaming
 
@@ -182,6 +189,32 @@ def test_sdk_start_passes_context_hotwords_and_official_model(monkeypatch):
     )
 
 
+def test_start_factory_failure_consumes_callback_pump(monkeypatch):
+    _configure_streaming(monkeypatch)
+
+    async def fake_capture(self):
+        return None
+
+    def broken_factory(**_kwargs):
+        raise RuntimeError("factory failed")
+
+    monkeypatch.setattr(
+        streaming.QwenAudioStreamingSession,
+        "_capture_request_context",
+        fake_capture,
+    )
+
+    async def run_case():
+        session = streaming.QwenAudioStreamingSession(
+            "task", 1.0, recognition_factory=broken_factory
+        )
+        with pytest.raises(RuntimeError, match="factory failed"):
+            await session.start()
+        assert session._callback_pump is None
+
+    asyncio.run(run_case())
+
+
 def test_pcm_is_coalesced_to_100ms_and_tail_is_flushed(monkeypatch):
     _configure_streaming(monkeypatch)
 
@@ -210,13 +243,13 @@ def test_pcm_is_coalesced_to_100ms_and_tail_is_flushed(monkeypatch):
         await session.send_audio(np.full((1200, 1), 0.25, dtype=np.float32))
         return await session.finish()
 
-    _text, status, _submit, _complete, meta = asyncio.run(run_case())
+    result = asyncio.run(run_case())
 
     recognition = FakeRecognition.instances[0]
     assert [len(frame) for frame in recognition.frames] == [3200, 800]
     assert recognition.stopped is True
-    assert status == 204
-    assert meta["audio_bytes_sent"] == 4000
+    assert result.outcome is TranscriptionOutcome.EMPTY
+    assert result.transport["audio_bytes_sent"] == 4000
 
 
 def test_sdk_callbacks_replace_partial_text_and_accumulate_sentences(monkeypatch):
@@ -251,30 +284,31 @@ def test_sdk_callbacks_replace_partial_text_and_accumulate_sentences(monkeypatch
         )
 
     async def run_case():
-        Cosmic.queue_out = asyncio.Queue()
+        revisions = []
+
+        async def revision_sink(revision):
+            revisions.append(revision.text)
+
         session = streaming.QwenAudioStreamingSession(
             "task",
             1.0,
             recognition_factory=FakeRecognition,
+            revision_sink=revision_sink,
         )
         await session.start()
         FakeRecognition.instances[0].stop_hook = stop_hook
         result = await session.finish()
-        deltas = []
-        while not Cosmic.queue_out.empty():
-            deltas.append((await Cosmic.queue_out.get())["text"])
-        return result, deltas
+        return result, revisions
 
     result, deltas = asyncio.run(run_case())
 
-    text, status, _submit, _complete, meta = result
-    assert text == "Hello world"
-    assert status == 200
+    assert result.text == "Hello world"
+    assert result.outcome is TranscriptionOutcome.SUCCESS
     assert deltas == ["Hel", "Hello", "Hello world"]
-    assert meta["emitted_deltas"] is True
-    assert meta["request_id"] == "req-stream"
-    assert meta["first_package_delay_ms"] == 42
-    assert meta["last_package_delay_ms"] == 84
+    assert result.transport["emitted_deltas"] is True
+    assert result.transport["request_id"] == "req-stream"
+    assert result.transport["first_package_delay_ms"] == 42
+    assert result.transport["last_package_delay_ms"] == 84
 
 
 def test_context_capture_timeout_does_not_delay_stream_start(monkeypatch):
@@ -417,23 +451,35 @@ def test_sdk_error_returns_empty_result_for_http_fallback(monkeypatch):
     )
 
     async def run_case():
-        Cosmic.queue_out = asyncio.Queue()
+        revisions = []
+
+        async def revision_sink(revision):
+            revisions.append(revision.text)
+
         session = streaming.QwenAudioStreamingSession(
             "task",
             1.0,
             recognition_factory=FakeRecognition,
+            revision_sink=revision_sink,
         )
         await session.start()
-        FakeRecognition.instances[0].stop_hook = lambda callback: callback.on_error(
-            FakeResult(message="upstream failed")
-        )
-        return await session.finish()
 
-    text, status, _submit, _complete, meta = asyncio.run(run_case())
+        def fail_after_partial(callback):
+            callback.on_event(
+                FakeResult({"sentence_id": 1, "text": "partial", "end_time": None})
+            )
+            callback.on_error(FakeResult(message="upstream failed"))
 
-    assert text == ""
-    assert status == 502
-    assert meta["error"] == "upstream failed"
+        FakeRecognition.instances[0].stop_hook = fail_after_partial
+        return await session.finish(), revisions
+
+    result, revisions = asyncio.run(run_case())
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.code is FailureCode.PROVIDER_ERROR
+    assert revisions == ["partial"]
 
 
 def test_sdk_stop_timeout_returns_empty_result_for_http_fallback(monkeypatch):
@@ -466,11 +512,12 @@ def test_sdk_stop_timeout_returns_empty_result_for_http_fallback(monkeypatch):
         recognition.stop = slow_stop
         return await session.finish()
 
-    text, status, _submit, _complete, meta = asyncio.run(run_case())
+    result = asyncio.run(run_case())
 
-    assert text == ""
-    assert status == 502
-    assert "timed out" in meta["error"]
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.code is FailureCode.TIMED_OUT
 
 
 def test_empty_streaming_result_continues_to_http_upload(monkeypatch):
@@ -480,9 +527,12 @@ def test_empty_streaming_result_continues_to_http_upload(monkeypatch):
     class EmptyStreamingSession:
         async def finish(self):
             now = time.time()
-            return "", 204, now, now, {"streaming": True}
+            return TranscriptionResult.empty(
+                TranscriptionTiming(now, now, now),
+                transport={"streaming": True},
+            )
 
-    async def fake_gather(_task_id):
+    async def fake_gather(_task_id, _machine):
         now = time.time()
         return (
             np.zeros((4800, 1), dtype=np.float32),
@@ -505,6 +555,7 @@ def test_empty_streaming_result_continues_to_http_upload(monkeypatch):
         return None
 
     uploaded = []
+    errors = []
 
     async def fake_submit(**kwargs):
         uploaded.append(kwargs)
@@ -528,11 +579,18 @@ def test_empty_streaming_result_continues_to_http_upload(monkeypatch):
         ),
     )
     monkeypatch.setattr(send_audio_module, "_submit_payload", fake_submit)
+    monkeypatch.setattr(
+        send_audio_module,
+        "log_exception",
+        lambda _logger, _level, _event, _message, exc, **_fields: errors.append(exc),
+    )
     monkeypatch.setattr(send_audio_module, "prefetch_request_context", fake_prefetch)
+    Cosmic.queue_out = asyncio.Queue()
     Cosmic.abandon_requested = False
     Cosmic.abandoned_task_ids = set()
 
     asyncio.run(send_audio_module.send_audio())
 
+    assert errors == []
     assert len(uploaded) == 1
     assert uploaded[0]["payload_mime"] == "audio/wav"

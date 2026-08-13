@@ -4,14 +4,24 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import time
-from typing import Any, Mapping, Optional, Tuple
+from dataclasses import replace
+from typing import Any, Mapping, Optional
 
 import httpx
 
 from src.infra.cosmic import console
 from src.infra.user_lexicon import load_words as load_user_lexicon_words
+from src.infra.runtime_logging import log_exception
 from src.polish.textbox_context import has_meaningful_textbox_text
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_int as ps_get_int,
@@ -27,6 +37,7 @@ _MAX_ENCODED_AUDIO_BYTES = 10 * 1024 * 1024
 _MAX_HOTWORDS = 2000
 _MAX_SUPER_HOTWORDS = 50
 _LAST_VOCABULARY_WARNING: Optional[tuple[str, ...]] = None
+_LOGGER = logging.getLogger("capswriter.transcribe.qwen_audio.http")
 
 
 def _clean_str(value: Any) -> str:
@@ -767,20 +778,23 @@ async def transcribe_with_retries(
     request_context: Any = None,
     *,
     projection: Mapping[str, Any] | None = None,
-) -> Tuple[str, int, float, float, dict[str, Any]]:
-    del task_id, time_start, record_stop
+) -> TranscriptionResult:
+    del task_id, record_stop
 
     now = time.time()
     api_key = get_api_key()
     if not api_key:
         error = "Qwen Audio 3.0 API key is missing. Set DASHSCOPE_API_KEY."
         _report_error(error)
-        return (
-            "",
-            0,
-            now,
-            now,
-            {"provider": "qwen-audio", "http2": False, "error": error},
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.CONFIGURATION,
+                FailureCode.MISSING_CREDENTIAL,
+                "Qwen Audio API key 未配置",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, now),
+            transport={"provider": "qwen-audio", "http2": False},
         )
 
     try:
@@ -804,21 +818,26 @@ async def transcribe_with_retries(
     except ValueError as exc:
         error = str(exc)
         _report_error(error)
-        return (
-            "",
-            0,
-            now,
-            time.time(),
-            {
-                "provider": "qwen-audio",
-                "http2": False,
-                "error": error,
-            },
+        complete = time.time()
+        code = (
+            FailureCode.INPUT_TOO_LARGE
+            if "exceeds" in error
+            else FailureCode.INVALID_INPUT
+        )
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.INPUT,
+                code,
+                "音频输入无效",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, complete),
+            transport={"provider": "qwen-audio", "http2": False},
         )
 
     _log_request_payload(request_body)
     headers = build_headers(api_key)
-    last_text = ""
+    last_exception: Exception | None = None
     last_status = 0
     t_submit = now
     t_complete = now
@@ -842,6 +861,7 @@ async def transcribe_with_retries(
 
     retry_count = max(1, int(max_retries))
     for attempt in range(retry_count):
+        last_exception = None
         response: Optional[httpx.Response] = None
         t_submit = time.time()
         try:
@@ -865,20 +885,36 @@ async def transcribe_with_retries(
                     )
                 )
                 if transcript:
-                    return transcript, response.status_code, t_submit, t_complete, meta
-                last_text = "Qwen Audio 3.0 returned no transcript"
-                meta["empty_response"] = True
-                meta["error"] = last_text
-                _report_error(last_text)
-                return "", response.status_code, t_submit, t_complete, meta
+                    return TranscriptionResult.success(
+                        transcript,
+                        TranscriptionTiming(time_start, t_submit, t_complete),
+                        transport=meta,
+                    )
+                _report_error("Qwen Audio 3.0 returned no transcript")
+                return TranscriptionResult.failure(
+                    TranscriptionFailure.create(
+                        FailureCategory.RESPONSE,
+                        FailureCode.RESPONSE_PARSE_ERROR,
+                        "Qwen Audio 返回了无法解析的识别结果",
+                        retryable=False,
+                        http_status=response.status_code,
+                    ),
+                    TranscriptionTiming(time_start, t_submit, t_complete),
+                    transport={**meta, "empty_response": True},
+                )
 
             last_text = _error_text(response)
             if not _should_retry(response.status_code):
-                meta["error"] = last_text
                 _report_error(
                     f"Qwen Audio 3.0 request failed (HTTP {response.status_code}): {last_text}"
                 )
-                return "", response.status_code, t_submit, t_complete, meta
+                return _http_failure_result(
+                    response.status_code,
+                    time_start,
+                    t_submit,
+                    t_complete,
+                    meta,
+                )
         except (
             httpx.ReadTimeout,
             httpx.ConnectTimeout,
@@ -889,7 +925,7 @@ async def transcribe_with_retries(
         ) as exc:
             t_complete = time.time()
             last_status = 0
-            last_text = f"Qwen Audio 3.0 request error: {exc}"
+            last_exception = exc
             try:
                 await close_http_client()
             except Exception:
@@ -898,9 +934,129 @@ async def transcribe_with_retries(
         if attempt + 1 < retry_count and _should_retry(last_status):
             await asyncio.sleep(base_delay * (2**attempt))
             continue
-        meta["error"] = last_text
-        _report_error(f"Qwen Audio 3.0 request failed: {last_text}")
-        return "", last_status, t_submit, t_complete, meta
+        if last_exception is not None:
+            _report_error(
+                "Qwen Audio 3.0 request failed: "
+                f"{last_exception.__class__.__name__}: "
+                f"{str(last_exception).strip() or '<no message>'}"
+            )
+            event_id = log_exception(
+                _LOGGER,
+                "ERROR",
+                "transcription.request_failed",
+                "Qwen Audio transcription request failed",
+                last_exception,
+                provider_id="qwen-audio",
+            )
+            return _exception_failure_result(
+                last_exception,
+                time_start,
+                t_submit,
+                t_complete,
+                meta,
+                event_id=event_id,
+            )
+        _report_error(f"Qwen Audio 3.0 request failed: HTTP {last_status}")
+        return _http_failure_result(
+            last_status,
+            time_start,
+            t_submit,
+            t_complete,
+            meta,
+        )
 
-    meta["error"] = last_text
-    return "", last_status, t_submit, t_complete, meta
+    return _http_failure_result(
+        last_status,
+        time_start,
+        t_submit,
+        t_complete,
+        meta,
+    )
+
+
+def _http_failure_result(
+    status: int,
+    started_at: float,
+    submitted_at: float,
+    completed_at: float,
+    transport: Mapping[str, Any],
+) -> TranscriptionResult:
+    if status == 401:
+        category, code, retryable = (
+            FailureCategory.AUTHENTICATION,
+            FailureCode.AUTHENTICATION_FAILED,
+            False,
+        )
+    elif status == 403:
+        category, code, retryable = (
+            FailureCategory.AUTHORIZATION,
+            FailureCode.PERMISSION_DENIED,
+            False,
+        )
+    elif status == 408:
+        category, code, retryable = (
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            True,
+        )
+    elif status == 429:
+        category, code, retryable = (
+            FailureCategory.RATE_LIMIT,
+            FailureCode.RATE_LIMITED,
+            True,
+        )
+    elif status >= 500 or status == 0:
+        category, code, retryable = (
+            FailureCategory.HTTP,
+            FailureCode.UPSTREAM_UNAVAILABLE,
+            True,
+        )
+    else:
+        category, code, retryable = (
+            FailureCategory.HTTP,
+            FailureCode.HTTP_ERROR,
+            False,
+        )
+    return TranscriptionResult.failure(
+        TranscriptionFailure.create(
+            category,
+            code,
+            "Qwen Audio 转录服务请求失败",
+            retryable=retryable,
+            http_status=status or None,
+        ),
+        TranscriptionTiming(started_at, submitted_at, completed_at),
+        transport=transport,
+    )
+
+
+def _exception_failure_result(
+    exc: Exception,
+    started_at: float,
+    submitted_at: float,
+    completed_at: float,
+    transport: Mapping[str, Any],
+    *,
+    event_id: str | None = None,
+) -> TranscriptionResult:
+    if isinstance(exc, (httpx.ReadTimeout, httpx.ConnectTimeout)):
+        category, code = FailureCategory.TIMEOUT, FailureCode.TIMED_OUT
+    elif isinstance(exc, (httpx.ConnectError, httpx.NetworkError, OSError)):
+        category, code = FailureCategory.CONNECTION, FailureCode.CONNECT_FAILED
+    elif isinstance(exc, httpx.RemoteProtocolError):
+        category, code = FailureCategory.PROTOCOL, FailureCode.PROTOCOL_ERROR
+    else:
+        category, code = FailureCategory.INTERNAL, FailureCode.INTERNAL_ERROR
+    failure = TranscriptionFailure.create(
+        category,
+        code,
+        "Qwen Audio 转录服务连接失败",
+        retryable=category is not FailureCategory.INTERNAL,
+    )
+    if event_id is not None:
+        failure = replace(failure, event_id=event_id)
+    return TranscriptionResult.failure(
+        failure,
+        TranscriptionTiming(started_at, submitted_at, completed_at),
+        transport=transport,
+    )

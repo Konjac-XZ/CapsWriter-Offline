@@ -1,20 +1,19 @@
 from __future__ import annotations
 
 import base64
-import io
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Mapping, Tuple, Type
+from typing import Any, Type
 
 from src.provider.domain import (
     InputMode,
     ResolvedModel,
+    RevisionSink,
     StreamingTranscriptionRequest,
     TranscriptionRequest,
     TranscriptionResult,
 )
 from src.transcribe.backend_profiles import get_backend_profile
 from src.transcribe.contracts import (
-    BackendProjection,
     ExecutionPlan,
     PreparedRequestExtensions,
     RecognitionContext,
@@ -50,19 +49,6 @@ class TranscriptionProvider(ABC):
     @abstractmethod
     def name(self) -> str:
         """Human-friendly provider name."""
-
-    @abstractmethod
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        """Return (text, status_code, t_submit, t_complete, transport_meta)."""
 
     def supports_streaming_input(self) -> bool:
         return False
@@ -180,24 +166,19 @@ class TranscriptionProvider(ABC):
                     prepared_request,
                     self.build_request_dump_body(prepared_request),
                 )
-            raw = await self._transcribe_request_tuple(prepared_request)
-        text, status, submitted, completed, metadata = raw
-        return TranscriptionResult(
-            text, status, submitted, completed, metadata
-        ).with_model_metadata(request.model)
+            result = await self._transcribe_prepared(prepared_request)
+        if not isinstance(result, TranscriptionResult):
+            raise TypeError(
+                f"Provider {self.name()} returned {type(result).__name__}; "
+                "TranscriptionResult is required"
+            )
+        return result.with_model_metadata(request.model)
 
-    async def _transcribe_request_tuple(
+    @abstractmethod
+    async def _transcribe_prepared(
         self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        return await self.transcribe(
-            request.payload_buf,
-            request.payload_mime,
-            request.task_id,
-            request.time_start,
-            request.record_stop,
-            request.max_retries,
-            request.base_delay,
-        )
+    ) -> TranscriptionResult:
+        """Execute one fully prepared file-upload request."""
 
     def create_bound_streaming_session(
         self,
@@ -207,6 +188,7 @@ class TranscriptionProvider(ABC):
         *,
         context: RecognitionContext | None = None,
         options: RecognitionOptions | None = None,
+        revision_sink: RevisionSink | None = None,
     ) -> StreamingTranscriptionSession:
         if model.input_mode is not InputMode.LIVE_AUDIO:
             raise ValueError(f"Model {model.ref.key} is not in live-audio mode")
@@ -218,6 +200,7 @@ class TranscriptionProvider(ABC):
             model=model,
             context=context or build_recognition_context(model),
             options=options or build_recognition_options(model),
+            revision_sink=revision_sink,
         )
         plan = self.resolve_execution_plan(model)
         extensions = self.prepare_request_extensions(
@@ -237,8 +220,9 @@ class TranscriptionProvider(ABC):
         self,
         request: StreamingTranscriptionRequest,
     ) -> StreamingTranscriptionSession:
-        """Compatibility bridge for sessions awaiting the typed request API."""
-        return self.create_streaming_session(request.task_id, request.time_start)
+        raise NotImplementedError(
+            f"{self.name()} does not implement the typed streaming request API"
+        )
 
 
 class OpenAIProvider(TranscriptionProvider):
@@ -266,17 +250,9 @@ class OpenAIProvider(TranscriptionProvider):
 
         return create_prepared_streaming_session(request)
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-        extensions: PreparedRequestExtensions | None = None,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         from src.transcribe.openai.openai_transcribe_http import (
             build_transcriptions_url,
             get_api_base,
@@ -313,39 +289,19 @@ class OpenAIProvider(TranscriptionProvider):
             data_form_base["temperature"] = _temp
         enable_incremental_results = _get_incremental_results_flag()
 
-        (
-            text_result,
-            status_code,
-            t_submit,
-            t_complete,
-            http2_flag,
-        ) = await _openai_transcribe_with_retries(
-            payload_buf,
-            payload_mime,
+        return await _openai_transcribe_with_retries(
+            request.payload_buf,
+            request.payload_mime,
             data_form_base,
             url,
             enable_incremental_results,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-            extensions,
-        )
-        return text_result, status_code, t_submit, t_complete, {"http2": http2_flag}
-
-    async def _transcribe_request_tuple(
-        self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        return await self.transcribe(
-            request.payload_buf,
-            request.payload_mime,
             request.task_id,
             request.time_start,
             request.record_stop,
             request.max_retries,
             request.base_delay,
             request.extensions,
+            request.revision_sink,
         )
 
 
@@ -402,34 +358,12 @@ class VercelAIGatewayProvider(TranscriptionProvider):
 
         return build_request_dump_body(request)
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-        extensions: PreparedRequestExtensions | None = None,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         from src.transcribe.vercel_ai_gateway import transcribe_with_retries
 
         return await transcribe_with_retries(
-            payload_buf,
-            payload_mime,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-            extensions,
-        )
-
-    async def _transcribe_request_tuple(
-        self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        return await self.transcribe(
             request.payload_buf,
             request.payload_mime,
             request.task_id,
@@ -445,17 +379,9 @@ class ReplicateProvider(TranscriptionProvider):
     def name(self) -> str:
         return "replicate"
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-        extensions: PreparedRequestExtensions | None = None,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         from src.transcribe.replicate.replicate_transcribe_http import (
             transcribe_with_retries as rep_transcribe,
         )
@@ -478,34 +404,20 @@ class ReplicateProvider(TranscriptionProvider):
         except Exception:
             temperature = None
 
-        text_result, status_code, t_submit, t_complete = await rep_transcribe(
-            payload_buf,
-            payload_mime,
-            language,
-            enable_incremental_results,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-            prompt,
-            temperature,
-            extensions,
-        )
-        return text_result, status_code, t_submit, t_complete, {"http2": False}
-
-    async def _transcribe_request_tuple(
-        self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        return await self.transcribe(
+        return await rep_transcribe(
             request.payload_buf,
             request.payload_mime,
+            language,
+            enable_incremental_results,
             request.task_id,
             request.time_start,
             request.record_stop,
             request.max_retries,
             request.base_delay,
+            prompt,
+            temperature,
             request.extensions,
+            request.revision_sink,
         )
 
 
@@ -513,43 +425,14 @@ class ElevenLabsProvider(TranscriptionProvider):
     def name(self) -> str:
         return "elevenlabs"
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-        extensions: PreparedRequestExtensions | None = None,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         from src.transcribe.elevenlabs.elevenlabs_transcribe_http import (
             transcribe_with_retries as elevenlabs_transcribe,
         )
 
-        (
-            text_result,
-            status_code,
-            t_submit,
-            t_complete,
-            http2_flag,
-        ) = await elevenlabs_transcribe(
-            payload_buf,
-            payload_mime,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-            extensions,
-        )
-        return text_result, status_code, t_submit, t_complete, {"http2": http2_flag}
-
-    async def _transcribe_request_tuple(
-        self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        return await self.transcribe(
+        return await elevenlabs_transcribe(
             request.payload_buf,
             request.payload_mime,
             request.task_id,
@@ -591,45 +474,15 @@ class QwenAudioLegacyProvider(TranscriptionProvider):
 
         return QwenAudioLegacyRealtimeSession.from_request(request)
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-        projection: Mapping[str, Any] | None = None,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         from src.transcribe.qwen_audio_legacy.qwen_audio_legacy_transcribe_http import (
             transcribe_with_retries as qwen_audio_legacy_transcribe,
         )
-
-        (
-            text_result,
-            status_code,
-            t_submit,
-            t_complete,
-            transport_meta,
-        ) = await qwen_audio_legacy_transcribe(
-            payload_buf,
-            payload_mime,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-            projection=projection,
-        )
-        return text_result, status_code, t_submit, t_complete, transport_meta
-
-    async def _transcribe_request_tuple(
-        self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
         from src.transcribe.qwen_audio_legacy import projection_payload
 
-        return await self.transcribe(
+        return await qwen_audio_legacy_transcribe(
             request.payload_buf,
             request.payload_mime,
             request.task_id,
@@ -637,7 +490,7 @@ class QwenAudioLegacyProvider(TranscriptionProvider):
             request.record_stop,
             request.max_retries,
             request.base_delay,
-            projection_payload(request.extensions),
+            projection=projection_payload(request.extensions),
         )
 
 
@@ -675,39 +528,15 @@ class QwenAudioProvider(TranscriptionProvider):
 
         return QwenAudioStreamingSession.from_request(request)
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-        projection: Mapping[str, Any] | None = None,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         from src.transcribe.qwen_audio.qwen_audio_transcribe_http import (
             transcribe_with_retries,
         )
-
-        return await transcribe_with_retries(
-            payload_buf,
-            payload_mime,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-            None,
-            projection=projection,
-        )
-
-    async def _transcribe_request_tuple(
-        self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
         from src.transcribe.qwen_audio import projection_payload
 
-        return await self.transcribe(
+        return await transcribe_with_retries(
             request.payload_buf,
             request.payload_mime,
             request.task_id,
@@ -715,7 +544,8 @@ class QwenAudioProvider(TranscriptionProvider):
             request.record_stop,
             request.max_retries,
             request.base_delay,
-            projection_payload(request.extensions),
+            None,
+            projection=projection_payload(request.extensions),
         )
 
 
@@ -736,43 +566,14 @@ class SonioxProvider(TranscriptionProvider):
             profile_id=profile_id,
         )
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-        extensions: PreparedRequestExtensions | None = None,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         from src.transcribe.soniox.soniox_transcribe_http import (
             transcribe_with_retries as soniox_transcribe,
         )
 
-        (
-            text_result,
-            status_code,
-            t_submit,
-            t_complete,
-            http2_flag,
-        ) = await soniox_transcribe(
-            payload_buf,
-            payload_mime,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-            extensions,
-        )
-        return text_result, status_code, t_submit, t_complete, {"http2": http2_flag}
-
-    async def _transcribe_request_tuple(
-        self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        return await self.transcribe(
+        return await soniox_transcribe(
             request.payload_buf,
             request.payload_mime,
             request.task_id,
@@ -788,45 +589,16 @@ class GeminiProvider(TranscriptionProvider):
     def name(self) -> str:
         return "gemini"
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-        projection: BackendProjection | None = None,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         from src.transcribe.gemini.gemini_transcribe_http import (
             transcribe_with_retries as gemini_transcribe,
         )
 
-        (
-            text_result,
-            status_code,
-            t_submit,
-            t_complete,
-            http2_flag,
-        ) = await gemini_transcribe(
-            payload_buf,
-            payload_mime,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-            projection,
-        )
-        return text_result, status_code, t_submit, t_complete, {"http2": http2_flag}
-
-    async def _transcribe_request_tuple(
-        self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
         projections = request.extensions.backend_projections
         projection = projections[0] if len(projections) == 1 else None
-        return await self.transcribe(
+        return await gemini_transcribe(
             request.payload_buf,
             request.payload_mime,
             request.task_id,
@@ -872,45 +644,14 @@ class OpenRouterProvider(TranscriptionProvider):
             provider_routing=request.model.settings,
         )
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        from src.transcribe.openrouter.openrouter_transcribe_http import (
-            transcribe_with_retries as openrouter_transcribe,
-        )
-
-        (
-            text_result,
-            status_code,
-            t_submit,
-            t_complete,
-            http2_flag,
-        ) = await openrouter_transcribe(
-            payload_buf,
-            payload_mime,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-        )
-        return text_result, status_code, t_submit, t_complete, {"http2": http2_flag}
-
-    async def _transcribe_request_tuple(
+    async def _transcribe_prepared(
         self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    ) -> TranscriptionResult:
         from src.transcribe.openrouter.openrouter_transcribe_http import (
             transcribe_with_retries as openrouter_transcribe,
         )
 
-        text, status, submitted, completed, http2_flag = await openrouter_transcribe(
+        return await openrouter_transcribe(
             request.payload_buf,
             request.payload_mime,
             request.task_id,
@@ -923,43 +664,29 @@ class OpenRouterProvider(TranscriptionProvider):
             common_fields=request.extensions.common_fields,
             provider_routing=request.model.settings,
         )
-        return text, status, submitted, completed, {"http2": http2_flag}
 
 
 class XiaomiProvider(TranscriptionProvider):
     def name(self) -> str:
         return "xiaomi"
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         from src.transcribe.xiaomi.xiaomi_transcribe_http import (
             transcribe_with_retries as xiaomi_transcribe,
         )
 
-        (
-            text_result,
-            status_code,
-            t_submit,
-            t_complete,
-            http2_flag,
-        ) = await xiaomi_transcribe(
-            payload_buf,
-            payload_mime,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
+        return await xiaomi_transcribe(
+            request.payload_buf,
+            request.payload_mime,
+            request.task_id,
+            request.time_start,
+            request.record_stop,
+            request.max_retries,
+            request.base_delay,
+            revision_sink=request.revision_sink,
         )
-        return text_result, status_code, t_submit, t_complete, {"http2": http2_flag}
 
 
 class ByteDanceProvider(TranscriptionProvider):
@@ -994,33 +721,9 @@ class ByteDanceProvider(TranscriptionProvider):
 
         return create_prepared_streaming_session(request)
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        from src.transcribe.bytedance.bytedance_transcribe_http import (
-            transcribe_with_retries,
-        )
-
-        return await transcribe_with_retries(
-            payload_buf,
-            payload_mime,
-            task_id,
-            time_start,
-            record_stop,
-            max_retries,
-            base_delay,
-        )
-
-    async def _transcribe_request_tuple(
+    async def _transcribe_prepared(
         self, request: TranscriptionRequest
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    ) -> TranscriptionResult:
         from src.transcribe.bytedance.bytedance_transcribe_http import (
             transcribe_prepared_request,
         )
@@ -1061,16 +764,9 @@ class TencentProvider(TranscriptionProvider):
 
         return TencentStreamingSession.from_request(request)
 
-    async def transcribe(
-        self,
-        payload_buf: io.BytesIO,
-        payload_mime: str,
-        task_id: str,
-        time_start: float,
-        record_stop: float,
-        max_retries: int,
-        base_delay: float,
-    ) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
         raise NotImplementedError(
             "Tencent Hy-ASR-3.0-preview supports live audio only; select live_audio mode"
         )

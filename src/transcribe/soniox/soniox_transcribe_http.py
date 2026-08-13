@@ -1,13 +1,22 @@
 import atexit
+import asyncio
 import io
+import logging
 import os
 import random
 import time
-from typing import Tuple
 
 import httpx
 
 from src.infra.cosmic import console
+from src.provider.domain import (
+    CancellationReason,
+    FailureCategory,
+    FailureCode,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import (
     get_str as ps_get_str,
     get_bool as ps_get_bool,
@@ -18,6 +27,19 @@ from src.transcribe.provider_profiles.soniox import (
     SONIOX_ASYNC_PROFILE_ID,
     get_soniox_projection_payload,
 )
+
+
+logger = logging.getLogger("capswriter.transcribe.soniox.http")
+
+
+class _ResponseParseError(Exception):
+    pass
+
+
+class _ProviderJobError(Exception):
+    def __init__(self, provider_code: str | None = None) -> None:
+        super().__init__(provider_code or "Soniox transcription job failed")
+        self.provider_code = provider_code
 
 
 _HTTP_CLIENT: httpx.AsyncClient | None = None
@@ -189,56 +211,35 @@ async def _upload_audio_file(
         f"{base}/v1/files/upload-file",
     ]
     try:
+        payload_buf.seek(0)
+    except Exception:
+        pass
+    try:
+        data = payload_buf.getvalue()
+    except Exception:
+        data = payload_buf.read()
+    if not data:
+        raise ValueError("Audio buffer is empty")
+    fname = _guess_filename(payload_mime)
+    files = {"file": (fname, data, payload_mime or "application/octet-stream")}
+    last_status = 0
+    for url in endpoints:
+        resp = await client.post(url, files=files)
+        status = resp.status_code
+        if status == 404:
+            last_status = status
+            continue
+        if status >= 400:
+            return None, status
         try:
-            payload_buf.seek(0)
-        except Exception:
-            pass
-        try:
-            data = payload_buf.getvalue()
-        except Exception:
-            data = payload_buf.read()
-        if not data:
-            return None, 400
-        fname = _guess_filename(payload_mime)
-        files = {"file": (fname, data, payload_mime or "application/octet-stream")}
-        last_status = 0
-        last_text = ""
-        for url in endpoints:
-            resp = await client.post(url, files=files)
-            status = resp.status_code
-            if status == 404:
-                last_status, last_text = status, resp.text
-                continue
-            if status >= 400:
-                try:
-                    console.print(
-                        f"Soniox 上传文件失败：{status} {resp.text}", style="bright_red"
-                    )
-                except Exception:
-                    pass
-                return None, status
-            try:
-                obj = resp.json()
-            except Exception:
-                obj = {}
-            file_id = obj.get("id") or obj.get("file_id")
-            if not file_id:
-                return None, 500
-            return file_id, status
-        # If all endpoints 404
-        if last_status == 404:
-            try:
-                console.print(f"Soniox 上传端点未找到：{last_text}", style="bright_red")
-            except Exception:
-                pass
-            return None, 404
-        return None, 503
-    except Exception as e:
-        try:
-            console.print(f"Soniox 上传异常：{e}", style="bright_yellow")
-        except Exception:
-            pass
-        return None, 503
+            obj = resp.json()
+        except Exception as exc:
+            raise _ResponseParseError("Invalid Soniox upload response") from exc
+        file_id = obj.get("id") or obj.get("file_id") if isinstance(obj, dict) else None
+        if not file_id:
+            raise _ResponseParseError("Soniox upload response omitted file id")
+        return str(file_id), status
+    return None, last_status or 503
 
 
 async def _create_transcription(
@@ -253,18 +254,18 @@ async def _create_transcription(
     resp = await client.post(url, json=body)
     status = resp.status_code
     if status >= 400:
-        try:
-            console.print(
-                f"Soniox REST 创建任务失败：{status} {resp.text}", style="bright_red"
-            )
-        except Exception:
-            pass
+        logger.warning(
+            "Soniox REST create request returned HTTP error",
+            extra={"http_status": status},
+        )
         return None, status, None
     try:
         obj = resp.json()
-    except Exception:
-        obj = {}
-    return obj.get("id"), status, obj.get("status")
+    except Exception as exc:
+        raise _ResponseParseError("Invalid Soniox create response") from exc
+    if not isinstance(obj, dict) or not obj.get("id"):
+        raise _ResponseParseError("Soniox create response omitted transcription id")
+    return str(obj["id"]), status, obj.get("status")
 
 
 def build_transcription_body(
@@ -308,9 +309,11 @@ async def _get_transcription_status(
         return None, status, None
     try:
         obj = resp.json()
-    except Exception:
-        obj = {}
-    return obj.get("status"), status, obj.get("error_message")
+    except Exception as exc:
+        raise _ResponseParseError("Invalid Soniox status response") from exc
+    if not isinstance(obj, dict) or not isinstance(obj.get("status"), str):
+        raise _ResponseParseError("Soniox status response omitted state")
+    return obj["status"], status, obj.get("error_code")
 
 
 async def _get_transcript_text(client: httpx.AsyncClient, t_id: str) -> tuple[str, int]:
@@ -321,11 +324,11 @@ async def _get_transcript_text(client: httpx.AsyncClient, t_id: str) -> tuple[st
         return "", status
     try:
         obj = resp.json()
-        if isinstance(obj, dict) and isinstance(obj.get("text"), str):
-            return obj["text"], status
-        return resp.text, status
-    except Exception:
-        return resp.text, status
+    except Exception as exc:
+        raise _ResponseParseError("Invalid Soniox transcript response") from exc
+    if not isinstance(obj, dict) or not isinstance(obj.get("text"), str):
+        raise _ResponseParseError("Soniox transcript response omitted text")
+    return obj["text"], status
 
 
 async def transcribe_with_retries(
@@ -337,22 +340,21 @@ async def transcribe_with_retries(
     max_retries: int,
     base_delay: float,
     extensions: PreparedRequestExtensions | None = None,
-) -> Tuple[str, int, float, float, bool]:
+) -> TranscriptionResult:
     """Soniox REST transcription flow with upload->create->poll->fetch transcript.
 
-    Returns (text_result, status_code, t_submit, t_complete, http2_enabled).
+    Returns one typed terminal result; provider errors never become transcript text.
     """
-    text_result = ""
-    status_code = 0
-    t_submit = time.time()
-    t_complete = t_submit
+    t_submit: float | None = None
+    t_complete = time.time()
+    last_result: TranscriptionResult | None = None
 
     from httpx import (
-        ReadTimeout,
-        ConnectTimeout,
         ConnectError,
+        ConnectTimeout,
+        ReadError,
+        ReadTimeout,
         RemoteProtocolError,
-        HTTPError,
     )
 
     for attempt in range(max_retries):
@@ -368,18 +370,17 @@ async def transcribe_with_retries(
             except Exception:
                 pass
 
-        client = await get_http_client()
-
         try:
+            client = await get_http_client()
             # 1) Upload to Soniox Files service
             file_id, up_status = await _upload_audio_file(
                 client, payload_buf, payload_mime
             )
             if not file_id:
-                status_code = up_status
-                if status_code >= 500 or status_code in (408, 429):
-                    raise HTTPError("服务暂时不可用")
-                break
+                last_result = _http_failed(time_start, t_submit, time.time(), up_status)
+                if not last_result.failure or not last_result.failure.retryable:
+                    return last_result
+                raise _RetryableResult
 
             # 2) Create transcription
             t_submit = time.time()
@@ -387,81 +388,260 @@ async def transcribe_with_retries(
                 client, file_id, task_id, extensions
             )
             if not t_id:
-                status_code = create_status
-                if status_code >= 500 or status_code in (408, 429):
-                    raise HTTPError("服务暂时不可用")
-                break
+                last_result = _http_failed(
+                    time_start, t_submit, time.time(), create_status
+                )
+                if not last_result.failure or not last_result.failure.retryable:
+                    return last_result
+                raise _RetryableResult
 
             # 3) Poll until completed or error
             poll_start = time.time()
-            status_code = 201
             polling_timeout = float(os.getenv("SONIOX_POLL_TIMEOUT", "25"))
             poll_interval = 0.25
             while True:
-                state, st, err_msg = await _get_transcription_status(client, t_id)
-                # Update status_code to last HTTP if non-2xx
+                state, st, _err_msg = await _get_transcription_status(client, t_id)
                 if st and st >= 400:
-                    status_code = st
-                    break
+                    last_result = _http_failed(time_start, t_submit, time.time(), st)
+                    if not last_result.failure or not last_result.failure.retryable:
+                        return last_result
+                    raise _RetryableResult
                 if state == "completed":
-                    # 4) Fetch transcript
-                    text_result, status_code = await _get_transcript_text(client, t_id)
-                    break
+                    text_result, transcript_status = await _get_transcript_text(
+                        client, t_id
+                    )
+                    t_complete = time.time()
+                    if transcript_status >= 400:
+                        last_result = _http_failed(
+                            time_start, t_submit, t_complete, transcript_status
+                        )
+                        if not last_result.failure or not last_result.failure.retryable:
+                            return last_result
+                        raise _RetryableResult
+                    return TranscriptionResult.success(
+                        text_result,
+                        _timing(time_start, t_submit, t_complete),
+                        transport={
+                            "http2": _HTTP2_ENABLED,
+                            "http_status": transcript_status,
+                        },
+                    )
                 if state == "error":
-                    status_code = 500
-                    try:
-                        console.print(f"Soniox 任务失败：{err_msg}", style="bright_red")
-                    except Exception:
-                        pass
-                    break
+                    raise _ProviderJobError("job_error")
                 if time.time() - poll_start > polling_timeout:
-                    status_code = 504
-                    break
+                    raise asyncio.TimeoutError("Soniox polling timed out")
                 # backoff a bit up to ~1s
                 await _sleep(poll_interval)
                 poll_interval = min(1.0, poll_interval * 1.2)
-
+        except _RetryableResult:
+            pass
+        except asyncio.CancelledError:
             t_complete = time.time()
-            # Successful fetch
-            if status_code == 200 and text_result is not None:
-                break
-
-            # If we reach here and error is transient, retry
-            if status_code >= 500 or status_code in (408, 429, 504):
-                raise HTTPError("服务暂时不可用")
-            else:
-                break
-
+            return TranscriptionResult.cancelled(
+                CancellationReason.INPUT_CANCELLED,
+                _timing(time_start, t_submit, t_complete),
+                transport={"http2": _HTTP2_ENABLED},
+            )
+        except ValueError as exc:
+            t_complete = time.time()
+            logger.exception("Soniox REST rejected local request input")
+            return _failed(
+                time_start,
+                t_submit,
+                t_complete,
+                FailureCategory.INPUT,
+                FailureCode.INVALID_INPUT,
+                retryable=False,
+                provider_code=type(exc).__name__,
+            )
+        except _ResponseParseError as exc:
+            t_complete = time.time()
+            logger.exception("Soniox REST returned an invalid response")
+            return _failed(
+                time_start,
+                t_submit,
+                t_complete,
+                FailureCategory.RESPONSE,
+                FailureCode.RESPONSE_PARSE_ERROR,
+                retryable=False,
+                provider_code=type(exc).__name__,
+            )
+        except _ProviderJobError as exc:
+            t_complete = time.time()
+            logger.exception("Soniox REST transcription job failed")
+            return _failed(
+                time_start,
+                t_submit,
+                t_complete,
+                FailureCategory.PROVIDER,
+                FailureCode.PROVIDER_ERROR,
+                retryable=False,
+                provider_code=exc.provider_code,
+            )
         except (
             ReadTimeout,
+            ReadError,
             ConnectTimeout,
             ConnectError,
             RemoteProtocolError,
-            HTTPError,
             OSError,
-        ) as e:
+        ) as exc:
             t_complete = time.time()
-            try:
-                console.print(
-                    f"Soniox REST 网络/服务异常（第 {attempt + 1}/{max_retries} 次）：{e} | http2={_HTTP2_ENABLED}",
-                    style="bright_yellow",
-                )
-            except Exception:
-                pass
+            logger.exception(
+                "Soniox REST transport attempt failed",
+                extra={"attempt": attempt + 1, "max_retries": max_retries},
+            )
+            if isinstance(exc, (ReadTimeout, ConnectTimeout, asyncio.TimeoutError)):
+                category, code = FailureCategory.TIMEOUT, FailureCode.TIMED_OUT
+            elif isinstance(exc, RemoteProtocolError):
+                category, code = FailureCategory.PROTOCOL, FailureCode.PROTOCOL_ERROR
+            else:
+                category, code = FailureCategory.CONNECTION, FailureCode.CONNECT_FAILED
+            last_result = _failed(
+                time_start,
+                t_submit,
+                t_complete,
+                category,
+                code,
+                retryable=True,
+                provider_code=type(exc).__name__,
+            )
+        except RuntimeError as exc:
+            t_complete = time.time()
+            logger.exception("Soniox REST configuration failed")
+            missing_key = "SONIOX_API_KEY" in str(exc)
+            return _failed(
+                time_start,
+                None,
+                t_complete,
+                FailureCategory.CONFIGURATION,
+                (
+                    FailureCode.MISSING_CREDENTIAL
+                    if missing_key
+                    else FailureCode.INVALID_CONFIGURATION
+                ),
+                retryable=False,
+                provider_code=type(exc).__name__,
+            )
+        except Exception as exc:
+            t_complete = time.time()
+            logger.exception("Soniox REST unexpected transcription failure")
+            return _failed(
+                time_start,
+                t_submit,
+                t_complete,
+                FailureCategory.INTERNAL,
+                FailureCode.INTERNAL_ERROR,
+                retryable=False,
+                provider_code=type(exc).__name__,
+            )
 
         # Retry backoff
-        if attempt + 1 >= max_retries:
-            try:
-                console.print(
-                    "已达到最大重试次数，返回当前结果（可能为空）", style="bright_red"
-                )
-            except Exception:
-                pass
-            break
-        delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
-        await _sleep(delay)
+        if attempt + 1 < max_retries:
+            delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
+            await _sleep(delay)
 
-    return text_result, status_code, t_submit, t_complete, _HTTP2_ENABLED
+    if last_result is not None:
+        return last_result
+    return _failed(
+        time_start,
+        t_submit,
+        t_complete,
+        FailureCategory.INTERNAL,
+        FailureCode.INTERNAL_ERROR,
+        retryable=False,
+    )
+
+
+class _RetryableResult(Exception):
+    pass
+
+
+def _timing(
+    started: float, submitted: float | None, completed: float
+) -> TranscriptionTiming:
+    effective_start = started if started > 0 and started <= completed else completed
+    if submitted is not None and not (effective_start <= submitted <= completed):
+        submitted = None
+    return TranscriptionTiming(effective_start, submitted, completed)
+
+
+def _failed(
+    started: float,
+    submitted: float | None,
+    completed: float,
+    category: FailureCategory,
+    code: FailureCode,
+    *,
+    retryable: bool,
+    http_status: int | None = None,
+    provider_code: str | None = None,
+) -> TranscriptionResult:
+    return TranscriptionResult.failure(
+        TranscriptionFailure.create(
+            category,
+            code,
+            "Soniox 转录失败",
+            retryable=retryable,
+            http_status=http_status,
+            provider_code=provider_code,
+        ),
+        _timing(started, submitted, completed),
+        transport={"http2": _HTTP2_ENABLED, "http_status": http_status},
+    )
+
+
+def _http_failed(
+    started: float,
+    submitted: float | None,
+    completed: float,
+    status: int,
+) -> TranscriptionResult:
+    if status == 401:
+        category, code, retryable = (
+            FailureCategory.AUTHENTICATION,
+            FailureCode.AUTHENTICATION_FAILED,
+            False,
+        )
+    elif status == 403:
+        category, code, retryable = (
+            FailureCategory.AUTHORIZATION,
+            FailureCode.PERMISSION_DENIED,
+            False,
+        )
+    elif status == 408:
+        category, code, retryable = (
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            True,
+        )
+    elif status == 429:
+        category, code, retryable = (
+            FailureCategory.RATE_LIMIT,
+            FailureCode.RATE_LIMITED,
+            True,
+        )
+    elif status >= 500:
+        category, code, retryable = (
+            FailureCategory.HTTP,
+            FailureCode.UPSTREAM_UNAVAILABLE,
+            True,
+        )
+    else:
+        category, code, retryable = (
+            FailureCategory.HTTP,
+            FailureCode.HTTP_ERROR,
+            False,
+        )
+    return _failed(
+        started,
+        submitted,
+        completed,
+        category,
+        code,
+        retryable=retryable,
+        http_status=status,
+    )
 
 
 async def _sleep(sec: float):

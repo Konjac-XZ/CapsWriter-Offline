@@ -9,6 +9,8 @@ from src.provider.domain import (
     ModelRef,
     ResolvedModel,
     TranscriptionRequest,
+    TranscriptionResult,
+    TranscriptionTiming,
 )
 from src.provider.provider_settings import get_str
 from src.transcribe.backend_profiles import register_backend_profile
@@ -46,18 +48,13 @@ class _Adapter(TranscriptionProvider):
     def name(self) -> str:
         return "openai"
 
-    async def transcribe(
-        self,
-        payload_buf,
-        payload_mime,
-        task_id,
-        time_start,
-        record_stop,
-        max_retries,
-        base_delay,
-    ):
+    async def _transcribe_prepared(self, request):
         assert get_str("marker") == "bound"
-        return "text", 200, 1.0, 2.0, {"transport": "fake"}
+        return TranscriptionResult.success(
+            "text",
+            TranscriptionTiming(request.time_start, 1.0, 2.0),
+            transport={"transport": "fake"},
+        )
 
 
 class _PromptProfile:
@@ -118,9 +115,11 @@ class _PreparedAdapter(_Adapter):
             profile_id="prepared-test",
         )
 
-    async def _transcribe_request_tuple(self, request: TranscriptionRequest):
+    async def _transcribe_prepared(self, request: TranscriptionRequest):
         self.received_request = request
-        return "text", 200, 1.0, 2.0, {}
+        return TranscriptionResult.success(
+            "text", TranscriptionTiming(request.time_start, 1.0, 2.0)
+        )
 
 
 def test_unified_request_binds_settings_and_normalizes_result_metadata():
@@ -139,13 +138,15 @@ def test_unified_request_binds_settings_and_normalizes_result_metadata():
     result = asyncio.run(_Adapter().transcribe_request(request))
 
     assert result.text == "text"
-    assert result.transport == {
-        "transport": "fake",
+    assert result.transport == {"transport": "fake"}
+    assert result.model == {
         "provider_id": "alpha",
         "model_id": "shared",
         "upstream_model": "upstream-model",
-        "input_mode": "file_upload",
         "fell_back": False,
+        "fallback_attempted": False,
+        "requested_input_mode": "file_upload",
+        "completed_input_mode": "file_upload",
     }
 
 

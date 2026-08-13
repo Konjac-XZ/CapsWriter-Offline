@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, ClassVar, overload
 
 from src.transcribe.contracts import (
     ExecutionPlan,
@@ -319,12 +319,47 @@ class StreamingTranscriptionRequest:
         )
 
 
+class _FailureResultFactory:
+    """Expose ``failure(...)`` on the type and failure details on an instance."""
+
+    @overload
+    def __get__(
+        self, instance: None, owner: type[TranscriptionResult]
+    ) -> Callable[..., TranscriptionResult]: ...
+
+    @overload
+    def __get__(
+        self, instance: TranscriptionResult, owner: type[TranscriptionResult]
+    ) -> TranscriptionFailure | None: ...
+
+    def __get__(self, instance, owner):
+        if instance is not None:
+            return instance._failure
+
+        def create(
+            failure: TranscriptionFailure,
+            timing: TranscriptionTiming,
+            *,
+            transport: Mapping[str, Any] | None = None,
+        ) -> TranscriptionResult:
+            return owner(
+                TranscriptionOutcome.FAILURE,
+                "",
+                timing,
+                _failure=failure,
+                transport=transport or {},
+            )
+
+        return create
+
+
 @dataclass(frozen=True, slots=True)
 class TranscriptionResult:
+    failure: ClassVar[_FailureResultFactory] = _FailureResultFactory()
     outcome: TranscriptionOutcome
     text: str
     timing: TranscriptionTiming
-    failure: TranscriptionFailure | None = None
+    _failure: TranscriptionFailure | None = None
     cancellation: CancellationReason | None = None
     transport: Mapping[str, Any] = field(default_factory=dict)
     model: Mapping[str, Any] = field(default_factory=dict)
@@ -336,7 +371,9 @@ class TranscriptionResult:
         object.__setattr__(self, "model", MappingProxyType(dict(self.model)))
         if self.outcome is TranscriptionOutcome.SUCCESS:
             if not text or self.failure is not None or self.cancellation is not None:
-                raise ValueError("Successful transcription requires only non-empty text")
+                raise ValueError(
+                    "Successful transcription requires only non-empty text"
+                )
         elif self.outcome is TranscriptionOutcome.EMPTY:
             if text or self.failure is not None or self.cancellation is not None:
                 raise ValueError("Empty transcription cannot carry text or failure")
@@ -380,22 +417,6 @@ class TranscriptionResult:
         )
 
     @classmethod
-    def failed(
-        cls,
-        failure: TranscriptionFailure,
-        timing: TranscriptionTiming,
-        *,
-        transport: Mapping[str, Any] | None = None,
-    ) -> TranscriptionResult:
-        return cls(
-            TranscriptionOutcome.FAILURE,
-            "",
-            timing,
-            failure=failure,
-            transport=transport or {},
-        )
-
-    @classmethod
     def cancelled(
         cls,
         reason: CancellationReason,
@@ -430,7 +451,7 @@ class TranscriptionResult:
             self.outcome,
             self.text,
             self.timing,
-            failure=self.failure,
+            _failure=self.failure,
             cancellation=self.cancellation,
             transport=self.transport,
             model=metadata,

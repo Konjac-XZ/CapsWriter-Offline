@@ -5,17 +5,33 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import time
 from datetime import date
 from pathlib import Path
 from typing import Protocol
 
-from src.infra.runtime_logging import application_data_directory
+from src.infra.runtime_logging import application_data_directory, log_exception
 from src.infra import state_db
 
 
 STATE_DIRECTORY_NAME = "State"
 STATE_FILE_NAME = "daily_input.json"
+_LOGGER = logging.getLogger("capswriter.usage")
+_last_known_counts: dict[str, int] = {}
+_last_known_counts_lock = threading.Lock()
+
+
+def _remember_count(day: str, count: int) -> int:
+    safe_count = max(0, int(count))
+    with _last_known_counts_lock:
+        _last_known_counts[day] = safe_count
+    return safe_count
+
+
+def _last_known_count(day: str) -> int | None:
+    with _last_known_counts_lock:
+        return _last_known_counts.get(day)
 
 
 class InfoLogger(Protocol):
@@ -83,8 +99,8 @@ def _migrate_legacy_daily_input() -> None:
             pass
 
 
-def get_today_input_count(*, today: date | None = None) -> int:
-    """Return today's count, treating missing/corrupt state as zero."""
+def get_today_input_count(*, today: date | None = None) -> int | None:
+    """Return today's count, or ``None`` when storage failed without a snapshot."""
     current_day = (today or date.today()).isoformat()
     try:
         _migrate_legacy_daily_input()
@@ -93,9 +109,22 @@ def get_today_input_count(*, today: date | None = None) -> int:
                 "SELECT character_count FROM daily_input_stats WHERE day = ?",
                 (current_day,),
             ).fetchone()
-        return int(row["character_count"]) if row is not None else 0
-    except (OSError, sqlite3.Error, TypeError, ValueError):
-        return 0
+        return _remember_count(
+            current_day,
+            int(row["character_count"]) if row is not None else 0,
+        )
+    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        fallback_count = _last_known_count(current_day)
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "stats.read_failed",
+            "读取今日输入统计失败，保留最近已知计数",
+            exc,
+            day=current_day,
+            last_known_count=fallback_count,
+        )
+        return fallback_count
 
 
 def record_input_characters(
@@ -104,7 +133,7 @@ def record_input_characters(
     log_interval: int = 1000,
     today: date | None = None,
     logger: InfoLogger | None = None,
-) -> int:
+) -> int | None:
     """Add successfully input characters and log each crossed interval.
 
     The counter intentionally uses Python character count: Chinese characters,
@@ -116,6 +145,8 @@ def record_input_characters(
         return get_today_input_count(today=today)
 
     current_date = today or date.today()
+    current_day = current_date.isoformat()
+    fallback_count = _last_known_count(current_day)
     try:
         _migrate_legacy_daily_input()
         interval = max(1, int(log_interval))
@@ -124,9 +155,10 @@ def record_input_characters(
             row = database.execute(
                 "SELECT character_count, last_logged_count FROM daily_input_stats "
                 "WHERE day = ?",
-                (current_date.isoformat(),),
+                (current_day,),
             ).fetchone()
             previous_count = int(row["character_count"]) if row is not None else 0
+            fallback_count = previous_count
             previous_logged_count = (
                 int(row["last_logged_count"]) if row is not None else 0
             )
@@ -140,15 +172,29 @@ def record_input_characters(
                 "last_logged_count=excluded.last_logged_count, "
                 "updated_at=excluded.updated_at",
                 (
-                    current_date.isoformat(),
+                    current_day,
                     count,
                     max(previous_logged_count, last_logged_count),
                     time.time(),
                 ),
             )
             database.commit()
-    except (OSError, sqlite3.Error, ValueError, TypeError):
-        return 0
+    except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+        if fallback_count is not None:
+            fallback_count = _remember_count(current_day, fallback_count)
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "stats.persist_failed",
+            "保存今日输入统计失败，保留最近已知计数",
+            exc,
+            day=current_day,
+            attempted_add=added_count,
+            last_known_count=fallback_count,
+        )
+        return fallback_count
+
+    _remember_count(current_day, count)
 
     if last_logged_count > previous_logged_count:
         event_logger = logger or logging.getLogger("capswriter.usage")

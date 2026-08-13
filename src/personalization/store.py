@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -17,6 +18,7 @@ from pypinyin import Style, lazy_pinyin
 from rapidfuzz import fuzz
 
 from src.infra import state_db
+from src.infra.runtime_logging import log_exception
 
 
 ALLOWED_PREFERENCE_KINDS = {
@@ -51,6 +53,7 @@ _PUNCTUATION_TRANSLATION = str.maketrans(
         "―": "-",
     }
 )
+_LOGGER = logging.getLogger("capswriter.personalization.store")
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,7 +205,15 @@ def record_correction(
                 )
             database.commit()
         return True
-    except (OSError, sqlite3.Error, TypeError, ValueError):
+    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "personalization.correction_persist_failed",
+            "个性化纠错事件保存失败",
+            exc,
+            session_id=session_id,
+        )
         return False
 
 

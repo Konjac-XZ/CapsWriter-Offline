@@ -1,8 +1,13 @@
 import json
 import time
 import hashlib
+import logging
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+from src.infra.runtime_logging import log_exception
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -11,6 +16,34 @@ RETRY_AUDIO_DIR = TMP_DIR / "retry_audio"
 RETRY_CLAIM_DIR = TMP_DIR / "retry_claims"
 RETRY_REQUEST_PATH = TMP_DIR / "retry_latest_request.json"
 RETRY_METADATA_PATH = RETRY_AUDIO_DIR / "latest.json"
+_LOGGER = logging.getLogger("capswriter.audio.retry_cache")
+
+
+class RetryRequestReadState(StrEnum):
+    PRESENT = "present"
+    ABSENT = "absent"
+    ERROR = "error"
+
+
+class RetryClaimState(StrEnum):
+    CLAIMED = "claimed"
+    ALREADY_CLAIMED = "already_claimed"
+    INVALID = "invalid"
+    ERROR = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class RetryRequestReadResult:
+    state: RetryRequestReadState
+    request: dict[str, Any] | None = None
+    event_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RetryClaimResult:
+    state: RetryClaimState
+    event_id: str | None = None
+
 
 _MIME_TO_SUFFIX = {
     "audio/mpeg": ".mp3",
@@ -120,13 +153,24 @@ def write_retry_cache(
     return target
 
 
-def read_retry_request() -> dict[str, Any] | None:
+def read_retry_request() -> RetryRequestReadResult:
     try:
-        return json.loads(RETRY_REQUEST_PATH.read_text(encoding="utf-8"))
+        payload = json.loads(RETRY_REQUEST_PATH.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("request_id") is None:
+            raise ValueError("retry request must be an object with request_id")
+        return RetryRequestReadResult(RetryRequestReadState.PRESENT, payload)
     except FileNotFoundError:
-        return None
-    except Exception:
-        return None
+        return RetryRequestReadResult(RetryRequestReadState.ABSENT)
+    except Exception as exc:
+        event_id = log_exception(
+            _LOGGER,
+            "ERROR",
+            "retry.request_read_failed",
+            "读取重试请求失败",
+            exc,
+            request_file=RETRY_REQUEST_PATH.name,
+        )
+        return RetryRequestReadResult(RetryRequestReadState.ERROR, event_id=event_id)
 
 
 def write_retry_request() -> dict[str, Any]:
@@ -161,21 +205,43 @@ def _prune_retry_claims(max_age_s: float = 86400.0) -> None:
         pass
 
 
-def claim_retry_request(request_id: Any) -> bool:
+def claim_retry_request(request_id: Any) -> RetryClaimResult:
     """Atomically claim a retry request so only one client process handles it."""
     if request_id is None:
-        return False
+        return RetryClaimResult(RetryClaimState.INVALID)
 
-    RETRY_CLAIM_DIR.mkdir(parents=True, exist_ok=True)
     _prune_retry_claims()
     claim_path = _retry_claim_path(request_id)
     payload = {"request_id": request_id, "claimed_at": time.time()}
 
     try:
+        RETRY_CLAIM_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        event_id = log_exception(
+            _LOGGER,
+            "ERROR",
+            "retry.request_claim_failed",
+            "领取重试请求失败",
+            exc,
+            request_id=str(request_id),
+            claim_file=claim_path.name,
+        )
+        return RetryClaimResult(RetryClaimState.ERROR, event_id=event_id)
+
+    try:
         with claim_path.open("x", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
-        return True
+        return RetryClaimResult(RetryClaimState.CLAIMED)
     except FileExistsError:
-        return False
-    except Exception:
-        return False
+        return RetryClaimResult(RetryClaimState.ALREADY_CLAIMED)
+    except Exception as exc:
+        event_id = log_exception(
+            _LOGGER,
+            "ERROR",
+            "retry.request_claim_failed",
+            "领取重试请求失败",
+            exc,
+            request_id=str(request_id),
+            claim_file=claim_path.name,
+        )
+        return RetryClaimResult(RetryClaimState.ERROR, event_id=event_id)

@@ -5,13 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 import base64
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import tempfile
 from typing import Any
 
-from src.infra.cosmic import console
+from src.infra.runtime_logging import log_event, log_exception
 from src.provider.domain import ResolvedModel, TranscriptionRequest
 from src.provider.provider_settings import get_bool as ps_get_bool
 
@@ -26,6 +27,7 @@ _SENSITIVE_SETTING_PARTS = (
     "credential",
     "authorization",
 )
+_LOGGER = logging.getLogger("capswriter.transcribe.request_dump")
 
 
 def should_dump_request_json() -> bool:
@@ -74,9 +76,14 @@ def dump_request_json(
             os.fsync(handle.fileno())
             temp_path = Path(handle.name)
         os.replace(temp_path, target)
-        console.print(
-            f"[{provider}:{request_id}] request_dump={target}",
-            style="bright_black",
+        log_event(
+            _LOGGER,
+            "DEBUG",
+            "transcription.request_dump_written",
+            "Transcription request dump was written",
+            provider_id=provider,
+            request_id=request_id,
+            path=str(target),
         )
         return target
     except Exception as exc:
@@ -85,9 +92,14 @@ def dump_request_json(
                 temp_path.unlink(missing_ok=True)
             except Exception:
                 pass
-        console.print(
-            f"[{provider}:{request_id}] 写入请求 dump 失败：{exc}",
-            style="bright_yellow",
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "transcription.request_dump_failed",
+            "Transcription request dump could not be written",
+            exc,
+            provider_id=provider,
+            request_id=request_id,
         )
         return None
 

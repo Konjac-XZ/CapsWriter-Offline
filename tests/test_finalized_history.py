@@ -87,6 +87,41 @@ def test_polish_history_survives_restart_and_clear_is_persistent(
     assert llm_polish.get_finalized_history() == []
 
 
+def test_history_clear_failure_preserves_process_memory(monkeypatch) -> None:
+    monkeypatch.setattr(
+        llm_polish,
+        "_cfg",
+        lambda: {"history": {"enabled": True, "max_size": 5}},
+    )
+    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
+    item = finalized_history.FinalizedHistoryItem("保留", "保留", asr_text="保留")
+    monkeypatch.setattr(llm_polish, "_finalized_history", [item])
+    monkeypatch.setattr(llm_polish, "_history_loaded", True)
+    monkeypatch.setattr(llm_polish, "save_finalized_history", lambda _items: False)
+
+    assert llm_polish.clear_finalized_history() is None
+    assert llm_polish.get_finalized_history() == ["保留"]
+
+
+def test_history_update_failure_restores_process_memory(monkeypatch) -> None:
+    monkeypatch.setattr(
+        llm_polish,
+        "_cfg",
+        lambda: {"history": {"enabled": True, "max_size": 5}},
+    )
+    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
+    item = finalized_history.FinalizedHistoryItem(
+        "原文", "原文", asr_text="原文", session_id="session-1"
+    )
+    monkeypatch.setattr(llm_polish, "_finalized_history", [item])
+    monkeypatch.setattr(llm_polish, "_history_loaded", True)
+    monkeypatch.setattr(llm_polish, "save_finalized_history", lambda _items: False)
+
+    assert llm_polish.update_finalized_text("session-1", "修改") is False
+    assert item.current_text == "原文"
+    assert item.tracking_status == "unchanged"
+
+
 def test_tsf_edit_updates_history_and_exposes_before_after(monkeypatch, tmp_path: Path):
     state_path = tmp_path / "State" / "finalized_history.json"
     monkeypatch.setattr(finalized_history, "history_file_path", lambda: state_path)

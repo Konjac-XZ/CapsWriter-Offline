@@ -57,3 +57,34 @@ def test_corrupt_state_is_treated_as_empty(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(state_db, "database_path", lambda: tmp_path / "state.db")
 
     assert daily_input_stats.record_input_characters("ab", today=date(2026, 7, 15)) == 2
+
+
+def test_storage_failure_preserves_last_known_count(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(state_db, "database_path", lambda: tmp_path / "state.db")
+    today = date(2026, 8, 13)
+    assert daily_input_stats.record_input_characters("已有五字", today=today) == 4
+
+    def fail_connection():
+        raise OSError("database unavailable")
+
+    monkeypatch.setattr(state_db, "connection", fail_connection)
+
+    assert daily_input_stats.get_today_input_count(today=today) == 4
+    assert daily_input_stats.record_input_characters("不会伪造", today=today) == 4
+
+
+def test_initial_storage_failure_reports_unknown_instead_of_fake_zero(
+    monkeypatch,
+) -> None:
+    today = date(2030, 1, 2)
+    daily_input_stats._last_known_counts.pop(today.isoformat(), None)
+
+    def fail_connection():
+        raise OSError("database unavailable")
+
+    monkeypatch.setattr(state_db, "connection", fail_connection)
+
+    assert daily_input_stats.get_today_input_count(today=today) is None
+    assert daily_input_stats.record_input_characters("未保存", today=today) is None

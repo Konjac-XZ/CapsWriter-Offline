@@ -1,0 +1,180 @@
+"""Single-owner state machine for transcription pipeline events."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from enum import StrEnum
+from typing import Any, Mapping
+
+from src.provider.domain import (
+    CancellationReason,
+    RevisionStability,
+    TranscriptionOutcome,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
+from src.transcribe.events import (
+    TranscriptionCancelledEvent,
+    TranscriptionEmptyEvent,
+    TranscriptionEvent,
+    TranscriptionFailureEvent,
+    TranscriptionFinalEvent,
+    TranscriptionRevisionEvent,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class TranscriptionTaskState(StrEnum):
+    CREATED = "created"
+    ACTIVE_NO_REVISION = "active_no_revision"
+    ACTIVE_WITH_REVISION = "active_with_revision"
+    FALLBACK_ACTIVE = "fallback_active"
+    SUCCEEDED = "succeeded"
+    EMPTY = "empty"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+_TERMINAL_STATES = frozenset(
+    {
+        TranscriptionTaskState.SUCCEEDED,
+        TranscriptionTaskState.EMPTY,
+        TranscriptionTaskState.FAILED,
+        TranscriptionTaskState.CANCELLED,
+    }
+)
+
+
+class TranscriptionTaskMachine:
+    """Serialize revisions and the exactly-once terminal for one recording."""
+
+    def __init__(
+        self,
+        task_id: str,
+        queue: asyncio.Queue[TranscriptionEvent],
+        *,
+        model: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.task_id = task_id
+        self._queue = queue
+        self._model = dict(model or {})
+        self._state = TranscriptionTaskState.CREATED
+        self._last_revision = ""
+        self._lock = asyncio.Lock()
+
+    @property
+    def state(self) -> TranscriptionTaskState:
+        return self._state
+
+    @property
+    def terminal(self) -> bool:
+        return self._state in _TERMINAL_STATES
+
+    async def begin(self) -> None:
+        async with self._lock:
+            if self._state is not TranscriptionTaskState.CREATED:
+                raise RuntimeError(f"Task {self.task_id} has already started")
+            self._state = TranscriptionTaskState.ACTIVE_NO_REVISION
+
+    async def begin_fallback(self) -> None:
+        async with self._lock:
+            if self._state not in {
+                TranscriptionTaskState.ACTIVE_NO_REVISION,
+                TranscriptionTaskState.ACTIVE_WITH_REVISION,
+            }:
+                raise RuntimeError(
+                    f"Task {self.task_id} cannot enter fallback from {self._state}"
+                )
+            self._state = TranscriptionTaskState.FALLBACK_ACTIVE
+
+    async def emit_revision(self, revision: TranscriptionRevision) -> None:
+        async with self._lock:
+            if self.terminal:
+                logger.debug(
+                    "Rejected late transcript revision",
+                    extra={
+                        "event": "transcription.late_revision",
+                        "task_id": self.task_id,
+                    },
+                )
+                return
+            if self._state is TranscriptionTaskState.CREATED:
+                self._state = TranscriptionTaskState.ACTIVE_NO_REVISION
+            if (
+                revision.stability is RevisionStability.APPEND_ONLY
+                and not revision.text.startswith(self._last_revision)
+            ):
+                revision = TranscriptionRevision(
+                    revision.text,
+                    RevisionStability.REVISABLE,
+                    revision.emitted_at,
+                )
+            self._last_revision = revision.text
+            if self._state is not TranscriptionTaskState.FALLBACK_ACTIVE:
+                self._state = TranscriptionTaskState.ACTIVE_WITH_REVISION
+            await self._queue.put(
+                TranscriptionRevisionEvent(
+                    task_id=self.task_id,
+                    model=self._model,
+                    revision=revision,
+                )
+            )
+
+    async def emit_result(
+        self,
+        result: TranscriptionResult,
+        *,
+        polish_prefetch_task: asyncio.Task[Any] | None = None,
+    ) -> bool:
+        async with self._lock:
+            if self.terminal:
+                logger.debug(
+                    "Rejected duplicate transcription terminal",
+                    extra={
+                        "event": "transcription.duplicate_terminal",
+                        "task_id": self.task_id,
+                    },
+                )
+                return False
+            model = dict(result.model) or self._model
+            event: TranscriptionEvent
+            if result.outcome is TranscriptionOutcome.SUCCESS:
+                self._state = TranscriptionTaskState.SUCCEEDED
+                event = TranscriptionFinalEvent(
+                    task_id=self.task_id,
+                    model=model,
+                    text=result.text,
+                    timing=result.timing,
+                    polish_prefetch_task=polish_prefetch_task,
+                )
+            elif result.outcome is TranscriptionOutcome.EMPTY:
+                self._state = TranscriptionTaskState.EMPTY
+                event = TranscriptionEmptyEvent(
+                    task_id=self.task_id, model=model, timing=result.timing
+                )
+            elif result.outcome is TranscriptionOutcome.FAILURE:
+                self._state = TranscriptionTaskState.FAILED
+                event = TranscriptionFailureEvent(
+                    task_id=self.task_id,
+                    model=model,
+                    failure=result.failure,
+                    timing=result.timing,
+                )
+            else:
+                self._state = TranscriptionTaskState.CANCELLED
+                event = TranscriptionCancelledEvent(
+                    task_id=self.task_id,
+                    model=model,
+                    reason=result.cancellation,
+                    timing=result.timing,
+                )
+            await self._queue.put(event)
+            return True
+
+    async def cancel(
+        self, reason: CancellationReason, timing: TranscriptionTiming
+    ) -> bool:
+        return await self.emit_result(TranscriptionResult.cancelled(reason, timing))

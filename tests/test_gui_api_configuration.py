@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 import logging
 
@@ -6,6 +7,21 @@ import yaml
 
 from src.gui_api import configuration, lexicon
 from src.polish import context_settings, llm_polish, vision_context
+
+
+def test_disabled_vision_context_loop_remains_supervisable(monkeypatch):
+    monkeypatch.setattr(vision_context, "is_vision_context_enabled", lambda: False)
+
+    async def exercise() -> None:
+        task = asyncio.create_task(vision_context._vision_context_loop())
+        await asyncio.sleep(0)
+
+        assert task.done() is False
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(exercise())
 
 
 def test_update_lexicon_editor_text_persists_one_entry_per_line(
@@ -51,7 +67,7 @@ def test_native_gui_can_toggle_active_textbox_state_context(
         encoding="utf-8",
     )
     monkeypatch.setattr(context_settings, "polish_config_path", lambda: config_path)
-    monkeypatch.setattr(llm_polish, "reload_polish_config", lambda: None)
+    monkeypatch.setattr(llm_polish, "reload_polish_config", lambda: True)
 
     result = configuration.update_context_setting("textbox_state", True)
 
@@ -73,7 +89,7 @@ def test_native_gui_adds_active_textbox_state_setting_to_older_config(
     config_path = tmp_path / "polish.yaml"
     config_path.write_text("history:\n  enabled: true\n", encoding="utf-8")
     monkeypatch.setattr(context_settings, "polish_config_path", lambda: config_path)
-    monkeypatch.setattr(llm_polish, "reload_polish_config", lambda: None)
+    monkeypatch.setattr(llm_polish, "reload_polish_config", lambda: True)
 
     result = configuration.update_context_setting("textbox_state", True)
 

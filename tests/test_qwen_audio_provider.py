@@ -2,11 +2,18 @@ import asyncio
 import base64
 import io
 import json
-from types import SimpleNamespace
 
 import httpx
 
-from src.provider.domain import InputMode, ModelRef, ResolvedModel
+from src.provider.domain import (
+    FailureCode,
+    InputMode,
+    ModelRef,
+    ResolvedModel,
+    TranscriptionOutcome,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
 from src.transcribe import api as transcribe_api
 from src.transcribe.contracts import RecognitionContext, RecognitionOptions
 from src.transcribe.providers import QwenAudioProvider, make_provider
@@ -420,11 +427,9 @@ def test_transcribe_api_dispatches_qwen_audio_3_provider(monkeypatch):
             assert request.model is resolved
             assert isinstance(request.context, RecognitionContext)
             assert isinstance(request.options, RecognitionOptions)
-            return SimpleNamespace(
-                text="已接入",
-                status_code=200,
-                time_submit=1.0,
-                time_complete=2.0,
+            return TranscriptionResult.success(
+                "已接入",
+                TranscriptionTiming(1.0, 1.0, 2.0),
                 transport={"provider": "qwen-audio"},
             )
 
@@ -450,8 +455,8 @@ def test_transcribe_api_dispatches_qwen_audio_3_provider(monkeypatch):
     )
 
     assert selected == [resolved.adapter_type]
-    assert result[0] == "已接入"
-    assert result[4]["provider"] == "qwen-audio"
+    assert result.text == "已接入"
+    assert result.transport["provider"] == "qwen-audio"
 
 
 def test_http_transport_posts_documented_request_and_parses_response(monkeypatch):
@@ -498,12 +503,11 @@ def test_http_transport_posts_documented_request_and_parses_response(monkeypatch
         )
     )
 
-    text, status, _t_submit, _t_complete, meta = result
-    assert text == "你好，CapsWriter。"
-    assert status == 200
-    assert meta["request_id"] == "req-test"
-    assert meta["usage"] == {"duration": 2}
-    assert meta["vocabulary_count"] == 0
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.text == "你好，CapsWriter。"
+    assert result.transport["request_id"] == "req-test"
+    assert result.transport["usage"] == {"duration": 2}
+    assert result.transport["vocabulary_count"] == 0
     assert captured["headers"]["X-DashScope-SSE"] == "disable"
     assert captured["body"]["parameters"]["format"] == "wav"
     assert captured["body"]["input"]["messages"][0]["content"][0]["input_audio"][
@@ -544,7 +548,7 @@ def test_http_transport_retries_transient_status(monkeypatch):
     monkeypatch.setattr(qwen_audio, "ps_get_str", lambda *args, **kwargs: None)
     monkeypatch.setattr(qwen_audio.asyncio, "sleep", fake_sleep)
 
-    text, status, *_ = asyncio.run(
+    result = asyncio.run(
         qwen_audio.transcribe_with_retries(
             io.BytesIO(b"ID3-test"),
             "audio/mpeg",
@@ -556,8 +560,8 @@ def test_http_transport_retries_transient_status(monkeypatch):
         )
     )
 
-    assert text == "重试成功"
-    assert status == 200
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.text == "重试成功"
     assert calls == 2
     assert sleeps == [0.25]
 
@@ -586,7 +590,7 @@ def test_http_error_is_reported_in_metadata_not_transcribed(monkeypatch):
     monkeypatch.setattr(qwen_audio, "ps_get_str", lambda *args, **kwargs: None)
     monkeypatch.setattr(qwen_audio, "_report_error", lambda message: None)
 
-    text, status, _t_submit, _t_complete, meta = asyncio.run(
+    result = asyncio.run(
         qwen_audio.transcribe_with_retries(
             io.BytesIO(b"RIFF-test"),
             "audio/wav",
@@ -598,6 +602,73 @@ def test_http_error_is_reported_in_metadata_not_transcribed(monkeypatch):
         )
     )
 
-    assert text == ""
-    assert status == 400
-    assert meta["error"] == "invalid payload"
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.code is FailureCode.HTTP_ERROR
+    assert result.failure.http_status == 400
+
+
+def test_malformed_success_response_is_failure_not_empty(monkeypatch):
+    monkeypatch.setattr(qwen_audio, "should_log_request_payload", lambda: False)
+
+    class FakeClient:
+        async def post(self, url, *, headers, json):
+            request = httpx.Request("POST", url)
+            return httpx.Response(200, request=request, json={"output": {}})
+
+    monkeypatch.setattr(qwen_audio, "get_api_key", lambda: "sk-test")
+    monkeypatch.setattr(
+        qwen_audio, "get_api_url", lambda: "https://example.test/generation"
+    )
+    monkeypatch.setattr(qwen_audio, "get_http_client", lambda: FakeClient())
+    monkeypatch.setattr(qwen_audio, "get_model", lambda: "qwen-audio-3.0-asr-flash")
+    monkeypatch.setattr(qwen_audio, "get_language_hints", lambda: [])
+    monkeypatch.setattr(qwen_audio, "get_vocabulary", lambda: {})
+    monkeypatch.setattr(qwen_audio, "ps_get_int", lambda *args, **kwargs: None)
+    monkeypatch.setattr(qwen_audio, "ps_get_str", lambda *args, **kwargs: None)
+    monkeypatch.setattr(qwen_audio, "_report_error", lambda message: None)
+
+    result = asyncio.run(
+        qwen_audio.transcribe_with_retries(
+            io.BytesIO(b"RIFF-test"), "audio/wav", "task", 1.0, 2.0, 1, 0.0
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.failure is not None
+    assert result.failure.code is FailureCode.RESPONSE_PARSE_ERROR
+
+
+def test_empty_message_network_error_is_typed_and_never_transcribed(monkeypatch):
+    monkeypatch.setattr(qwen_audio, "should_log_request_payload", lambda: False)
+
+    class FakeClient:
+        async def post(self, url, *, headers, json):
+            raise httpx.ReadError("")
+
+    monkeypatch.setattr(qwen_audio, "get_api_key", lambda: "sk-test")
+    monkeypatch.setattr(
+        qwen_audio, "get_api_url", lambda: "https://example.test/generation"
+    )
+    monkeypatch.setattr(qwen_audio, "get_http_client", lambda: FakeClient())
+    monkeypatch.setattr(qwen_audio, "get_model", lambda: "qwen-audio-3.0-asr-flash")
+    monkeypatch.setattr(qwen_audio, "get_language_hints", lambda: [])
+    monkeypatch.setattr(qwen_audio, "get_vocabulary", lambda: {})
+    monkeypatch.setattr(qwen_audio, "ps_get_int", lambda *args, **kwargs: None)
+    monkeypatch.setattr(qwen_audio, "ps_get_str", lambda *args, **kwargs: None)
+    monkeypatch.setattr(qwen_audio, "_report_error", lambda message: None)
+    monkeypatch.setattr(qwen_audio, "log_exception", lambda *args, **kwargs: "evt-1")
+
+    result = asyncio.run(
+        qwen_audio.transcribe_with_retries(
+            io.BytesIO(b"RIFF-test"), "audio/wav", "task", 1.0, 2.0, 1, 0.0
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.code is FailureCode.CONNECT_FAILED
+    assert result.failure.event_id == "evt-1"
+    assert "error" not in result.transport

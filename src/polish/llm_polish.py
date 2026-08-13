@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import yaml
 
-from src.infra.runtime_logging import trace
+from src.infra.runtime_logging import log_event, log_exception, trace
 from src.polish.active_textbox_state import (
     ActiveTextBoxState,
     get_active_textbox_state,
@@ -87,43 +87,68 @@ def _get_polish_config_path() -> Path:
 
 _polish_config_cache: dict[str, Any] = {}
 _polish_config_mtime: float | None = None
+_polish_config_has_last_known_good = False
+_polish_config_degraded = False
+
+
+def _report_config_failure(exc: BaseException, config_path: Path) -> None:
+    global _polish_config_degraded
+    if _polish_config_degraded:
+        return
+    _polish_config_degraded = True
+    log_exception(
+        _LOGGER,
+        "WARNING",
+        "polish.config_reload_failed",
+        "润色配置加载失败，保留最近一次有效配置",
+        exc,
+        config_file=config_path.name,
+        has_last_known_good=_polish_config_has_last_known_good,
+    )
+
+
+def _report_config_recovered() -> None:
+    global _polish_config_degraded
+    if not _polish_config_degraded:
+        return
+    _polish_config_degraded = False
+    log_event(
+        _LOGGER,
+        "INFO",
+        "polish.config_reload_recovered",
+        "润色配置已恢复加载",
+    )
 
 
 def _load_polish_config() -> dict:
     config_path = _get_polish_config_path()
     global _polish_config_cache, _polish_config_mtime
+    global _polish_config_has_last_known_good
 
     try:
         mtime = config_path.stat().st_mtime
-    except FileNotFoundError:
-        _polish_config_cache = {}
-        _polish_config_mtime = None
-        # console.print(
-        #     f"[LLM 润色] 配置文件未找到：{config_path}，使用内置默认值。",
-        #     style="yellow",
-        # )
-        return {}
-    except Exception:
-        _polish_config_cache = {}
-        _polish_config_mtime = None
-        return {}
+    except Exception as exc:
+        _report_config_failure(exc, config_path)
+        return _polish_config_cache if _polish_config_has_last_known_good else {}
 
     if _polish_config_mtime == mtime:
         return _polish_config_cache
 
     try:
         data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    except Exception:
-        _polish_config_cache = {}
-        _polish_config_mtime = mtime
-        # console.print(
-        #     f"[LLM 润色] 配置文件加载失败：{exc}，使用内置默认值。",
-        #     style="yellow",
-        # )
-        return {}
+    except Exception as exc:
+        _report_config_failure(exc, config_path)
+        return _polish_config_cache if _polish_config_has_last_known_good else {}
+    if not isinstance(data, dict):
+        _report_config_failure(
+            ValueError("polish config root must be a mapping"), config_path
+        )
+        return _polish_config_cache if _polish_config_has_last_known_good else {}
 
-    _polish_config_cache = data if isinstance(data, dict) else {}
+    _polish_config_cache = data
     _polish_config_mtime = mtime
+    _polish_config_has_last_known_good = True
+    _report_config_recovered()
     return _polish_config_cache
 
 
@@ -131,10 +156,11 @@ def _cfg() -> dict:
     return _load_polish_config()
 
 
-def reload_polish_config() -> dict:
+def reload_polish_config() -> bool:
     global _polish_config_mtime
     _polish_config_mtime = None
-    return _cfg()
+    _cfg()
+    return not _polish_config_degraded
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +346,14 @@ def record_finalized_text(
         )
         if len(_finalized_history) > max_size:
             _finalized_history = _finalized_history[-max_size:]
-        save_finalized_history(_finalized_history)
+        if not save_finalized_history(_finalized_history):
+            log_event(
+                _LOGGER,
+                "WARNING",
+                "history.append_failed",
+                "最终文本已提交，但历史记录未能持久化",
+                session_id=session_id,
+            )
         if (
             personalization_enabled
             and session_id
@@ -330,14 +363,29 @@ def record_finalized_text(
             try:
                 from src.personalization import record_correction
 
-                record_correction(
+                stored = record_correction(
                     session_id=session_id,
                     asr_text=(asr_text or text).strip(),
                     committed_text=text.strip(),
                     corrected_text=current_text,
                 )
-            except Exception:
-                pass
+                if not stored:
+                    log_event(
+                        _LOGGER,
+                        "WARNING",
+                        "personalization.correction_store_failed",
+                        "个性化纠错记录未能持久化",
+                        session_id=session_id,
+                    )
+            except Exception as exc:
+                log_exception(
+                    _LOGGER,
+                    "WARNING",
+                    "personalization.correction_store_failed",
+                    "个性化纠错记录未能持久化",
+                    exc,
+                    session_id=session_id,
+                )
 
 
 def get_finalized_history() -> list[str]:
@@ -394,6 +442,9 @@ def update_finalized_text(session_id: str, current_text: str) -> bool:
             punctuation_only = _is_trailing_punctuation_only_edit(
                 item.original_text, normalized
             )
+            previous_current_text = item.current_text
+            previous_tracking_status = item.tracking_status
+            previous_modified_at = item.modified_at
             item.current_text = normalized
             item.tracking_status = (
                 "unchanged"
@@ -401,7 +452,18 @@ def update_finalized_text(session_id: str, current_text: str) -> bool:
                 else "edited"
             )
             item.modified_at = time.time()
-            save_finalized_history(_finalized_history)
+            if not save_finalized_history(_finalized_history):
+                item.current_text = previous_current_text
+                item.tracking_status = previous_tracking_status
+                item.modified_at = previous_modified_at
+                log_event(
+                    _LOGGER,
+                    "WARNING",
+                    "history.update_failed",
+                    "文本修改未能写入历史记录",
+                    session_id=session_id,
+                )
+                return False
             should_update_correction = (
                 item.tracking_status == "edited"
                 or normalized == item.original_text
@@ -411,7 +473,7 @@ def update_finalized_text(session_id: str, current_text: str) -> bool:
                 try:
                     from src.personalization import record_correction
 
-                    record_correction(
+                    stored = record_correction(
                         session_id=session_id,
                         asr_text=item.asr_text,
                         committed_text=item.original_text,
@@ -420,22 +482,45 @@ def update_finalized_text(session_id: str, current_text: str) -> bool:
                         ),
                         observed_at=item.modified_at,
                     )
-                except Exception:
-                    pass
+                    if not stored:
+                        log_event(
+                            _LOGGER,
+                            "WARNING",
+                            "personalization.correction_store_failed",
+                            "个性化纠错记录未能持久化",
+                            session_id=session_id,
+                        )
+                except Exception as exc:
+                    log_exception(
+                        _LOGGER,
+                        "WARNING",
+                        "personalization.correction_store_failed",
+                        "个性化纠错记录未能持久化",
+                        exc,
+                        session_id=session_id,
+                    )
             return True
     return False
 
 
-def clear_finalized_history() -> int:
+def clear_finalized_history() -> int | None:
     """Clear the rolling history buffer and return the number of cleared items."""
     global _finalized_history, _history_loaded
 
     with _history_lock:
         _ensure_history_loaded_locked()
         cleared = len(_finalized_history)
+        if not save_finalized_history([]):
+            log_event(
+                _LOGGER,
+                "ERROR",
+                "history.clear_failed",
+                "清空历史记录失败，内存状态保持不变",
+                item_count=cleared,
+            )
+            return None
         _finalized_history = []
         _history_loaded = True
-        save_finalized_history(_finalized_history)
     return cleared
 
 
@@ -457,12 +542,25 @@ def update_polish_prompt_text(prompt_text: str) -> bool:
     config_path = _get_polish_config_path()
     try:
         data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    except FileNotFoundError:
-        return False
-    except Exception:
+    except Exception as exc:
+        log_exception(
+            _LOGGER,
+            "ERROR",
+            "polish.config_update_read_failed",
+            "更新润色提示词前读取配置失败",
+            exc,
+            config_file=config_path.name,
+        )
         return False
 
     if not isinstance(data, dict):
+        log_event(
+            _LOGGER,
+            "ERROR",
+            "polish.config_update_invalid",
+            "润色配置格式无效，未写入提示词",
+            config_file=config_path.name,
+        )
         return False
 
     data["prompt"] = prompt_text
@@ -472,11 +570,18 @@ def update_polish_prompt_text(prompt_text: str) -> bool:
             yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
             encoding="utf-8",
         )
-    except Exception:
+    except Exception as exc:
+        log_exception(
+            _LOGGER,
+            "ERROR",
+            "polish.config_update_write_failed",
+            "写入润色提示词失败",
+            exc,
+            config_file=config_path.name,
+        )
         return False
 
-    reload_polish_config()
-    return True
+    return reload_polish_config()
 
 
 def should_polish_text(text: str) -> bool:

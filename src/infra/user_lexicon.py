@@ -7,11 +7,21 @@ read fresh on every call so edits take effect without restarting the client.
 
 from __future__ import annotations
 
+import logging
 import sys
+import threading
 from pathlib import Path
 from typing import Optional
 
 import yaml
+
+from src.infra.runtime_logging import log_event, log_exception
+
+
+_LOGGER = logging.getLogger("capswriter.lexicon")
+_lexicon_cache: tuple[str, ...] | None = None
+_lexicon_degraded = False
+_lexicon_lock = threading.Lock()
 
 
 def _get_root_dir() -> Path:
@@ -29,15 +39,49 @@ def load_words() -> list[str]:
 
     Returns an empty list when the file is missing, empty, or malformed.
     """
+    global _lexicon_cache, _lexicon_degraded
     path = _lexicon_path()
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict):
+            raise ValueError("lexicon root must be a mapping")
         words = data.get("words") or []
-        return [str(w).strip() for w in words if str(w).strip()]
+        if not isinstance(words, list):
+            raise ValueError("lexicon words must be a list")
+        loaded = tuple(str(w).strip() for w in words if str(w).strip())
     except FileNotFoundError:
-        return []
-    except Exception:
-        return []
+        # The lexicon is optional; absence is the normal empty default.
+        loaded = ()
+    except Exception as exc:
+        with _lexicon_lock:
+            cached = _lexicon_cache
+            first_failure = not _lexicon_degraded
+            _lexicon_degraded = True
+        if first_failure:
+            log_exception(
+                _LOGGER,
+                "WARNING",
+                "lexicon.reload_failed",
+                "用户词库加载失败，保留最近一次有效内容",
+                exc,
+                lexicon_file=path.name,
+                has_last_known_good=cached is not None,
+            )
+        return list(cached or ())
+
+    with _lexicon_lock:
+        recovered = _lexicon_degraded
+        _lexicon_cache = loaded
+        _lexicon_degraded = False
+    if recovered:
+        log_event(
+            _LOGGER,
+            "INFO",
+            "lexicon.reload_recovered",
+            "用户词库已恢复加载",
+            word_count=len(loaded),
+        )
+    return list(loaded)
 
 
 def get_hot_word_block() -> str:

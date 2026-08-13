@@ -130,11 +130,7 @@ def _fallback_beep():
 
 
 def _native_gui_audio_enabled() -> bool:
-    return os.getenv("CAPSWRITER_GUI_PROTOCOL", "").strip().casefold() in {
-        "1",
-        "true",
-        "yes",
-    }
+    return os.getenv("CAPSWRITER_GUI_PROTOCOL", "").strip() == "2"
 
 
 def _emit_native_audio_cue(cue: str) -> bool:

@@ -1,11 +1,28 @@
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import time
 from pathlib import Path
 
+from src.infra.runtime_logging import log_event, log_exception
+
 ProcessInfo = dict[str, int | str | None]
+_LOGGER = logging.getLogger("capswriter.system.process_cleanup")
+
+
+class ProcessEnumerationError(RuntimeError):
+    """The process list could not be queried, so no-target cannot be inferred."""
+
+
+class ProcessTerminationError(RuntimeError):
+    """One or more explicit replacement targets could not be terminated."""
+
+    def __init__(self, failed_pids: list[int], terminated_pids: list[int]) -> None:
+        self.failed_pids = tuple(failed_pids)
+        self.terminated_pids = tuple(terminated_pids)
+        super().__init__(f"failed to terminate pids: {failed_pids}")
 
 
 def _process_id(process: ProcessInfo, key: str) -> int:
@@ -46,15 +63,24 @@ def _query_windows_processes() -> list[ProcessInfo]:
             rows = service.ExecQuery(query)
         finally:
             pythoncom.CoUninitialize()  # ty: ignore[unresolved-attribute]
-    except Exception:
-        return []
+    except Exception as exc:
+        log_exception(
+            _LOGGER,
+            "ERROR",
+            "process.enumeration_failed",
+            "枚举进程失败，无法确认是否存在替换目标",
+            exc,
+        )
+        raise ProcessEnumerationError("process enumeration failed") from exc
 
     processes: list[ProcessInfo] = []
+    skipped_rows = 0
     for row in rows:
         try:
             pid = int(getattr(row, "ProcessId"))
             ppid = int(getattr(row, "ParentProcessId"))
         except Exception:
+            skipped_rows += 1
             continue
         processes.append(
             {
@@ -63,6 +89,15 @@ def _query_windows_processes() -> list[ProcessInfo]:
                 "name": getattr(row, "Name", None),
                 "command_line": getattr(row, "CommandLine", None),
             }
+        )
+    if skipped_rows:
+        log_event(
+            _LOGGER,
+            "WARNING",
+            "process.enumeration_rows_skipped",
+            "部分进程信息无法解析",
+            skipped_rows=skipped_rows,
+            process_count=len(processes),
         )
     return processes
 
@@ -183,10 +218,11 @@ def terminate_process_matches(
         protected_pids.add(exclude_pid)
     pids = [pid for pid in _descendant_order(processes) if pid not in protected_pids]
     terminated: list[int] = []
+    failed: list[int] = []
 
     for pid in pids:
         try:
-            subprocess.run(
+            completed = subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 stdout=subprocess.DEVNULL,
@@ -195,10 +231,31 @@ def terminate_process_matches(
                 timeout=2.0,
                 check=False,
             )
+            if getattr(completed, "returncode", 0) != 0:
+                failed.append(pid)
+                log_event(
+                    _LOGGER,
+                    "ERROR",
+                    "process.termination_failed",
+                    "终止替换目标进程失败",
+                    process_id=pid,
+                    return_code=int(completed.returncode),
+                )
+                continue
             terminated.append(pid)
-        except Exception:
-            pass
+        except Exception as exc:
+            failed.append(pid)
+            log_exception(
+                _LOGGER,
+                "ERROR",
+                "process.termination_failed",
+                "终止替换目标进程失败",
+                exc,
+                process_id=pid,
+            )
 
     if terminated:
         time.sleep(0.2)
+    if failed:
+        raise ProcessTerminationError(failed, terminated)
     return terminated

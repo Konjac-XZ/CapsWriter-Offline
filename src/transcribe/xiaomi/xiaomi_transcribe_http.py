@@ -4,14 +4,23 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import time
-from typing import Any, Optional, Protocol, Tuple
+from typing import Any, Optional, Protocol
 
 import httpx
 
-from src.infra.cosmic import Cosmic
-from src.infra.response_parse import extract_text_from_body
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_str as ps_get_str,
@@ -19,6 +28,7 @@ from src.provider.provider_settings import (
 
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 _HTTP2_ENABLED = True
+_LOGGER = logging.getLogger("capswriter.transcribe.xiaomi")
 
 
 def _clean_base_url(url: str) -> str:
@@ -171,20 +181,26 @@ def build_request_body(
     return body
 
 
-def _error_text(resp: Optional[httpx.Response]) -> str:
-    if resp is None:
-        return "Xiaomi request failed: no response"
+def _provider_error_metadata(resp: httpx.Response) -> tuple[str | None, str | None]:
+    """Extract bounded identifiers without exposing upstream messages or bodies."""
     try:
         data = resp.json()
         if isinstance(data, dict):
             err = data.get("error")
-            if isinstance(err, dict) and err.get("message"):
-                return str(err["message"])
-            if isinstance(data.get("message"), str):
-                return data["message"]
+            provider_code: object | None = None
+            log_id: object | None = None
+            if isinstance(err, dict):
+                provider_code = err.get("code") or err.get("type")
+                log_id = err.get("request_id") or err.get("log_id")
+            provider_code = provider_code or data.get("code") or data.get("type")
+            log_id = log_id or data.get("request_id") or data.get("log_id")
+            return (
+                str(provider_code) if provider_code is not None else None,
+                str(log_id) if log_id is not None else None,
+            )
     except Exception:
         pass
-    return resp.text.strip()
+    return None, None
 
 
 class TextResponse(Protocol):
@@ -193,25 +209,155 @@ class TextResponse(Protocol):
     def json(self) -> Any: ...
 
 
-def _extract_text(resp: TextResponse) -> str:
-    parsed = extract_text_from_body(resp.text)
-    if isinstance(parsed, str) and parsed.strip():
-        return parsed.strip()
+def _extract_text(resp: TextResponse) -> tuple[bool, str]:
+    """Return whether a recognized transcript field exists and its value."""
     try:
         data = resp.json()
     except Exception:
-        return resp.text.strip()
+        return False, ""
+    if not isinstance(data, dict):
+        return False, ""
+    if isinstance(data.get("text"), str):
+        return True, data["text"].strip()
     try:
         content = data["choices"][0]["message"].get("content")
         if isinstance(content, str):
-            return content.strip()
+            return True, content.strip()
+        choice_text = data["choices"][0].get("text")
+        if isinstance(choice_text, str):
+            return True, choice_text.strip()
     except Exception:
         pass
-    return resp.text.strip()
+    return False, ""
 
 
-def _should_retry(status_code: int) -> bool:
-    return status_code in (0, 408, 429, 500, 502, 503, 504)
+def _transport_metadata(
+    status_code: int,
+    http2: bool,
+    attempts: int,
+    *,
+    stream: bool,
+) -> dict[str, Any]:
+    return {
+        "provider": "xiaomi",
+        "http_status": status_code or None,
+        "http2": http2,
+        "attempt_count": attempts,
+        "stream": stream,
+    }
+
+
+def _failure_for_status(
+    status_code: int,
+    *,
+    provider_code: str | None = None,
+    log_id: str | None = None,
+) -> TranscriptionFailure:
+    if status_code == 401:
+        category = FailureCategory.AUTHENTICATION
+        code = FailureCode.AUTHENTICATION_FAILED
+        message = "Xiaomi 身份验证失败"
+        retryable = False
+    elif status_code == 403:
+        category = FailureCategory.AUTHORIZATION
+        code = FailureCode.PERMISSION_DENIED
+        message = "Xiaomi 没有访问权限"
+        retryable = False
+    elif status_code == 408:
+        category = FailureCategory.TIMEOUT
+        code = FailureCode.TIMED_OUT
+        message = "Xiaomi 请求超时"
+        retryable = True
+    elif status_code == 429:
+        category = FailureCategory.RATE_LIMIT
+        code = FailureCode.RATE_LIMITED
+        message = "Xiaomi 请求过于频繁"
+        retryable = True
+    elif status_code >= 500:
+        category = FailureCategory.HTTP
+        code = FailureCode.UPSTREAM_UNAVAILABLE
+        message = "Xiaomi 转录服务暂时不可用"
+        retryable = True
+    else:
+        category = FailureCategory.HTTP
+        code = FailureCode.HTTP_ERROR
+        message = "Xiaomi 转录请求失败"
+        retryable = False
+    return TranscriptionFailure.create(
+        category,
+        code,
+        message,
+        retryable=retryable,
+        http_status=status_code,
+        provider_code=provider_code,
+        log_id=log_id,
+    )
+
+
+def _failure_for_exception(exc: BaseException) -> TranscriptionFailure:
+    if isinstance(exc, httpx.TimeoutException):
+        return TranscriptionFailure.create(
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            "Xiaomi 请求超时",
+            retryable=True,
+        )
+    if isinstance(exc, httpx.ProtocolError):
+        return TranscriptionFailure.create(
+            FailureCategory.PROTOCOL,
+            FailureCode.PROTOCOL_ERROR,
+            "Xiaomi 通信协议错误",
+            retryable=True,
+        )
+    if isinstance(exc, (httpx.NetworkError, httpx.HTTPError, OSError)):
+        return TranscriptionFailure.create(
+            FailureCategory.CONNECTION,
+            FailureCode.CONNECT_FAILED,
+            "无法连接 Xiaomi 转录服务",
+            retryable=True,
+        )
+    return TranscriptionFailure.create(
+        FailureCategory.INTERNAL,
+        FailureCode.INTERNAL_ERROR,
+        "Xiaomi 转录处理失败",
+        retryable=False,
+    )
+
+
+def _failure_for_provider_event(payload: Any) -> TranscriptionFailure | None:
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    event_type = str(payload.get("type") or "").strip().lower()
+    if error is None and event_type != "error":
+        return None
+
+    provider_code: str | None = None
+    log_id: str | None = None
+    if isinstance(error, dict):
+        raw_code = error.get("code") or error.get("type")
+        raw_log_id = error.get("request_id") or error.get("log_id")
+        provider_code = str(raw_code) if raw_code is not None else None
+        log_id = str(raw_log_id) if raw_log_id is not None else None
+    provider_code = provider_code or (
+        str(payload["code"]) if payload.get("code") is not None else None
+    )
+    log_id = log_id or (
+        str(payload["request_id"]) if payload.get("request_id") is not None else None
+    )
+    normalized_code = (provider_code or "").lower()
+    retryable = any(
+        marker in normalized_code
+        for marker in ("rate", "limit", "timeout", "overload", "unavailable", "busy")
+    )
+    return TranscriptionFailure.create(
+        FailureCategory.PROVIDER,
+        FailureCode.PROVIDER_ERROR,
+        "Xiaomi 转录服务返回错误",
+        retryable=retryable,
+        provider_code=provider_code,
+        log_id=log_id,
+    )
 
 
 def _extract_stream_text(obj: Any) -> tuple[Optional[str], bool]:
@@ -241,45 +387,24 @@ def _extract_stream_text(obj: Any) -> tuple[Optional[str], bool]:
     return None, False
 
 
-async def _emit_transcript_delta(
-    task_id: str,
-    text: str,
-    time_start: float,
-    record_stop: float,
-    t_submit: float,
-) -> None:
-    await Cosmic.queue_out.put(
-        {
-            "task_id": task_id,
-            "is_final": False,
-            "text": text,
-            "time_start": time_start,
-            "time_stop": record_stop,
-            "time_submit": t_submit,
-            "time_complete": time.time(),
-            "source": "mic",
-            "is_transcript_delta": True,
-            "stream": True,
-            # Xiaomi SSE events are accumulated into a replaceable full-text
-            # snapshot, not append-only keystrokes.
-            "transcript_revision_mode": "full_text",
-        }
-    )
-
-
 async def stream_transcribe(
     client: httpx.AsyncClient,
     url: str,
     headers: dict[str, str],
     request_body: dict[str, Any],
-    task_id: str,
     time_start: float,
-    record_stop: float,
-) -> tuple[str, int, float, float, bool]:
-    """Consume Xiaomi's OpenAI-compatible SSE response and join text deltas."""
+    *,
+    attempt: int,
+    revision_sink: RevisionSink | None = None,
+) -> TranscriptionResult:
+    """Consume one Xiaomi SSE attempt and return one structured outcome."""
     t_submit = time.time()
     current_text = ""
     last_emit = 0.0
+    saw_done = False
+    saw_json_event = False
+    saw_malformed_event = False
+    pending_event_type = ""
 
     async with client.stream(
         "POST", url, headers=headers, json=request_body
@@ -288,27 +413,55 @@ async def stream_transcribe(
         http2_flag = response.http_version == "HTTP/2"
         if not 200 <= status_code < 300:
             await response.aread()
-            return (
-                _error_text(response),
-                status_code,
-                t_submit,
-                time.time(),
-                http2_flag,
+            provider_code, log_id = _provider_error_metadata(response)
+            completed = time.time()
+            return TranscriptionResult.failure(
+                _failure_for_status(
+                    status_code,
+                    provider_code=provider_code,
+                    log_id=log_id,
+                ),
+                TranscriptionTiming(time_start, t_submit, completed),
+                transport=_transport_metadata(
+                    status_code, http2_flag, attempt, stream=True
+                ),
             )
 
         async for raw_line in response.aiter_lines():
             line = raw_line.strip()
-            if not line or line.startswith(":") or line.startswith("event:"):
+            if not line or line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                pending_event_type = line[6:].strip().lower()
                 continue
             if line.startswith("data:"):
                 line = line[5:].strip()
             if line in {"[DONE]", "DONE"}:
+                saw_done = True
                 break
 
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError:
+                saw_malformed_event = True
+                pending_event_type = ""
                 continue
+            saw_json_event = True
+            provider_failure = _failure_for_provider_event(payload)
+            if provider_failure is None and pending_event_type == "error":
+                provider_failure = _failure_for_provider_event(
+                    {"type": "error", "error": payload}
+                )
+            pending_event_type = ""
+            if provider_failure is not None:
+                completed = time.time()
+                return TranscriptionResult.failure(
+                    provider_failure,
+                    TranscriptionTiming(time_start, t_submit, completed),
+                    transport=_transport_metadata(
+                        status_code, http2_flag, attempt, stream=True
+                    ),
+                )
             text_part, is_delta = _extract_stream_text(payload)
             if not text_part:
                 continue
@@ -319,17 +472,44 @@ async def stream_transcribe(
                 current_text = text_part
 
             now = time.time()
-            if current_text and now - last_emit >= 0.05:
+            if revision_sink is not None and current_text and now - last_emit >= 0.05:
                 last_emit = now
-                await _emit_transcript_delta(
-                    task_id,
-                    current_text,
-                    time_start,
-                    record_stop,
-                    t_submit,
+                await revision_sink(
+                    TranscriptionRevision(
+                        current_text,
+                        RevisionStability.REVISABLE,
+                        emitted_at=now,
+                    )
                 )
 
-    return current_text, status_code, t_submit, time.time(), http2_flag
+    completed = time.time()
+    timing = TranscriptionTiming(time_start, t_submit, completed)
+    transport = _transport_metadata(status_code, http2_flag, attempt, stream=True)
+    if not saw_done:
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.PROTOCOL,
+                FailureCode.PROTOCOL_ERROR,
+                "Xiaomi 流式响应未正常完成",
+                retryable=True,
+                http_status=status_code,
+            ),
+            timing,
+            transport=transport,
+        )
+    if saw_malformed_event and not saw_json_event:
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.RESPONSE,
+                FailureCode.RESPONSE_PARSE_ERROR,
+                "Xiaomi 返回了无法解析的响应",
+                retryable=False,
+                http_status=status_code,
+            ),
+            timing,
+            transport=transport,
+        )
+    return TranscriptionResult.success(current_text, timing, transport=transport)
 
 
 async def transcribe_with_retries(
@@ -340,96 +520,133 @@ async def transcribe_with_retries(
     record_stop: float,
     max_retries: int,
     base_delay: float,
-) -> Tuple[str, int, float, float, bool]:
+    *,
+    revision_sink: RevisionSink | None = None,
+) -> TranscriptionResult:
+    """Send audio to Xiaomi and return one structured terminal outcome."""
+    del task_id, record_stop
     api_key = get_api_key()
     now = time.time()
     if not api_key:
-        return (
-            "Xiaomi API key is missing. Set MIMO_API_KEY (or XIAOMI_API_KEY) "
-            "or fill config/providers/xiaomi.yaml.",
-            0,
-            now,
-            now,
-            False,
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.CONFIGURATION,
+                FailureCode.MISSING_CREDENTIAL,
+                "Xiaomi API 密钥未配置",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, now),
+            transport=_transport_metadata(0, False, 0, stream=False),
         )
 
-    url = build_chat_completions_url(get_base_url())
-    audio_b64 = _encode_audio(payload_buf)
-    stream_enabled = is_streaming_enabled()
-    request_body = build_request_body(payload_mime, audio_b64, stream=stream_enabled)
-    headers = build_headers(api_key, stream=stream_enabled)
+    try:
+        url = build_chat_completions_url(get_base_url())
+        audio_b64 = _encode_audio(payload_buf)
+        if not audio_b64:
+            completed = time.time()
+            return TranscriptionResult.failure(
+                TranscriptionFailure.create(
+                    FailureCategory.INPUT,
+                    FailureCode.INVALID_INPUT,
+                    "音频输入无效",
+                    retryable=False,
+                ),
+                TranscriptionTiming(time_start, None, completed),
+                transport=_transport_metadata(0, False, 0, stream=False),
+            )
+        stream_enabled = is_streaming_enabled()
+        request_body = build_request_body(
+            payload_mime, audio_b64, stream=stream_enabled
+        )
+        headers = build_headers(api_key, stream=stream_enabled)
+    except Exception:
+        completed = time.time()
+        _LOGGER.exception("Xiaomi request preparation failed")
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.INTERNAL,
+                FailureCode.INTERNAL_ERROR,
+                "Xiaomi 转录请求准备失败",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, completed),
+            transport=_transport_metadata(0, False, 0, stream=False),
+        )
 
-    last_text = ""
     last_status = 0
     http2_flag = False
-    t_submit = now
-    t_complete = now
+    last_submitted: float | None = None
+    last_completed = now
+    last_failure: TranscriptionFailure | None = None
+    attempts = 0
 
     retry_count = max(1, int(max_retries))
     for attempt in range(retry_count):
-        resp: Optional[httpx.Response] = None
         t_submit = time.time()
+        last_submitted = t_submit
+        attempts = attempt + 1
         try:
             client = get_http_client()
             if stream_enabled:
-                (
-                    last_text,
-                    last_status,
-                    t_submit,
-                    t_complete,
-                    http2_flag,
-                ) = await stream_transcribe(
+                result = await stream_transcribe(
                     client,
                     url,
                     headers,
                     request_body,
-                    task_id,
                     time_start,
-                    record_stop,
+                    attempt=attempts,
+                    revision_sink=revision_sink,
                 )
-                if 200 <= last_status < 300:
-                    return (
-                        last_text,
-                        last_status,
-                        t_submit,
-                        t_complete,
-                        http2_flag,
+                if result.failure is None or not result.failure.retryable:
+                    return result
+                last_failure = result.failure
+                last_status = result.failure.http_status or 0
+                http2_flag = bool(result.transport.get("http2", False))
+                last_submitted = result.timing.submitted_at
+                last_completed = result.timing.completed_at
+            else:
+                resp = await client.post(url, headers=headers, json=request_body)
+                last_completed = time.time()
+                last_status = resp.status_code
+                http2_flag = resp.http_version == "HTTP/2"
+                timing = TranscriptionTiming(time_start, t_submit, last_completed)
+                transport = _transport_metadata(
+                    last_status, http2_flag, attempts, stream=False
+                )
+                if 200 <= resp.status_code < 300:
+                    found, transcript = _extract_text(resp)
+                    if not found:
+                        return TranscriptionResult.failure(
+                            TranscriptionFailure.create(
+                                FailureCategory.RESPONSE,
+                                FailureCode.RESPONSE_PARSE_ERROR,
+                                "Xiaomi 响应缺少转录结果",
+                                retryable=False,
+                                http_status=last_status,
+                            ),
+                            timing,
+                            transport=transport,
+                        )
+                    return TranscriptionResult.success(
+                        transcript,
+                        timing,
+                        transport=transport,
                     )
-                if not _should_retry(last_status):
-                    return (
-                        last_text,
-                        last_status,
-                        t_submit,
-                        t_complete,
-                        http2_flag,
-                    )
-                if attempt + 1 < retry_count:
-                    await asyncio.sleep(base_delay * (2**attempt))
-                    continue
-                return (
-                    last_text,
+
+                provider_code, log_id = _provider_error_metadata(resp)
+                last_failure = _failure_for_status(
                     last_status,
-                    t_submit,
-                    t_complete,
-                    http2_flag,
+                    provider_code=provider_code,
+                    log_id=log_id,
                 )
-
-            resp = await client.post(url, headers=headers, json=request_body)
-            t_complete = time.time()
-            last_status = resp.status_code
-            http2_flag = resp.http_version == "HTTP/2"
-            if 200 <= resp.status_code < 300:
-                return (
-                    _extract_text(resp),
-                    resp.status_code,
-                    t_submit,
-                    t_complete,
-                    http2_flag,
-                )
-
-            last_text = _error_text(resp)
-            if not _should_retry(resp.status_code):
-                return last_text, resp.status_code, t_submit, t_complete, http2_flag
+                if not last_failure.retryable:
+                    return TranscriptionResult.failure(
+                        last_failure,
+                        timing,
+                        transport=transport,
+                    )
+        except asyncio.CancelledError:
+            raise
         except (
             httpx.ReadTimeout,
             httpx.ConnectTimeout,
@@ -438,21 +655,64 @@ async def transcribe_with_retries(
             httpx.HTTPError,
             OSError,
         ) as exc:
-            t_complete = time.time()
+            last_completed = time.time()
             last_status = 0
-            last_text = f"Xiaomi request error: {exc}"
+            last_failure = _failure_for_exception(exc)
+            log_level = logging.DEBUG if attempt + 1 < retry_count else logging.ERROR
+            _LOGGER.log(
+                log_level,
+                "Xiaomi request attempt failed attempt=%d/%d exception_type=%s",
+                attempts,
+                retry_count,
+                type(exc).__name__,
+                exc_info=True,
+            )
             try:
                 await close_http_client()
             except Exception:
-                pass
+                _LOGGER.debug("Xiaomi HTTP client cleanup failed", exc_info=True)
+        except Exception as exc:
+            last_completed = time.time()
+            last_status = 0
+            last_failure = _failure_for_exception(exc)
+            _LOGGER.error(
+                "Xiaomi request failed with local exception exception_type=%s",
+                type(exc).__name__,
+                exc_info=True,
+            )
 
-        if attempt + 1 < retry_count and _should_retry(last_status):
+        if attempt + 1 < retry_count and last_failure and last_failure.retryable:
             await asyncio.sleep(base_delay * (2**attempt))
             continue
 
-        return last_text, last_status, t_submit, t_complete, http2_flag
+        return TranscriptionResult.failure(
+            last_failure
+            or TranscriptionFailure.create(
+                FailureCategory.INTERNAL,
+                FailureCode.INTERNAL_ERROR,
+                "Xiaomi 转录处理失败",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, last_submitted, last_completed),
+            transport=_transport_metadata(
+                last_status, http2_flag, attempts, stream=stream_enabled
+            ),
+        )
 
-    return last_text, last_status, t_submit, t_complete, http2_flag
+    completed = time.time()
+    return TranscriptionResult.failure(
+        last_failure
+        or TranscriptionFailure.create(
+            FailureCategory.INTERNAL,
+            FailureCode.INTERNAL_ERROR,
+            "Xiaomi 转录处理失败",
+            retryable=False,
+        ),
+        TranscriptionTiming(time_start, last_submitted, completed),
+        transport=_transport_metadata(
+            last_status, http2_flag, attempts, stream=stream_enabled
+        ),
+    )
 
 
 def http2_enabled() -> bool:

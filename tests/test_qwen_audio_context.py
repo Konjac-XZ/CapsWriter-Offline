@@ -8,7 +8,15 @@ from src.audio import send_audio
 from src.polish import llm_polish
 from src.polish import context_providers
 from src.polish.textbox_context import TextBoxContext
-from src.provider.domain import InputMode, ModelRef, ResolvedModel
+from src.pipeline.transcription_state import TranscriptionTaskMachine
+from src.provider.domain import (
+    InputMode,
+    ModelRef,
+    ResolvedModel,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
+from src.transcribe.events import TranscriptionFinalEvent
 from src.transcribe.contracts import RecognitionContext, TextContextKind
 from src.transcribe.qwen_audio import qwen_audio_transcribe_http as qwen_audio
 
@@ -302,7 +310,11 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
     async def fake_transcribe_audio(*args, **kwargs):
         received["context"] = kwargs.get("context")
         now = time.time()
-        return "识别结果", 200, now, now, {"http2": True}
+        return TranscriptionResult.success(
+            "识别结果",
+            TranscriptionTiming(now, now, now),
+            transport={"http2": True},
+        )
 
     monkeypatch.setattr(send_audio, "transcribe_audio", fake_transcribe_audio)
 
@@ -310,6 +322,8 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
         send_audio.Cosmic.abandon_requested = False
         send_audio.Cosmic.abandoned_task_ids.clear()
         send_audio.Cosmic.queue_out = asyncio.Queue()
+        machine = TranscriptionTaskMachine("context-test", send_audio.Cosmic.queue_out)
+        await machine.begin()
         context_task = asyncio.create_task(asyncio.sleep(0, result=marker))
         submitted = await send_audio._submit_payload(
             payload_buf=io.BytesIO(b"wav"),
@@ -336,6 +350,7 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
                     settings={},
                 ),
             ),
+            machine=machine,
         )
         message = await send_audio.Cosmic.queue_out.get()
         return submitted, message
@@ -350,7 +365,8 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
         (TextContextKind.PRIOR_USER_TRANSCRIPT, "previous transcript"),
         (TextContextKind.FOREGROUND_TEXT, "current editor context"),
     ]
-    assert message["text"] == "识别结果"
+    assert isinstance(message, TranscriptionFinalEvent)
+    assert message.text == "识别结果"
 
 
 async def _resolved_context(task, expected):

@@ -1,8 +1,13 @@
 import hashlib
 import json
+import logging
 import time
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+from src.infra.runtime_logging import log_exception
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -11,15 +16,60 @@ ABANDON_CLAIM_DIR = TMP_DIR / "abandon_claims"
 ABANDON_REQUEST_PATH = TMP_DIR / "abandon_current_request.json"
 CLEAR_HISTORY_CLAIM_DIR = TMP_DIR / "clear_history_claims"
 CLEAR_HISTORY_REQUEST_PATH = TMP_DIR / "clear_finalized_history_request.json"
+_LOGGER = logging.getLogger("capswriter.audio.control_requests")
 
 
-def read_abandon_request() -> dict[str, Any] | None:
+class RequestReadState(StrEnum):
+    PRESENT = "present"
+    ABSENT = "absent"
+    ERROR = "error"
+
+
+class RequestClaimState(StrEnum):
+    CLAIMED = "claimed"
+    ALREADY_CLAIMED = "already_claimed"
+    INVALID = "invalid"
+    ERROR = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class RequestReadResult:
+    state: RequestReadState
+    request: dict[str, Any] | None = None
+    event_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RequestClaimResult:
+    state: RequestClaimState
+    event_id: str | None = None
+
+
+def _read_request(path: Path, *, event: str) -> RequestReadResult:
     try:
-        return json.loads(ABANDON_REQUEST_PATH.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("request_id") is None:
+            raise ValueError("request payload must be an object with request_id")
+        return RequestReadResult(RequestReadState.PRESENT, payload)
     except FileNotFoundError:
-        return None
-    except Exception:
-        return None
+        return RequestReadResult(RequestReadState.ABSENT)
+    except Exception as exc:
+        event_id = log_exception(
+            _LOGGER,
+            "ERROR",
+            event,
+            "读取控制请求失败",
+            exc,
+            request_file=path.name,
+        )
+        return RequestReadResult(RequestReadState.ERROR, event_id=event_id)
+
+
+def read_abandon_request() -> RequestReadResult:
+    return _read_request(
+        ABANDON_REQUEST_PATH,
+        event="control_request.abandon_read_failed",
+    )
 
 
 def write_abandon_request() -> dict[str, Any]:
@@ -33,13 +83,11 @@ def write_abandon_request() -> dict[str, Any]:
     return payload
 
 
-def read_clear_history_request() -> dict[str, Any] | None:
-    try:
-        return json.loads(CLEAR_HISTORY_REQUEST_PATH.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except Exception:
-        return None
+def read_clear_history_request() -> RequestReadResult:
+    return _read_request(
+        CLEAR_HISTORY_REQUEST_PATH,
+        event="control_request.clear_history_read_failed",
+    )
 
 
 def write_clear_history_request() -> dict[str, Any]:
@@ -74,23 +122,57 @@ def _prune_abandon_claims(max_age_s: float = 86400.0) -> None:
         pass
 
 
-def claim_abandon_request(request_id: Any) -> bool:
+def _claim_request(
+    request_id: Any,
+    *,
+    claim_dir: Path,
+    claim_path: Path,
+    event: str,
+) -> RequestClaimResult:
     if request_id is None:
-        return False
-
-    ABANDON_CLAIM_DIR.mkdir(parents=True, exist_ok=True)
-    _prune_abandon_claims()
-    claim_path = _abandon_claim_path(request_id)
+        return RequestClaimResult(RequestClaimState.INVALID)
     payload = {"request_id": request_id, "claimed_at": time.time()}
+    try:
+        claim_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        event_id = log_exception(
+            _LOGGER,
+            "ERROR",
+            event,
+            "领取控制请求失败",
+            exc,
+            request_id=str(request_id),
+            claim_file=claim_path.name,
+        )
+        return RequestClaimResult(RequestClaimState.ERROR, event_id=event_id)
 
     try:
         with claim_path.open("x", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
-        return True
+        return RequestClaimResult(RequestClaimState.CLAIMED)
     except FileExistsError:
-        return False
-    except Exception:
-        return False
+        return RequestClaimResult(RequestClaimState.ALREADY_CLAIMED)
+    except Exception as exc:
+        event_id = log_exception(
+            _LOGGER,
+            "ERROR",
+            event,
+            "领取控制请求失败",
+            exc,
+            request_id=str(request_id),
+            claim_file=claim_path.name,
+        )
+        return RequestClaimResult(RequestClaimState.ERROR, event_id=event_id)
+
+
+def claim_abandon_request(request_id: Any) -> RequestClaimResult:
+    _prune_abandon_claims()
+    return _claim_request(
+        request_id,
+        claim_dir=ABANDON_CLAIM_DIR,
+        claim_path=_abandon_claim_path(request_id),
+        event="control_request.abandon_claim_failed",
+    )
 
 
 def _clear_history_claim_path(request_id: Any) -> Path:
@@ -114,20 +196,11 @@ def _prune_clear_history_claims(max_age_s: float = 86400.0) -> None:
         pass
 
 
-def claim_clear_history_request(request_id: Any) -> bool:
-    if request_id is None:
-        return False
-
-    CLEAR_HISTORY_CLAIM_DIR.mkdir(parents=True, exist_ok=True)
+def claim_clear_history_request(request_id: Any) -> RequestClaimResult:
     _prune_clear_history_claims()
-    claim_path = _clear_history_claim_path(request_id)
-    payload = {"request_id": request_id, "claimed_at": time.time()}
-
-    try:
-        with claim_path.open("x", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False)
-        return True
-    except FileExistsError:
-        return False
-    except Exception:
-        return False
+    return _claim_request(
+        request_id,
+        claim_dir=CLEAR_HISTORY_CLAIM_DIR,
+        claim_path=_clear_history_claim_path(request_id),
+        event="control_request.clear_history_claim_failed",
+    )

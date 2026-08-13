@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 from collections.abc import Iterable
 from functools import lru_cache
+import logging
 import platform
 import time
 import unicodedata
@@ -16,6 +17,8 @@ import keyboard
 
 from src.infra.cosmic import console
 
+
+_LOGGER = logging.getLogger(__name__)
 
 EM_GETPASSWORDCHAR = 0x00D2
 _MAX_DIRECT_TEXT_CHARS = 50000
@@ -703,9 +706,14 @@ def _read_text_via_clipboard_copy(*, debug: bool = False) -> str | None:
 
 
 def _debug_log(debug: bool, message: str, *, style: str = "dim") -> None:
-    # Textbox context diagnostics are intentionally silenced to avoid noisy
-    # terminal and GUI output during normal typing flows.
-    return
+    if debug:
+        _LOGGER.debug(
+            message,
+            extra={
+                "diagnostic_event": "textbox.context_diagnostic",
+                "diagnostic_fields": {"style": style},
+            },
+        )
 
 
 def _format_hwnd(hwnd: int | None) -> str:

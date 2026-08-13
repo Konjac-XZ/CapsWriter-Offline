@@ -41,14 +41,14 @@ from src.provider.provider_config import provider_manager
 from src.tsf_ipc import get_tsf_speech_tip_bridge
 
 
-GUI_PROTOCOL_VERSION = 1
+GUI_PROTOCOL_VERSION = 2
 COMMAND_MARKER = "CW_COMMAND:"
 GUI_PROTOCOL_ENV = "CAPSWRITER_GUI_PROTOCOL"
 _LOGGER = logging.getLogger("capswriter.gui_api.service")
 
 
 def gui_protocol_enabled() -> bool:
-    return os.getenv(GUI_PROTOCOL_ENV, "").strip().casefold() in {"1", "true", "yes"}
+    return os.getenv(GUI_PROTOCOL_ENV, "").strip() == str(GUI_PROTOCOL_VERSION)
 
 
 def _model_snapshot() -> tuple[dict[str, object] | None, list[dict[str, object]]]:
@@ -107,6 +107,8 @@ def build_service_snapshot() -> dict[str, object]:
 
 
 async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
+    if command == "shutdown":
+        return {"accepted": True}
     if command == "get_snapshot":
         return await asyncio.to_thread(build_service_snapshot)
     if command == "get_log_level":
@@ -262,11 +264,13 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         from src.polish.llm_polish import clear_finalized_history
 
         cleared = await asyncio.to_thread(clear_finalized_history)
+        if cleared is None:
+            raise RuntimeError("清除最近上屏消息记录失败")
         return {"cleared": cleared}
     raise ValueError(f"unknown GUI command: {command}")
 
 
-async def run_gui_command_loop() -> None:
+async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> None:
     if not gui_protocol_enabled():
         return
     gui_event("protocol_hello", protocol_version=GUI_PROTOCOL_VERSION)
@@ -288,8 +292,10 @@ async def run_gui_command_loop() -> None:
     while True:
         line = await lines.get()
         if line is None:
-            return
-        line = line.strip()
+            raise RuntimeError("WinUI owner channel closed without graceful shutdown")
+        # Protocol v2 is UTF-8 without BOM. Tolerate a BOM on the first
+        # redirected stdin line so one malformed client write cannot hang.
+        line = line.lstrip("\ufeff").strip()
         if not line.startswith(COMMAND_MARKER):
             continue
         request_id: object = None
@@ -312,6 +318,11 @@ async def run_gui_command_loop() -> None:
                 ok=True,
                 result=result,
             )
+            if command == "shutdown":
+                if shutdown_event is None:
+                    return
+                shutdown_event.set()
+                await asyncio.Future()
         except Exception as exc:  # noqa: BLE001 - report command failures to the GUI
             gui_event(
                 "command_result",

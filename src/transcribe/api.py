@@ -1,7 +1,13 @@
 import io
-from typing import Any, Dict, Tuple
+from typing import Any
 
-from src.provider.domain import ResolvedModel, TranscriptionRequest
+from src.provider.domain import (
+    ResolvedModel,
+    RevisionSink,
+    TranscriptionRequest,
+    TranscriptionResult,
+)
+from src.infra.runtime_logging import bind_diagnostic_context
 from src.transcribe.contracts import RecognitionContext, RecognitionOptions
 from src.transcribe.context_builder import (
     build_recognition_context,
@@ -49,10 +55,11 @@ async def transcribe_audio(
     context: RecognitionContext | None = None,
     options: RecognitionOptions | None = None,
     resolved_model: ResolvedModel | None = None,
-) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    revision_sink: RevisionSink | None = None,
+) -> TranscriptionResult:
     """Provider-agnostic transcription entry point.
 
-    Returns (text, status_code, t_submit, t_complete, transport_info_dict)
+    Success, confirmed empty, failure, and cancellation are mutually exclusive.
     """
     # Normalize payload buffer: accept bytes/bytearray/memoryview or file-like with read/seek
     if isinstance(payload_buf, (bytes, bytearray, memoryview)):
@@ -76,12 +83,12 @@ async def transcribe_audio(
         model=resolved_model,
         context=resolved_context,
         options=resolved_options,
+        revision_sink=revision_sink,
     )
-    result = await provider.transcribe_request(request)
-    return (
-        result.text,
-        result.status_code,
-        result.time_submit,
-        result.time_complete,
-        dict(result.transport),
-    )
+    with bind_diagnostic_context(
+        task_id=task_id,
+        request_id=task_id,
+        provider_id=resolved_model.ref.provider_id,
+        model_id=resolved_model.ref.model_id,
+    ):
+        return await provider.transcribe_request(request)

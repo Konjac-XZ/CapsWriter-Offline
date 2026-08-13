@@ -117,6 +117,9 @@ class WindowsNamedPipeBroker:
         self._pending_lock = threading.Lock()
         self._event_handler: Callable[[Frame], None] | None = None
         self._client_event: asyncio.Event | None = None
+        self._lifecycle_future: asyncio.Future[None] | None = None
+        self._lifecycle_error: BaseException | None = None
+        self._lifecycle_notified = threading.Event()
 
     @property
     def client_count(self) -> int:
@@ -150,6 +153,9 @@ class WindowsNamedPipeBroker:
         if self._accept_thread is not None and self._accept_thread.is_alive():
             return True
         self._loop = loop or asyncio.get_running_loop()
+        self._lifecycle_future = self._loop.create_future()
+        self._lifecycle_error = None
+        self._lifecycle_notified.clear()
         self._client_event = asyncio.Event()
         if self.client_count:
             self._client_event.set()
@@ -165,6 +171,15 @@ class WindowsNamedPipeBroker:
         self._accept_thread.start()
         self._ready.wait(timeout=0.5)
         return self._ready.is_set() and self._startup_error is None
+
+    async def wait_for_lifecycle(self) -> None:
+        """Wait until the accept thread exits, then preserve its failure cause."""
+        future = self._lifecycle_future
+        if future is None:
+            raise RuntimeError("TSF named-pipe broker has not been started")
+        await asyncio.shield(future)
+        if self._lifecycle_error is not None:
+            raise self._lifecycle_error
 
     def set_event_handler(self, handler: Callable[[Frame], None] | None) -> None:
         """Receive unsolicited lifecycle events on the broker event loop."""
@@ -435,6 +450,23 @@ class WindowsNamedPipeBroker:
         return attributes, int(descriptor.value)
 
     def _accept_loop(self) -> None:
+        error: BaseException | None = None
+        try:
+            self._accept_loop_impl()
+        except BaseException as exc:
+            error = exc
+            self._startup_error = exc if isinstance(exc, Exception) else None
+            self._ready.set()
+        finally:
+            if error is None and not self._stop.is_set():
+                error = self._startup_error or RuntimeError(
+                    "TSF named-pipe accept thread exited unexpectedly"
+                )
+            if error is not None and not self._stop.is_set():
+                _LOGGER.error("TSF accept thread stopped", exc_info=error)
+            self._notify_lifecycle_exit(error)
+
+    def _accept_loop_impl(self) -> None:
         retry_delay = 0.1
         while not self._stop.is_set():
             try:
@@ -587,7 +619,12 @@ class WindowsNamedPipeBroker:
                         )
                     self._dispatch_event(frame)
         except Exception:
-            return
+            _LOGGER.exception(
+                "TIP client service failed pid=%d process=%s handle=%d",
+                client.process_id,
+                client.process_name or "unknown",
+                client.handle,
+            )
         finally:
             self._remove_client(client.handle)
             self._kernel32.CancelIoEx(client.handle, None)
@@ -596,6 +633,25 @@ class WindowsNamedPipeBroker:
             self._kernel32.CloseHandle(client.handle)
             self._kernel32.CloseHandle(client.outgoing_event)
             self._kernel32.CloseHandle(client.stop_event)
+
+    def _notify_lifecycle_exit(self, error: BaseException | None) -> None:
+        if self._lifecycle_notified.is_set():
+            return
+        self._lifecycle_notified.set()
+        self._lifecycle_error = error
+        loop = self._loop
+        future = self._lifecycle_future
+        if loop is None or future is None:
+            return
+        try:
+            loop.call_soon_threadsafe(self._complete_lifecycle_future, future)
+        except RuntimeError:
+            return
+
+    @staticmethod
+    def _complete_lifecycle_future(future: asyncio.Future[None]) -> None:
+        if not future.done():
+            future.set_result(None)
 
     def _resolve_ack(self, client_handle: int, frame: Frame) -> None:
         key = (frame.session_id, frame.revision, frame.acknowledged_operation)

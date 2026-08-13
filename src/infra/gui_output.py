@@ -1,48 +1,74 @@
+"""Strict CW_GUI protocol v2 writer.
+
+The frame discriminator is ``type``. Diagnostic machine identity remains
+``event``; this avoids the duplicate-JSON-key ambiguity in protocol v1.
+"""
+
+from __future__ import annotations
+
 import json
 import sys
+from typing import Any
 
 MARKER = "CW_GUI:"
+PROTOCOL_VERSION = 2
 
 
-def _emit_payload(payload: dict) -> None:
-    line = MARKER + json.dumps(payload, ensure_ascii=False)
-    print(line, flush=True)
+def _emit_payload(payload: dict[str, Any]) -> None:
+    if getattr(sys.stdout, "isatty", lambda: False)():
+        return
+    frame = {"protocol_version": PROTOCOL_VERSION, **payload}
+    line = MARKER + json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+    encoded = (line + "\n").encode("utf-8")
+    # The protocol is a UTF-8 byte protocol. Bypass a redirected TextIOWrapper
+    # that may still have inherited GBK from a non-UTF-8 Windows locale.
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(encoded)
+        buffer.flush()
+    else:
+        # StringIO and similar test/detached streams have no byte buffer.
+        sys.stdout.write(encoded.decode("utf-8"))
+        sys.stdout.flush()
 
 
-def gui_print(text: str, color: str | None = None) -> None:
-    """Emit a single-line JSON payload to stdout prefixed with a stable marker.
-
-    Only emit the marker when stdout is not a TTY (i.e. when the process is
-    being captured by a parent process such as the GUI). When running
-    interactively (TTY) this function is a no-op so terminal output remains
-    handled by rich.Console.print.
-    """
+def gui_event(frame_type: str, **payload: Any) -> None:
+    """Emit one explicit v2 frame; empty user-visible log entries are rejected."""
     try:
-        is_tty = getattr(sys.stdout, "isatty", lambda: False)()
-        if is_tty:
-            # Running in terminal: don't emit marker to avoid cluttering stdout
+        normalized_type = str(frame_type).strip()
+        if not normalized_type:
+            raise ValueError("GUI frame type cannot be empty")
+        if (
+            normalized_type == "log_event"
+            and not str(payload.get("message", "")).strip()
+        ):
             return
-        payload = {"text": str(text)}
-        if color:
-            payload["color"] = str(color)
-        # Ensure a single-line emission so stdout readers that splitlines work
-        _emit_payload(payload)
-    except Exception:
-        # Don't raise from a logging helper
+        _emit_payload({"type": normalized_type, **payload})
+    except Exception as exc:
         try:
-            print(str(text), flush=True)
+            stderr = sys.__stderr__
+            if stderr is None:
+                return
+            stderr.write(
+                f"CW_GUI fallback type={type(exc).__name__} message="
+                f"{str(exc).strip() or '<no message>'}\n"
+            )
         except Exception:
             pass
 
 
-def gui_event(event: str, **payload) -> None:
-    """Emit a GUI-only structured event when stdout is captured by the GUI."""
-    try:
-        is_tty = getattr(sys.stdout, "isatty", lambda: False)()
-        if is_tty:
-            return
-        event_payload = {"event": str(event)}
-        event_payload.update(payload)
-        _emit_payload(event_payload)
-    except Exception:
-        pass
+def gui_log_event(
+    level: str,
+    event: str,
+    message: str,
+    event_id: str,
+    **fields: Any,
+) -> None:
+    gui_event(
+        "log_event",
+        level=str(level).upper(),
+        event=str(event),
+        message=str(message),
+        event_id=str(event_id),
+        fields=fields,
+    )

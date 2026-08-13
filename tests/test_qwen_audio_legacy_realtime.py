@@ -10,7 +10,7 @@ from src.transcribe.qwen_audio_legacy import settings
 from src.transcribe.qwen_audio_legacy import (
     qwen_audio_legacy_transcribe_sdk as realtime,
 )
-from src.infra.cosmic import Cosmic
+from src.provider.domain import FailureCode, TranscriptionOutcome
 from src.transcribe.providers import QwenAudioLegacyProvider, make_provider
 
 
@@ -126,20 +126,24 @@ def test_extract_text_combines_finalized_prefix_and_revisable_stash():
     assert realtime._extract_text_fragment(message) == "这是已经稳定的暂存为本"
 
 
-def test_realtime_delta_is_marked_as_full_text_revision(monkeypatch):
+def test_realtime_delta_is_marked_as_full_text_revision():
     async def run_case():
-        queue = asyncio.Queue()
-        monkeypatch.setattr(Cosmic, "queue_out", queue, raising=False)
-        session = realtime.QwenAudioLegacyRealtimeSession("task", 1.0)
+        revisions = []
+
+        async def revision_sink(revision):
+            revisions.append(revision)
+
+        session = realtime.QwenAudioLegacyRealtimeSession(
+            "task", 1.0, revision_sink=revision_sink
+        )
 
         await session._emit_delta("累计全文")
-        return await queue.get()
+        return revisions[0]
 
     message = asyncio.run(run_case())
 
-    assert message["text"] == "累计全文"
-    assert message["is_transcript_delta"] is True
-    assert message["transcript_revision_mode"] == "full_text"
+    assert message.text == "累计全文"
+    assert message.stability.value == "revisable"
 
 
 def _configure_sdk_realtime(monkeypatch):
@@ -272,26 +276,27 @@ def test_official_sdk_streams_pcm_and_merges_cross_thread_revisions(monkeypatch)
         )
 
     async def run_case():
-        Cosmic.queue_out = asyncio.Queue()
+        revisions = []
+
+        async def revision_sink(revision):
+            revisions.append(revision.text)
+
         main_thread_id = threading.get_ident()
         session = realtime.QwenAudioLegacyRealtimeSession(
             "task",
             1.0,
             conversation_factory=FakeOmniConversation,
+            revision_sink=revision_sink,
         )
         await session.start()
         conversation = FakeOmniConversation.instances[0]
         conversation.end_hook = end_hook
         await session.send_audio(np.full((4800, 2), 0.25, dtype=np.float32))
         result = await session.finish()
-        deltas = []
-        while not Cosmic.queue_out.empty():
-            deltas.append((await Cosmic.queue_out.get())["text"])
-        return result, deltas, main_thread_id
+        return result, revisions, main_thread_id
 
     result, deltas, main_thread_id = asyncio.run(run_case())
 
-    text, status, _submit, _complete, meta = result
     conversation = FakeOmniConversation.instances[0]
     assert len(base64.b64decode(conversation.frames[0])) == 3200
     assert conversation.committed is True
@@ -299,12 +304,12 @@ def test_official_sdk_streams_pcm_and_merges_cross_thread_revisions(monkeypatch)
     assert conversation.closed is True
     assert callback_thread_ids[0] != main_thread_id
     assert deltas == ["Hello wor", "Hello world"]
-    assert text == "Hello world"
-    assert status == 200
-    assert meta["via"] == "qwen-audio-legacy-sdk-omni-realtime"
-    assert meta["session_id"] == "sid"
-    assert meta["response_id"] == "rid"
-    assert meta["first_text_delay_ms"] == 35
+    assert result.text == "Hello world"
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.transport["via"] == "qwen-audio-legacy-sdk-omni-realtime"
+    assert result.transport["session_id"] == "sid"
+    assert result.transport["response_id"] == "rid"
+    assert result.transport["first_text_delay_ms"] == 35
 
 
 def test_official_sdk_empty_result_uses_http_fallback_status(monkeypatch):
@@ -321,10 +326,54 @@ def test_official_sdk_empty_result_uses_http_fallback_status(monkeypatch):
         await session.start()
         return await session.finish()
 
-    text, status, *_ = asyncio.run(run_case())
+    result = asyncio.run(run_case())
 
-    assert text == ""
-    assert status == 204
+    assert result.text == ""
+    assert result.outcome is TranscriptionOutcome.EMPTY
+
+
+def test_partial_followed_by_error_is_failure_not_success(monkeypatch):
+    _configure_sdk_realtime(monkeypatch)
+    FakeOmniConversation.instances.clear()
+    monkeypatch.setattr(settings, "should_emit_realtime_deltas", lambda: True)
+
+    def end_hook(callback):
+        callback.on_event(
+            {
+                "type": "conversation.item.input_audio_transcription.delta",
+                "text": "partial",
+            }
+        )
+        callback.on_event(
+            {
+                "type": "error",
+                "error": {"code": "UpstreamFailed", "message": "failed"},
+            }
+        )
+
+    async def run_case():
+        revisions = []
+
+        async def revision_sink(revision):
+            revisions.append(revision.text)
+
+        session = realtime.QwenAudioLegacyRealtimeSession(
+            "task",
+            1.0,
+            conversation_factory=FakeOmniConversation,
+            revision_sink=revision_sink,
+        )
+        await session.start()
+        FakeOmniConversation.instances[0].end_hook = end_hook
+        return await session.finish(), revisions
+
+    result, revisions = asyncio.run(run_case())
+
+    assert revisions == ["partial"]
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.code is FailureCode.PROVIDER_ERROR
 
 
 def test_official_sdk_session_error_aborts_start_for_http_fallback(monkeypatch):

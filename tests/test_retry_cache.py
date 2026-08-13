@@ -18,16 +18,50 @@ class RetryCacheTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             claim_dir = Path(temp_dir) / "claims"
             with mock.patch.object(retry_cache, "RETRY_CLAIM_DIR", claim_dir):
-                self.assertTrue(retry_cache.claim_retry_request(123))
-                self.assertFalse(retry_cache.claim_retry_request(123))
-                self.assertTrue(retry_cache.claim_retry_request(456))
+                self.assertEqual(
+                    retry_cache.claim_retry_request(123).state,
+                    retry_cache.RetryClaimState.CLAIMED,
+                )
+                self.assertEqual(
+                    retry_cache.claim_retry_request(123).state,
+                    retry_cache.RetryClaimState.ALREADY_CLAIMED,
+                )
+                self.assertEqual(
+                    retry_cache.claim_retry_request(456).state,
+                    retry_cache.RetryClaimState.CLAIMED,
+                )
 
     def test_claim_retry_request_rejects_empty_request_id(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             claim_dir = Path(temp_dir) / "claims"
             with mock.patch.object(retry_cache, "RETRY_CLAIM_DIR", claim_dir):
-                self.assertFalse(retry_cache.claim_retry_request(None))
+                self.assertEqual(
+                    retry_cache.claim_retry_request(None).state,
+                    retry_cache.RetryClaimState.INVALID,
+                )
                 self.assertFalse(claim_dir.exists())
+
+    def test_retry_request_read_distinguishes_absent_from_invalid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            request_path = Path(temp_dir) / "request.json"
+            with mock.patch.object(retry_cache, "RETRY_REQUEST_PATH", request_path):
+                self.assertEqual(
+                    retry_cache.read_retry_request().state,
+                    retry_cache.RetryRequestReadState.ABSENT,
+                )
+                request_path.write_text("not-json", encoding="utf-8")
+                result = retry_cache.read_retry_request()
+                self.assertEqual(result.state, retry_cache.RetryRequestReadState.ERROR)
+                self.assertIsNotNone(result.event_id)
+
+    def test_retry_claim_reports_io_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            claim_dir = Path(temp_dir) / "not-a-directory"
+            claim_dir.write_text("occupied", encoding="utf-8")
+            with mock.patch.object(retry_cache, "RETRY_CLAIM_DIR", claim_dir):
+                result = retry_cache.claim_retry_request(123)
+            self.assertEqual(result.state, retry_cache.RetryClaimState.ERROR)
+            self.assertIsNotNone(result.event_id)
 
     def test_cache_recording_for_retry_replaces_previous_audio(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -188,9 +222,18 @@ class ControlRequestsTest(unittest.TestCase):
             with mock.patch.object(
                 control_requests, "CLEAR_HISTORY_CLAIM_DIR", claim_dir
             ):
-                self.assertTrue(control_requests.claim_clear_history_request(123))
-                self.assertFalse(control_requests.claim_clear_history_request(123))
-                self.assertTrue(control_requests.claim_clear_history_request(456))
+                self.assertEqual(
+                    control_requests.claim_clear_history_request(123).state,
+                    control_requests.RequestClaimState.CLAIMED,
+                )
+                self.assertEqual(
+                    control_requests.claim_clear_history_request(123).state,
+                    control_requests.RequestClaimState.ALREADY_CLAIMED,
+                )
+                self.assertEqual(
+                    control_requests.claim_clear_history_request(456).state,
+                    control_requests.RequestClaimState.CLAIMED,
+                )
 
     def test_claim_clear_history_request_rejects_empty_request_id(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -198,8 +241,26 @@ class ControlRequestsTest(unittest.TestCase):
             with mock.patch.object(
                 control_requests, "CLEAR_HISTORY_CLAIM_DIR", claim_dir
             ):
-                self.assertFalse(control_requests.claim_clear_history_request(None))
+                self.assertEqual(
+                    control_requests.claim_clear_history_request(None).state,
+                    control_requests.RequestClaimState.INVALID,
+                )
                 self.assertFalse(claim_dir.exists())
+
+    def test_control_request_read_distinguishes_absent_from_invalid_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            request_path = Path(temp_dir) / "clear.json"
+            with mock.patch.object(
+                control_requests, "CLEAR_HISTORY_REQUEST_PATH", request_path
+            ):
+                self.assertEqual(
+                    control_requests.read_clear_history_request().state,
+                    control_requests.RequestReadState.ABSENT,
+                )
+                request_path.write_text("[]", encoding="utf-8")
+                result = control_requests.read_clear_history_request()
+                self.assertEqual(result.state, control_requests.RequestReadState.ERROR)
+                self.assertIsNotNone(result.event_id)
 
 
 if __name__ == "__main__":

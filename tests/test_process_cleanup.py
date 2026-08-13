@@ -128,6 +128,28 @@ class ProcessCleanupTest(unittest.TestCase):
             )
         self.assertEqual(family, {1, 200, 201})
 
+    def test_termination_failure_is_not_reported_as_no_target(self) -> None:
+        processes: list[process_cleanup.ProcessInfo] = [
+            {"pid": 10, "parent_pid": 1, "name": "python.exe", "command_line": "old"}
+        ]
+
+        class FailedProcess:
+            returncode = 5
+
+        with (
+            patch.object(
+                process_cleanup.subprocess, "run", return_value=FailedProcess()
+            ),
+            patch.object(
+                process_cleanup, "current_process_family", lambda _processes=None: set()
+            ),
+        ):
+            with self.assertRaises(process_cleanup.ProcessTerminationError) as raised:
+                process_cleanup.terminate_process_matches(processes)
+
+        self.assertEqual(raised.exception.failed_pids, (10,))
+        self.assertEqual(raised.exception.terminated_pids, ())
+
     def test_matches_gui_script_by_repo_root_and_basename(self) -> None:
         script_path = Path(r"D:\GitHub\CapsWriter-Offline\start_client_gui.py")
         root_text = process_cleanup._norm_text(str(script_path.resolve().parent))

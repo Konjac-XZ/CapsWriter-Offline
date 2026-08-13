@@ -3,20 +3,33 @@
 import atexit
 import base64
 import io
+import logging
 import random
 import time
-from typing import Any, Dict, Mapping, Tuple
+from dataclasses import replace
+from typing import Any, Dict, Mapping
 
 import httpx
 
 from src.infra.cosmic import console
+from src.infra.runtime_logging import log_exception
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
 from src.transcribe.qwen_audio_legacy import settings
 from src.transcribe.qwen_audio_legacy.response_parser import (
     extract_transcript,
     payload_preview,
     sdk_response_preview,
 )
-from src.transcribe.qwen_audio_legacy.sdk_transport import send_with_sdk
+from src.transcribe.qwen_audio_legacy.sdk_transport import (
+    TransportAttempt,
+    send_with_sdk,
+)
 from src.transcribe.qwen_audio_legacy.settings import (
     build_headers,
     build_limits,
@@ -38,6 +51,7 @@ from src.transcribe.qwen_audio_legacy.settings import (
 _HTTP_CLIENT: httpx.AsyncClient | None = None
 _HTTP2_ENABLED: bool = False
 _REQUEST_SEQ: int = 0
+_LOGGER = logging.getLogger("capswriter.transcribe.qwen_audio_legacy.http")
 
 # Backward-compatible aliases for existing ad hoc imports/tests.
 get_api_base = settings.get_api_base
@@ -194,7 +208,7 @@ def _atexit_close_client() -> None:
         pass
 
 
-def _decode_audio_payload(payload_buf: io.BytesIO) -> Tuple[str, Dict[str, Any]]:
+def _decode_audio_payload(payload_buf: io.BytesIO) -> tuple[str, dict[str, Any]]:
     try:
         payload_buf.seek(0)
     except Exception:
@@ -219,7 +233,7 @@ async def _send_once(
     request_id: str,
     attempt: int,
     projection: Mapping[str, Any] | None = None,
-) -> Tuple[str, int, float, Dict[str, Any], str | None]:
+) -> TransportAttempt:
     encoded_audio, _ = _decode_audio_payload(payload_buf)
     audio_format = guess_audio_format(payload_mime)
     request_body = build_request_body(encoded_audio, audio_format, projection)
@@ -273,12 +287,14 @@ async def _send_once(
                 payload_data = response.text
             transcript, meta = extract_transcript(payload_data)
             meta["qwen_audio_legacy_endpoint"] = endpoint
-            return transcript, response.status_code, t_complete, meta, None
-    return (
+            return TransportAttempt(
+                transcript, response.status_code, t_complete, meta, None
+            )
+    return TransportAttempt(
         "",
         last_status,
         t_complete,
-        {"qwen_audio_legacy_error": last_error},
+        {},
         last_error,
     )
 
@@ -287,7 +303,7 @@ async def _send_with_sdk(
     payload_buf: io.BytesIO,
     payload_mime: str,
     projection: Mapping[str, Any] | None = None,
-) -> Tuple[str, int, float, Dict[str, Any], str | None]:
+) -> TransportAttempt:
     return await send_with_sdk(payload_buf, payload_mime, projection)
 
 
@@ -301,7 +317,7 @@ async def transcribe_with_retries(
     base_delay: float,
     *,
     projection: Mapping[str, Any] | None = None,
-) -> Tuple[str, int, float, float, Dict[str, Any]]:
+) -> TranscriptionResult:
     from httpx import (
         ConnectError,
         ConnectTimeout,
@@ -315,9 +331,24 @@ async def transcribe_with_retries(
     t_submit = time.time()
     t_complete = t_submit
     transport_meta: Dict[str, Any] = {"http2": _HTTP2_ENABLED}
+    last_error: str | None = None
+    last_exception: Exception | None = None
+
+    if not get_api_key():
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.CONFIGURATION,
+                FailureCode.MISSING_CREDENTIAL,
+                "Qwen Audio Legacy API key 未配置",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, t_submit),
+            transport=transport_meta,
+        )
 
     prefer_sdk = use_sdk()
-    for attempt in range(max_retries):
+    for attempt in range(max(1, max_retries)):
+        last_exception = None
         if attempt > 0:
             try:
                 await close_http_client(reason=f"retry:{attempt}")
@@ -335,13 +366,9 @@ async def transcribe_with_retries(
                     attempt=attempt + 1,
                     detail=f"task_id={task_id} mime={payload_mime}",
                 )
-                (
-                    text_result,
-                    status_code,
-                    t_complete,
-                    meta,
-                    err_text,
-                ) = await send_with_sdk(payload_buf, payload_mime, projection)
+                attempt_result = await send_with_sdk(
+                    payload_buf, payload_mime, projection
+                )
             else:
                 client = await get_http_client()
                 close_after_request = not should_reuse_http_client()
@@ -352,7 +379,7 @@ async def transcribe_with_retries(
                     attempt=attempt + 1,
                     detail=f"task_id={task_id} mime={payload_mime}",
                 )
-                text_result, status_code, t_complete, meta, err_text = await _send_once(
+                attempt_result = await _send_once(
                     client,
                     payload_buf,
                     payload_mime,
@@ -360,7 +387,13 @@ async def transcribe_with_retries(
                     attempt + 1,
                     projection,
                 )
+            text_result = attempt_result.text
+            status_code = attempt_result.status
+            t_complete = attempt_result.completed_at
+            meta = attempt_result.metadata
+            err_text = attempt_result.error
             transport_meta = {"http2": _HTTP2_ENABLED, **meta}
+            last_error = err_text
             if err_text and _should_retry(status_code):
                 if (
                     prefer_sdk
@@ -378,13 +411,7 @@ async def transcribe_with_retries(
                     )
                     client = await get_http_client()
                     close_after_request = not should_reuse_http_client()
-                    (
-                        text_result,
-                        status_code,
-                        t_complete,
-                        meta,
-                        err_text,
-                    ) = await _send_once(
+                    attempt_result = await _send_once(
                         client,
                         payload_buf,
                         payload_mime,
@@ -392,9 +419,15 @@ async def transcribe_with_retries(
                         attempt + 1,
                         projection,
                     )
+                    text_result = attempt_result.text
+                    status_code = attempt_result.status
+                    t_complete = attempt_result.completed_at
+                    meta = attempt_result.metadata
+                    err_text = attempt_result.error
                     meta["qwen_audio_legacy_sdk_import_error"] = import_error
                     meta["qwen_audio_legacy_sdk_fallback"] = "http"
                     transport_meta = {"http2": _HTTP2_ENABLED, **meta}
+                    last_error = err_text
                 if err_text and _should_retry(status_code):
                     raise HTTPError(err_text)
             success_detail = f"text_len={len(text_result)}"
@@ -445,6 +478,7 @@ async def transcribe_with_retries(
             OSError,
         ) as exc:
             t_complete = time.time()
+            last_exception = exc
             _log_request_event(
                 request_id,
                 "exception",
@@ -471,7 +505,7 @@ async def transcribe_with_retries(
                     await client.aclose()
                 except Exception:
                     pass
-        if attempt + 1 >= max_retries:
+        if attempt + 1 >= max(1, max_retries):
             try:
                 console.print(
                     "qwen-audio-legacy reached max retry count",
@@ -496,7 +530,113 @@ async def transcribe_with_retries(
             )
         except Exception:
             pass
-    return text_result, status_code, t_submit, t_complete, transport_meta
+    timing = TranscriptionTiming(time_start, t_submit, t_complete)
+    if text_result:
+        return TranscriptionResult.success(
+            text_result,
+            timing,
+            transport=transport_meta,
+        )
+    if last_exception is not None:
+        event_id = log_exception(
+            _LOGGER,
+            "ERROR",
+            "transcription.request_failed",
+            "Qwen Audio Legacy transcription request failed",
+            last_exception,
+            provider_id="qwen-audio-legacy",
+        )
+        failure = replace(
+            _failure_from_exception(last_exception, status_code),
+            event_id=event_id,
+        )
+    elif 200 <= status_code < 300 and last_error is None:
+        failure = TranscriptionFailure.create(
+            FailureCategory.RESPONSE,
+            FailureCode.RESPONSE_PARSE_ERROR,
+            "Qwen Audio Legacy 返回了无法解析的识别结果",
+            retryable=False,
+            http_status=status_code,
+        )
+    else:
+        failure = _failure_from_status(status_code)
+    return TranscriptionResult.failure(failure, timing, transport=transport_meta)
+
+
+def _failure_from_exception(exc: Exception, status: int) -> TranscriptionFailure:
+    if isinstance(exc, (httpx.ReadTimeout, httpx.ConnectTimeout)):
+        category, code, retryable = (
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            True,
+        )
+    elif isinstance(exc, (httpx.ConnectError, OSError)):
+        category, code, retryable = (
+            FailureCategory.CONNECTION,
+            FailureCode.CONNECT_FAILED,
+            True,
+        )
+    elif isinstance(exc, httpx.RemoteProtocolError):
+        category, code, retryable = (
+            FailureCategory.PROTOCOL,
+            FailureCode.PROTOCOL_ERROR,
+            True,
+        )
+    else:
+        return _failure_from_status(status)
+    return TranscriptionFailure.create(
+        category,
+        code,
+        "Qwen Audio Legacy 转录服务连接失败",
+        retryable=retryable,
+        http_status=status or None,
+    )
+
+
+def _failure_from_status(status: int) -> TranscriptionFailure:
+    if status == 401:
+        category, code, retryable = (
+            FailureCategory.AUTHENTICATION,
+            FailureCode.AUTHENTICATION_FAILED,
+            False,
+        )
+    elif status == 403:
+        category, code, retryable = (
+            FailureCategory.AUTHORIZATION,
+            FailureCode.PERMISSION_DENIED,
+            False,
+        )
+    elif status == 408:
+        category, code, retryable = (
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            True,
+        )
+    elif status == 429:
+        category, code, retryable = (
+            FailureCategory.RATE_LIMIT,
+            FailureCode.RATE_LIMITED,
+            True,
+        )
+    elif status >= 500 or status == 0:
+        category, code, retryable = (
+            FailureCategory.HTTP,
+            FailureCode.UPSTREAM_UNAVAILABLE,
+            True,
+        )
+    else:
+        category, code, retryable = (
+            FailureCategory.HTTP,
+            FailureCode.HTTP_ERROR,
+            False,
+        )
+    return TranscriptionFailure.create(
+        category,
+        code,
+        "Qwen Audio Legacy 转录服务请求失败",
+        retryable=retryable,
+        http_status=status or None,
+    )
 
 
 def http2_enabled() -> bool:

@@ -32,7 +32,7 @@ def test_play_completion_sound_uses_native_async_wav(monkeypatch, tmp_path):
 
 def test_native_gui_feedback_emits_cue_without_starting_player(monkeypatch):
     events = []
-    monkeypatch.setenv("CAPSWRITER_GUI_PROTOCOL", "1")
+    monkeypatch.setenv("CAPSWRITER_GUI_PROTOCOL", "2")
     monkeypatch.setattr(
         "src.infra.gui_output.gui_event",
         lambda event, **payload: events.append((event, payload)),

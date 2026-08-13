@@ -4,9 +4,10 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Dict, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -14,7 +15,16 @@ import numpy as np
 import websockets
 from websockets.typing import Subprotocol
 
-from src.infra.cosmic import Cosmic, console
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_int as ps_get_int,
@@ -32,10 +42,17 @@ _SAMPLE_RATE = 24_000
 _MAX_AUDIO_FRAME_BYTES = 64 * 1024
 _STREAM_START = "transcription-stream.start"
 _AUDIO_DONE = "transcription-stream.audio-done"
+_LOGGER = logging.getLogger(__name__)
 
 
 class VercelAIGatewayProtocolError(RuntimeError):
     pass
+
+
+class VercelAIGatewayProviderError(RuntimeError):
+    def __init__(self, provider_code: str | None = None) -> None:
+        super().__init__("Vercel AI Gateway reported a transcription error")
+        self.provider_code = provider_code
 
 
 def get_api_key() -> str:
@@ -174,19 +191,65 @@ async def transcribe_with_retries(
     max_retries: int,
     base_delay: float,
     extensions: PreparedRequestExtensions | None = None,
-) -> Tuple[str, int, float, float, Dict[str, Any]]:
-    del time_start, record_stop
-    model = get_model()
-    url = build_transcription_url(get_base_url())
-    body = build_file_request_body(payload_buf.getvalue(), payload_mime, extensions)
-    submitted = time.time()
-    completed = submitted
+) -> TranscriptionResult:
+    del record_stop
+    submitted: float | None = None
     status = 0
-    error_text = ""
     http2 = ps_get_bool("http2", default=True)
     timeout = max(1, min(120, ps_get_int("timeout_seconds", default=30) or 30))
+    attempts = 0
+    last_failure: TranscriptionFailure | None = None
+    try:
+        get_api_key()
+    except RuntimeError:
+        completed = time.time()
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.CONFIGURATION,
+                FailureCode.MISSING_CREDENTIAL,
+                "Vercel AI Gateway API 密钥未配置",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, completed),
+            transport=_file_metadata(get_model(), http2, status, attempts),
+        )
+    try:
+        model = get_model()
+        url = build_transcription_url(get_base_url())
+        audio = payload_buf.getvalue()
+        if not audio:
+            completed = time.time()
+            return TranscriptionResult.failure(
+                TranscriptionFailure.create(
+                    FailureCategory.INPUT,
+                    FailureCode.INVALID_INPUT,
+                    "没有可转录的音频数据",
+                    retryable=False,
+                ),
+                TranscriptionTiming(time_start, None, completed),
+                transport=_file_metadata(model, http2, status, attempts),
+            )
+        body = build_file_request_body(audio, payload_mime, extensions)
+    except Exception as exc:
+        completed = time.time()
+        _LOGGER.error(
+            "Vercel AI Gateway request preparation failed exception_type=%s",
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.INTERNAL,
+                FailureCode.INTERNAL_ERROR,
+                "Vercel AI Gateway 转录请求准备失败",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, completed),
+            transport=_file_metadata(get_model(), http2, status, attempts),
+        )
 
     for attempt in range(max(1, max_retries)):
+        attempts = attempt + 1
         try:
             submitted = time.time()
             async with httpx.AsyncClient(http2=http2, timeout=timeout) as client:
@@ -198,51 +261,201 @@ async def transcribe_with_retries(
             completed = time.time()
             status = response.status_code
             if status >= 400:
-                error_text = response.text
-                if status in {408, 429} or status >= 500:
-                    raise httpx.HTTPStatusError(
-                        "Vercel AI Gateway transcription request failed",
-                        request=response.request,
-                        response=response,
-                    )
-                console.print(
-                    f"Vercel AI Gateway 响应错误：{status} {response.text}",
-                    style="bright_red",
+                last_failure = _failure_for_status(status)
+                if last_failure.retryable and attempt + 1 < max(1, max_retries):
+                    await asyncio.sleep(base_delay * (2**attempt))
+                    continue
+                return TranscriptionResult.failure(
+                    last_failure,
+                    TranscriptionTiming(time_start, submitted, completed),
+                    transport=_file_metadata(model, http2, status, attempts),
                 )
-                break
-            data = response.json()
+            try:
+                data = response.json()
+            except (TypeError, ValueError):
+                return TranscriptionResult.failure(
+                    TranscriptionFailure.create(
+                        FailureCategory.RESPONSE,
+                        FailureCode.RESPONSE_PARSE_ERROR,
+                        "Vercel AI Gateway 返回了无法解析的响应",
+                        retryable=False,
+                        http_status=status,
+                    ),
+                    TranscriptionTiming(time_start, submitted, completed),
+                    transport=_file_metadata(model, http2, status, attempts),
+                )
             text = data.get("text") if isinstance(data, Mapping) else None
-            return (
-                text if isinstance(text, str) else "",
-                status,
-                submitted,
-                completed,
-                {
-                    "provider": "vercel-ai-gateway",
-                    "via": "ai-sdk-v4-transcription-model",
-                    "model": model,
-                    "http2": http2,
-                },
+            if not isinstance(text, str):
+                return TranscriptionResult.failure(
+                    TranscriptionFailure.create(
+                        FailureCategory.RESPONSE,
+                        FailureCode.RESPONSE_PARSE_ERROR,
+                        "Vercel AI Gateway 响应缺少转录结果",
+                        retryable=False,
+                        http_status=status,
+                    ),
+                    TranscriptionTiming(time_start, submitted, completed),
+                    transport=_file_metadata(model, http2, status, attempts),
+                )
+            return TranscriptionResult.success(
+                text,
+                TranscriptionTiming(time_start, submitted, completed),
+                transport=_file_metadata(model, http2, status, attempts),
             )
-        except (httpx.HTTPError, OSError, ValueError) as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             completed = time.time()
-            error_text = error_text or f"{exc.__class__.__name__}: {exc}"
-            if attempt + 1 < max(1, max_retries):
+            last_failure = _failure_for_exception(exc)
+            log = (
+                _LOGGER.debug
+                if last_failure.retryable and attempt + 1 < max(1, max_retries)
+                else _LOGGER.error
+            )
+            log(
+                "Vercel AI Gateway request attempt failed attempt=%d/%d exception_type=%s",
+                attempts,
+                max(1, max_retries),
+                type(exc).__name__,
+                exc_info=True,
+            )
+            if last_failure.retryable and attempt + 1 < max(1, max_retries):
                 await asyncio.sleep(base_delay * (2**attempt))
+                continue
+            return TranscriptionResult.failure(
+                last_failure,
+                TranscriptionTiming(time_start, submitted, completed),
+                transport=_file_metadata(model, http2, status, attempts),
+            )
 
-    return (
-        "",
-        status or 502,
-        submitted,
-        completed,
-        {
-            "provider": "vercel-ai-gateway",
-            "via": "ai-sdk-v4-transcription-model",
-            "model": model,
-            "http2": http2,
-            "error": error_text,
-            "task_id": task_id,
-        },
+    completed = time.time()
+    return TranscriptionResult.failure(
+        last_failure
+        or TranscriptionFailure.create(
+            FailureCategory.INTERNAL,
+            FailureCode.INTERNAL_ERROR,
+            "Vercel AI Gateway 转录处理失败",
+            retryable=False,
+        ),
+        TranscriptionTiming(time_start, submitted, completed),
+        transport=_file_metadata(model, http2, status, attempts),
+    )
+
+
+def _file_metadata(
+    model: str, http2: bool, status: int, attempts: int
+) -> dict[str, Any]:
+    return {
+        "provider": "vercel-ai-gateway",
+        "via": "ai-sdk-v4-transcription-model",
+        "model": model,
+        "http2": http2,
+        "http_status": status or None,
+        "attempt_count": attempts,
+    }
+
+
+def _failure_for_status(status: int) -> TranscriptionFailure:
+    if status == 401:
+        category, code, message, retryable = (
+            FailureCategory.AUTHENTICATION,
+            FailureCode.AUTHENTICATION_FAILED,
+            "Vercel AI Gateway 身份验证失败",
+            False,
+        )
+    elif status == 403:
+        category, code, message, retryable = (
+            FailureCategory.AUTHORIZATION,
+            FailureCode.PERMISSION_DENIED,
+            "Vercel AI Gateway 没有访问权限",
+            False,
+        )
+    elif status == 408:
+        category, code, message, retryable = (
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            "Vercel AI Gateway 请求超时",
+            True,
+        )
+    elif status == 429:
+        category, code, message, retryable = (
+            FailureCategory.RATE_LIMIT,
+            FailureCode.RATE_LIMITED,
+            "Vercel AI Gateway 请求过于频繁",
+            True,
+        )
+    elif status >= 500:
+        category, code, message, retryable = (
+            FailureCategory.HTTP,
+            FailureCode.UPSTREAM_UNAVAILABLE,
+            "Vercel AI Gateway 服务暂时不可用",
+            True,
+        )
+    else:
+        category, code, message, retryable = (
+            FailureCategory.HTTP,
+            FailureCode.HTTP_ERROR,
+            "Vercel AI Gateway 请求失败",
+            False,
+        )
+    return TranscriptionFailure.create(
+        category,
+        code,
+        message,
+        retryable=retryable,
+        http_status=status,
+    )
+
+
+def _failure_for_exception(exc: BaseException) -> TranscriptionFailure:
+    if isinstance(exc, VercelAIGatewayProviderError):
+        return TranscriptionFailure.create(
+            FailureCategory.PROVIDER,
+            FailureCode.PROVIDER_ERROR,
+            "Vercel AI Gateway 转录失败",
+            retryable=False,
+            provider_code=exc.provider_code,
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        category, code, message, retryable = (
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            "Vercel AI Gateway 请求超时",
+            True,
+        )
+    elif isinstance(exc, (httpx.ConnectError, httpx.NetworkError, OSError)):
+        category, code, message, retryable = (
+            FailureCategory.CONNECTION,
+            FailureCode.CONNECT_FAILED,
+            "无法连接 Vercel AI Gateway",
+            True,
+        )
+    elif isinstance(exc, (httpx.ProtocolError, VercelAIGatewayProtocolError)):
+        category, code, message, retryable = (
+            FailureCategory.PROTOCOL,
+            FailureCode.PROTOCOL_ERROR,
+            "Vercel AI Gateway 通信协议错误",
+            True,
+        )
+    elif isinstance(exc, RuntimeError) and "AI_GATEWAY_API_KEY" in str(exc):
+        category, code, message, retryable = (
+            FailureCategory.CONFIGURATION,
+            FailureCode.MISSING_CREDENTIAL,
+            "Vercel AI Gateway API 密钥未配置",
+            False,
+        )
+    else:
+        category, code, message, retryable = (
+            FailureCategory.INTERNAL,
+            FailureCode.INTERNAL_ERROR,
+            "Vercel AI Gateway 转录处理失败",
+            False,
+        )
+    return TranscriptionFailure.create(
+        category,
+        code,
+        message,
+        retryable=retryable,
     )
 
 
@@ -250,11 +463,12 @@ def _json_message(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
-def _error_detail(part: Mapping[str, Any]) -> str:
+def _stream_error_code(part: Mapping[str, Any]) -> str | None:
     error = part.get("error")
     if isinstance(error, Mapping):
-        return str(error.get("message") or error.get("type") or error)
-    return str(error or "Vercel AI Gateway transcription stream error")
+        value = error.get("code") or error.get("type")
+        return str(value) if value is not None else None
+    return None
 
 
 class VercelAIStreamingSession(StreamingTranscriptionSession):
@@ -264,6 +478,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
         time_start: float,
         *,
         extensions: PreparedRequestExtensions | None = None,
+        revision_sink: RevisionSink | None = None,
     ) -> None:
         self.task_id = task_id
         self.time_start = time_start
@@ -271,6 +486,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
         self.t_submit = 0.0
         self.t_complete = 0.0
         self._extensions = extensions
+        self._revision_sink = revision_sink
         self._connection: Any = None
         self._websocket: Any = None
         self._receiver: asyncio.Task[str] | None = None
@@ -296,6 +512,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
             request.task_id,
             request.time_start,
             extensions=request.extensions,
+            revision_sink=request.revision_sink,
         )
 
     async def start(self) -> None:
@@ -381,18 +598,20 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
             self._event_types = self._event_types[-80:]
 
         if part_type == "error":
-            self._error = _error_detail(part)
-            raise VercelAIGatewayProtocolError(self._error)
+            self._error = "Vercel AI Gateway reported a transcription error"
+            raise VercelAIGatewayProviderError(_stream_error_code(part))
         if part_type == "transcript-delta":
             delta = part.get("delta")
             if isinstance(delta, str) and delta:
                 self._current_text += delta
-                await self._emit_delta(self._current_text)
+                await self._emit_revision(
+                    self._current_text, RevisionStability.APPEND_ONLY
+                )
         elif part_type == "transcript-partial":
             text = part.get("text")
             if isinstance(text, str) and text:
                 self._current_text = text
-                await self._emit_delta(text)
+                await self._emit_revision(text, RevisionStability.REVISABLE)
         elif part_type == "transcript-final":
             text = part.get("text")
             if isinstance(text, str) and text:
@@ -403,35 +622,28 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
             return True
         return False
 
-    async def _emit_delta(self, text: str) -> None:
-        if not text or not ps_get_bool("realtime_emit_deltas", default=True):
+    async def _emit_revision(self, text: str, stability: RevisionStability) -> None:
+        if (
+            not text.strip()
+            or self._revision_sink is None
+            or not ps_get_bool("realtime_emit_deltas", default=True)
+        ):
             return
-        await Cosmic.queue_out.put(
-            {
-                "task_id": self.task_id,
-                "is_final": False,
-                "is_transcript_delta": True,
-                "text": text,
-                "time_start": self.time_start,
-                "time_stop": self.record_stop,
-                "time_submit": self.t_submit,
-                "time_complete": time.time(),
-                "source": "mic",
-                "stream": True,
-            }
-        )
+        await self._revision_sink(TranscriptionRevision(text=text, stability=stability))
         self._emitted_deltas = True
 
-    async def finish(self) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def finish(self) -> TranscriptionResult:
         self.record_stop = time.time()
         if self._websocket is None or self._receiver is None:
             now = time.time()
-            return "", 204, now, now, self._metadata()
+            return TranscriptionResult.empty(
+                TranscriptionTiming(self.time_start, None, now),
+                transport=self._metadata(),
+            )
         if self._audio_buffer:
             await self._send_frame(bytes(self._audio_buffer))
             self._audio_buffer.clear()
 
-        status = 200
         try:
             await self._websocket.send(_json_message({"type": _AUDIO_DONE}))
             timeout = max(
@@ -439,21 +651,29 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
                 min(120, ps_get_int("realtime_timeout_seconds", default=30) or 30),
             )
             self._final_text = await asyncio.wait_for(self._receiver, timeout=timeout)
-            if not self._final_text:
-                status = 204
         except asyncio.CancelledError:
+            await self._close()
             raise
         except Exception as exc:
-            status = 502
-            self._error = f"{exc.__class__.__name__}: {exc}"
+            self.t_complete = time.time()
+            failure = _failure_for_exception(exc)
+            _LOGGER.error(
+                "Vercel AI Gateway streaming request failed exception_type=%s",
+                type(exc).__name__,
+                exc_info=True,
+            )
+            await self._close()
+            return TranscriptionResult.failure(
+                failure,
+                TranscriptionTiming(self.time_start, self.t_submit, self.t_complete),
+                transport=self._metadata(),
+            )
         self.t_complete = time.time()
         await self._close()
-        return (
-            self._final_text if status == 200 else "",
-            status,
-            self.t_submit,
-            self.t_complete,
-            self._metadata(),
+        return TranscriptionResult.success(
+            self._final_text,
+            TranscriptionTiming(self.time_start, self.t_submit, self.t_complete),
+            transport=self._metadata(),
         )
 
     async def cancel(self) -> None:
@@ -463,8 +683,9 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
         if self._closed:
             return
         self._closed = True
-        if self._receiver is not None and not self._receiver.done():
-            self._receiver.cancel()
+        if self._receiver is not None:
+            if not self._receiver.done():
+                self._receiver.cancel()
             await asyncio.gather(self._receiver, return_exceptions=True)
         if self._websocket is not None:
             try:
@@ -482,5 +703,4 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
             "streaming": True,
             "emitted_deltas": self._emitted_deltas,
             "event_types": list(self._event_types),
-            "error": self._error,
         }

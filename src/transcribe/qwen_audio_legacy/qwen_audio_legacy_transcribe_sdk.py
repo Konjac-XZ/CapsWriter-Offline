@@ -5,18 +5,33 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import math
 import time
-from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Tuple, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, cast
 
 import numpy as np
 
-from src.infra.cosmic import Cosmic, console
+from src.infra.cosmic import console
+from src.infra.runtime_logging import log_event, log_exception
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.transcribe.qwen_audio_legacy import settings
 from src.transcribe.streaming import StreamingTranscriptionSession
 
 if TYPE_CHECKING:
     from src.provider.domain import StreamingTranscriptionRequest
+
+_LOGGER = logging.getLogger("capswriter.transcribe.qwen_audio_legacy.streaming")
 
 
 def _rt_log(message: str, style: str = "bright_black") -> None:
@@ -194,6 +209,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         *,
         conversation_factory: Callable[..., Any] | None = None,
         projection: Mapping[str, Any] | None = None,
+        revision_sink: RevisionSink | None = None,
     ) -> None:
         self.task_id = task_id
         self.time_start = time_start
@@ -203,6 +219,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         self.status_code = 0
         self._conversation_factory = conversation_factory
         self._projection = projection
+        self._revision_sink = revision_sink
         self._conversation: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._callback_queue: asyncio.Queue[Any] | None = None
@@ -219,6 +236,8 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         self._emitted_deltas = False
         self._event_types: list[str] = []
         self._last_messages: list[Dict[str, Any]] = []
+        self._protocol_completed = False
+        self._failure_event_id: str | None = None
 
     @classmethod
     def from_request(
@@ -234,6 +253,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             request.time_start,
             conversation_factory=conversation_factory,
             projection=projection_payload(request.extensions),
+            revision_sink=request.revision_sink,
         )
 
     def _post_callback_event(self, kind: str, payload: Any) -> None:
@@ -355,42 +375,49 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             )
             if self._error:
                 raise RuntimeError(self._error)
-        except Exception:
+        except BaseException:
             self._closed = True
             await self._close_conversation()
-            await self._stop_callback_pump()
+            await self._stop_callback_pump(suppress_errors=True)
             raise
         self._started = True
         _rt_log("session.update acknowledged")
 
     async def send_audio(self, audio_chunk: np.ndarray) -> None:
-        if self._closed:
-            return
-        if self._error:
-            raise RuntimeError(self._error)
-        if not self._started:
-            await self.start()
-        pcm = _downmix_resample_to_pcm16(audio_chunk, self._sample_rate)
-        if not pcm:
-            return
-        self._audio_bytes_sent += len(pcm)
-        if self._audio_bytes_sent == len(pcm) or self._audio_bytes_sent % (
-            self._sample_rate * 2
-        ) < len(pcm):
-            _rt_log(
-                f"append audio chunk_bytes={len(pcm)} total_bytes={self._audio_bytes_sent}"
+        try:
+            if self._closed:
+                return
+            if self._error:
+                raise RuntimeError(self._error)
+            if not self._started:
+                await self.start()
+            pcm = _downmix_resample_to_pcm16(audio_chunk, self._sample_rate)
+            if not pcm:
+                return
+            self._audio_bytes_sent += len(pcm)
+            if self._audio_bytes_sent == len(pcm) or self._audio_bytes_sent % (
+                self._sample_rate * 2
+            ) < len(pcm):
+                _rt_log(
+                    f"append audio chunk_bytes={len(pcm)} total_bytes={self._audio_bytes_sent}"
+                )
+            await asyncio.to_thread(
+                self._conversation.append_audio,
+                base64.b64encode(pcm).decode("ascii"),
             )
-        await asyncio.to_thread(
-            self._conversation.append_audio,
-            base64.b64encode(pcm).decode("ascii"),
-        )
+        except BaseException:
+            await self.cancel()
+            raise
 
-    async def finish(self) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def finish(self) -> TranscriptionResult:
         self.record_stop = time.time()
         if not self._started or self._conversation is None:
             self.t_submit = time.time()
             self.t_complete = self.t_submit
-            return "", 204, self.t_submit, self.t_complete, self._metadata()
+            return TranscriptionResult.empty(
+                TranscriptionTiming(self.time_start, None, self.t_complete),
+                transport=self._metadata(),
+            )
 
         t_finish_submit = time.time()
         timeout = settings.get_realtime_timeout_seconds()
@@ -411,14 +438,34 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
                 f"qwen-audio-legacy realtime finish timed out after {timeout:.1f}s"
             )
             console.print(self._error, style="bright_yellow")
+            self._failure_event_id = log_event(
+                _LOGGER,
+                "ERROR",
+                "transcription.streaming_finish_timed_out",
+                "Qwen Audio Legacy streaming finish timed out",
+                provider_id="qwen-audio-legacy",
+            )
+        except asyncio.CancelledError:
+            self._closed = True
+            await self._close_conversation()
+            await self._stop_callback_pump(suppress_errors=True)
+            raise
         except Exception as exc:
             if not self._error:
                 self._error = f"{exc.__class__.__name__}: {exc}"
+            self._failure_event_id = log_exception(
+                _LOGGER,
+                "ERROR",
+                "transcription.streaming_finish_failed",
+                "Qwen Audio Legacy streaming finish failed",
+                exc,
+                provider_id="qwen-audio-legacy",
+            )
 
         self._closed = True
         await self._close_conversation()
         await asyncio.sleep(0)
-        await self._stop_callback_pump()
+        await self._stop_callback_pump(suppress_errors=True)
         text = self._current_full_text()
         self.t_complete = time.time()
         self.t_submit = t_finish_submit
@@ -435,14 +482,39 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             f"audio_bytes_sent={self._audio_bytes_sent} events={self._event_types} error={self._error}",
             style="bright_yellow" if not text else "bright_black",
         )
-        return text, self.status_code, self.t_submit, self.t_complete, meta
+        timing = TranscriptionTiming(
+            self.time_start, self.t_submit or None, self.t_complete
+        )
+        if self._error:
+            failure = _stream_failure(self._error)
+            if self._failure_event_id is not None:
+                failure = replace(failure, event_id=self._failure_event_id)
+            return TranscriptionResult.failure(
+                failure,
+                timing,
+                transport=meta,
+            )
+        if not self._protocol_completed:
+            return TranscriptionResult.failure(
+                TranscriptionFailure.create(
+                    FailureCategory.RESPONSE,
+                    FailureCode.RESPONSE_PARSE_ERROR,
+                    "Qwen Audio Legacy 实时转录未正常完成",
+                    retryable=False,
+                ),
+                timing,
+                transport=meta,
+            )
+        if not text:
+            return TranscriptionResult.empty(timing, transport=meta)
+        return TranscriptionResult.success(text, timing, transport=meta)
 
     async def cancel(self) -> None:
         if self._closed:
             return
         self._closed = True
         await self._close_conversation()
-        await self._stop_callback_pump()
+        await self._stop_callback_pump(suppress_errors=True)
 
     async def _pump_callbacks(self) -> None:
         assert self._callback_queue is not None
@@ -460,13 +532,22 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
                 )
                 self._session_ready.set()
 
-    async def _stop_callback_pump(self) -> None:
+    async def _stop_callback_pump(self, *, suppress_errors: bool = False) -> None:
         if self._callback_queue is not None and self._callback_pump is not None:
+            pump = self._callback_pump
             await self._callback_queue.put(_STOP_EVENT)
             try:
-                await self._callback_pump
+                await asyncio.shield(pump)
             except asyncio.CancelledError:
-                pass
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    pump.cancel()
+                    await asyncio.gather(pump, return_exceptions=True)
+                    raise
+                await asyncio.gather(pump, return_exceptions=True)
+            except Exception:
+                if not suppress_errors:
+                    raise
         self._callback_pump = None
 
     async def _handle_event(self, message: Dict[str, Any]) -> None:
@@ -483,14 +564,25 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             if event_lower == "session.updated":
                 self._session_ready.set()
             return
+        if event_lower in {"session.finished", "session.completed", "session.done"}:
+            self._protocol_completed = True
+            return
         if event_lower == "error" or event_lower.endswith(".failed"):
             self._error = json.dumps(message, ensure_ascii=False)
+            self._failure_event_id = log_event(
+                _LOGGER,
+                "ERROR",
+                "transcription.provider_error",
+                "Qwen Audio Legacy streaming provider reported an error",
+                provider_id="qwen-audio-legacy",
+            )
             self._session_ready.set()
             return
         if not text:
             return
 
         if event_lower.endswith(".completed") or event_lower.endswith(".done"):
+            self._protocol_completed = True
             if not self._final_segments or text != self._final_segments[-1]:
                 self._final_segments.append(text)
             self._partial_text = ""
@@ -521,24 +613,10 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
     async def _emit_delta(self, text: str) -> None:
         if not text:
             return
-        await Cosmic.queue_out.put(
-            {
-                "task_id": self.task_id,
-                "is_final": False,
-                "is_transcript_delta": True,
-                "text": text,
-                "time_start": self.time_start,
-                "time_stop": self.record_stop,
-                "time_submit": self.t_submit or time.time(),
-                "time_complete": time.time(),
-                "source": "mic",
-                "stream": True,
-                # Qwen-ASR Realtime returns a finalized prefix in `text` and a
-                # revisable tail in `stash`. `_extract_text_fragment` combines
-                # them into the current full hypothesis, not an append-only
-                # character delta.
-                "transcript_revision_mode": "full_text",
-            }
+        if self._revision_sink is None:
+            return
+        await self._revision_sink(
+            TranscriptionRevision(text, RevisionStability.REVISABLE)
         )
 
     def _current_full_text(self) -> str:
@@ -584,7 +662,6 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             "via": "qwen-audio-legacy-sdk-omni-realtime",
             "model": settings.get_realtime_model(),
             "sample_rate": self._sample_rate,
-            "error": self._error,
             "audio_bytes_sent": self._audio_bytes_sent,
             "emitted_deltas": self._emitted_deltas,
             "event_types": list(self._event_types),
@@ -593,3 +670,19 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             "response_id": response_id,
             "first_text_delay_ms": first_text_delay,
         }
+
+
+def _stream_failure(detail: str) -> TranscriptionFailure:
+    lowered = detail.lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        category, code = FailureCategory.TIMEOUT, FailureCode.TIMED_OUT
+    elif "closed unexpectedly" in lowered:
+        category, code = FailureCategory.CONNECTION, FailureCode.CONNECT_FAILED
+    else:
+        category, code = FailureCategory.PROVIDER, FailureCode.PROVIDER_ERROR
+    return TranscriptionFailure.create(
+        category,
+        code,
+        "Qwen Audio Legacy 实时转录失败",
+        retryable=True,
+    )

@@ -9,7 +9,6 @@ from urllib.parse import parse_qs, urlsplit
 import numpy as np
 import pytest
 
-from src.infra.cosmic import Cosmic
 from src.provider.domain import InputMode
 from src.transcribe.providers import TencentProvider, make_provider
 from src.transcribe.tencent import tencent_transcribe_ws as tencent
@@ -68,11 +67,10 @@ def test_pcm_downmixes_48khz_stereo_to_required_16khz_mono():
 
 
 def test_response_revisions_replace_same_index_and_join_stable_segments(monkeypatch):
-    messages = []
+    revisions = []
 
-    class Queue:
-        async def put(self, message):
-            messages.append(message)
+    async def revision_sink(revision):
+        revisions.append(revision)
 
     class WebSocket:
         def __init__(self):
@@ -112,31 +110,46 @@ def test_response_revisions_replace_same_index_and_join_stable_segments(monkeypa
         async def recv(self):
             return json.dumps(next(self.responses))
 
-    original_queue = getattr(Cosmic, "queue_out", None)
-    Cosmic.queue_out = cast(Any, Queue())
     monkeypatch.setattr(tencent, "should_emit_deltas", lambda: True)
     monkeypatch.setattr(tencent, "get_chunk_ms", lambda: 200)
-    try:
-        session = tencent.TencentStreamingSession("task", 1.0)
-        session._websocket = WebSocket()
-        text = asyncio.run(session._receive_responses())
-    finally:
-        if original_queue is None:
-            del Cosmic.queue_out
-        else:
-            Cosmic.queue_out = original_queue
+    session = tencent.TencentStreamingSession("task", 1.0, revision_sink=revision_sink)
+    session._websocket = WebSocket()
+    text = asyncio.run(session._receive_responses())
 
     assert text == "实时语音识别"
-    assert [message["text"] for message in messages] == [
+    assert [revision.text for revision in revisions] == [
         "实时",
         "实时语音",
         "实时语音识别",
     ]
-    assert messages[-1]["transcript_revision_mode"] == "full_text"
-    assert session._metadata(error=None)["sentence_timestamps"] == (
+    assert revisions[-1].stability.value == "revisable"
+    assert session._metadata()["sentence_timestamps"] == (
         {"index": 0, "start_time": 0, "end_time": 200},
         {"index": 1, "start_time": 210, "end_time": 300},
     )
+
+
+def test_close_consumes_receiver_that_already_failed(monkeypatch):
+    monkeypatch.setattr(tencent, "get_chunk_ms", lambda: 200)
+
+    class WebSocket:
+        async def close(self):
+            return None
+
+    async def run_case():
+        async def fail():
+            raise tencent.TencentProtocolError(4008, "receiver failed")
+
+        session = tencent.TencentStreamingSession("task", 1.0)
+        session._websocket = WebSocket()
+        receiver = asyncio.create_task(fail())
+        session._receiver = receiver
+        await asyncio.sleep(0)
+        assert receiver.done()
+        await session._close()
+        assert receiver.exception() is not None
+
+    asyncio.run(run_case())
 
 
 def test_protocol_error_exposes_upstream_code():

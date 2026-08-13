@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import platform
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 from src.infra.config import config as Config
-from src.infra.runtime_logging import TRACE_LEVEL, trace
+from src.infra.runtime_logging import TRACE_LEVEL, log_event, trace
 
 from .host_processor import (
     DEFAULT_HOST_PROCESSOR_REGISTRY,
@@ -48,6 +49,8 @@ class SpeechTipBroker(Protocol):
 
     def stop(self) -> None: ...
 
+    async def wait_for_lifecycle(self) -> None: ...
+
     async def request(self, frame: Frame, timeout: float) -> BrokerReply | None: ...
 
     def broadcast(self, frame: Frame) -> int: ...
@@ -71,7 +74,7 @@ class _CompositionState:
 class TsfSpeechTipBridge:
     def __init__(
         self,
-        broker: SpeechTipBroker | None = None,
+        broker: Any | None = None,
         processor_registry: HostProcessorRegistry | None = None,
     ) -> None:
         self._broker = broker or WindowsNamedPipeBroker()
@@ -96,6 +99,32 @@ class TsfSpeechTipBridge:
             set_event_handler(self._handle_event)
 
     def _handle_event(self, frame: Frame) -> None:
+        if frame.operation == int(Operation.NATIVE_DIAGNOSTIC):
+            try:
+                payload = json.loads(frame.text)
+                if not isinstance(payload, dict):
+                    raise ValueError("native diagnostic payload must be an object")
+                fields = payload.get("fields")
+                log_event(
+                    _LOGGER,
+                    str(payload.get("level", "INFO")),
+                    str(payload.get("event", "tsf.native_diagnostic")),
+                    str(payload.get("message", "Native TSF TIP diagnostic")),
+                    native_run_id=payload.get("run_id"),
+                    native_event_id=payload.get("event_id"),
+                    native_fields=fields if isinstance(fields, dict) else {},
+                    host_session_id=str(frame.session_id),
+                )
+            except Exception as exc:
+                log_event(
+                    _LOGGER,
+                    "WARNING",
+                    "tsf.native_diagnostic_invalid",
+                    "Received an invalid native TSF diagnostic frame",
+                    error_type=type(exc).__name__,
+                    payload_chars=len(frame.text),
+                )
+            return
         if frame.operation == int(Operation.TRACKING_DIAGNOSTIC):
             trace(
                 _LOGGER,
@@ -395,6 +424,13 @@ class TsfSpeechTipBridge:
 
     def stop(self) -> None:
         self._broker.stop()
+
+    async def wait_until_stopped(self) -> None:
+        """Expose the accept-thread lifetime to the runtime supervisor."""
+        wait_for_lifecycle = getattr(self._broker, "wait_for_lifecycle", None)
+        if wait_for_lifecycle is None:
+            raise RuntimeError("TSF broker does not expose lifecycle supervision")
+        await wait_for_lifecycle()
 
     def get_status_snapshot(self) -> dict[str, object]:
         """Return content-free operational state for the private diagnostics GUI."""

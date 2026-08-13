@@ -1,6 +1,6 @@
 # coding: utf-8
 import asyncio
-import contextlib
+import logging
 import os
 import signal
 import sys
@@ -11,16 +11,45 @@ from typing import cast
 
 import colorama
 
+
+def _configure_protocol_standard_streams() -> None:
+    """Make the v2 pipe byte contract independent of the Windows ANSI code page."""
+    if os.getenv("CAPSWRITER_GUI_PROTOCOL", "").strip() != "2":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="strict", newline="\n")
+
+
+_configure_protocol_standard_streams()
+
 from src.infra.env_loader import load_dotenv_files
-from src.infra.cosmic import Cosmic, console
-from src.infra.runtime_logging import configure_runtime_logging
 
-configure_runtime_logging("core_client")
-
+_bootstrap_error: BaseException | None = None
 try:
     load_dotenv_files()
-except Exception:
-    pass
+except Exception as exc:
+    _bootstrap_error = exc
+
+from src.infra.runtime_logging import (
+    configure_runtime_logging,
+    log_event,
+    log_exception,
+)
+
+_logging_session = configure_runtime_logging("core")
+_LOGGER = logging.getLogger("capswriter.core")
+if _bootstrap_error is not None:
+    log_exception(
+        _LOGGER,
+        "WARNING",
+        "bootstrap.environment_load_failed",
+        "Environment files could not be loaded; defaults remain active",
+        _bootstrap_error,
+    )
+
+from src.infra.cosmic import Cosmic, console
 
 from src.pipeline.recv_result import recv_result
 from src.keyboard.shortcut_handler import abandon_current_task, bond_shortcut
@@ -31,11 +60,13 @@ from src.audio.control_requests import (
     claim_clear_history_request,
     read_abandon_request,
     read_clear_history_request,
+    RequestClaimState,
 )
 from src.audio.retry_cache import (
     RETRY_REQUEST_PATH,
     claim_retry_request,
     read_retry_request,
+    RetryClaimState,
 )
 from src.audio.send_audio import retry_latest_audio
 from src.audio.level_publisher import publish_overlay_levels
@@ -59,6 +90,29 @@ from src.gui_api import (
     publish_gui_snapshots,
     run_gui_command_loop,
 )
+from src.infra.gui_output import gui_event, gui_log_event
+from src.infra.task_supervisor import ServiceHealthEvent, TaskSupervisor
+
+
+def _forward_diagnostic_record_to_gui(record: Mapping[str, object]) -> None:
+    fields = record.get("fields")
+    gui_log_event(
+        str(record.get("level") or "INFO"),
+        str(record.get("event") or "log.message"),
+        str(record.get("message") or ""),
+        str(record.get("event_id") or ""),
+        **(dict(fields) if isinstance(fields, Mapping) else {}),
+    )
+
+
+if gui_protocol_enabled():
+    _logging_session.set_record_listener(_forward_diagnostic_record_to_gui)
+    log_event(
+        _LOGGER,
+        "INFO",
+        "backend.logging_connected",
+        "Backend diagnostic stream connected",
+    )
 
 Cosmic.transcribe_subtitles = bool(sys.argv[1:])
 
@@ -83,12 +137,31 @@ if system() == "Darwin" and not sys.argv[1:]:
 
 
 def _request_id(payload: object) -> object | None:
+    state = getattr(payload, "state", None)
+    if state is not None and str(state) == "error":
+        raise RuntimeError(
+            "control request read failed"
+            f" event_id={getattr(payload, 'event_id', None) or '-'}"
+        )
+    request = getattr(payload, "request", None)
+    if request is not None:
+        payload = request
     if not isinstance(payload, Mapping):
         return None
     return cast(Mapping[str, object], payload).get("request_id")
 
 
-async def watch_control_requests() -> None:
+def _request_claimed(result: object, claimed_state: object) -> bool:
+    state = getattr(result, "state", None)
+    if str(state) == "error":
+        raise RuntimeError(
+            "control request claim failed"
+            f" event_id={getattr(result, 'event_id', None) or '-'}"
+        )
+    return state is claimed_state
+
+
+async def watch_control_requests(supervisor: TaskSupervisor) -> None:
     """Handle GUI control files without continuously polling them while idle."""
     last_request_ids = {
         "retry": _request_id(read_retry_request()),
@@ -131,8 +204,12 @@ async def watch_control_requests() -> None:
                         console.print(
                             "当前已有重试请求正在进行。", style="bright_yellow"
                         )
-                    elif claim_retry_request(retry_request_id):
-                        retry_task = asyncio.create_task(retry_latest_audio())
+                    elif _request_claimed(
+                        claim_retry_request(retry_request_id), RetryClaimState.CLAIMED
+                    ):
+                        retry_task = supervisor.start_one_shot(
+                            f"retry_request:{retry_request_id}", retry_latest_audio()
+                        )
 
                 abandon_request_id = _request_id(read_abandon_request())
                 if (
@@ -141,7 +218,10 @@ async def watch_control_requests() -> None:
                 ):
                     handled_request = True
                     last_request_ids["abandon"] = abandon_request_id
-                    if claim_abandon_request(abandon_request_id):
+                    if _request_claimed(
+                        claim_abandon_request(abandon_request_id),
+                        RequestClaimState.CLAIMED,
+                    ):
                         abandon_current_task()
 
                 clear_request_id = _request_id(read_clear_history_request())
@@ -151,16 +231,29 @@ async def watch_control_requests() -> None:
                 ):
                     handled_request = True
                     last_request_ids["clear_history"] = clear_request_id
-                    if claim_clear_history_request(clear_request_id):
+                    if _request_claimed(
+                        claim_clear_history_request(clear_request_id),
+                        RequestClaimState.CLAIMED,
+                    ):
                         cleared = clear_finalized_history()
-                        if cleared > 0:
+                        if cleared is None:
+                            console.print(
+                                "清除最近上屏消息记录失败。", style="bright_red"
+                            )
+                        elif cleared > 0:
                             console.print(f"已清除最近上屏消息记录：{cleared} 条。")
                         else:
                             console.print("最近上屏消息记录本来就是空的。", style="dim")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                console.print(f"监听控制请求失败：{exc}", style="bright_red")
+                log_exception(
+                    _LOGGER,
+                    "ERROR",
+                    "control_request.watcher_failed",
+                    "Control request watcher iteration failed",
+                    exc,
+                )
 
             if observer_started:
                 # A long timeout is only a safety net for lost OS notifications.
@@ -174,17 +267,50 @@ async def watch_control_requests() -> None:
         change_signal.stop()
 
 
+async def publish_logging_health() -> None:
+    previous: tuple[tuple[str, str], ...] | None = None
+    while True:
+        current = tuple(
+            sorted(
+                (name, health.state) for name, health in _logging_session.health.items()
+            )
+        )
+        if current != previous:
+            gui_event("logging_health", channels=dict(current))
+            previous = current
+        await asyncio.sleep(1.0)
+
+
 async def main_mic():
     Cosmic.loop = asyncio.get_event_loop()
     Cosmic.queue_in = asyncio.Queue()
     Cosmic.queue_out = asyncio.Queue()
-    vision_task = None
-    control_watcher_task = None
-    level_publisher_task = None
-    reflection_worker_task = None
-    gui_command_task = None
-    gui_snapshot_task = None
     tsf_bridge = get_tsf_speech_tip_bridge()
+    graceful_shutdown = asyncio.Event()
+
+    def publish_health(event: ServiceHealthEvent) -> None:
+        log_event(
+            _LOGGER,
+            "WARNING" if event.state.value in {"restarting", "degraded"} else "INFO",
+            "service.health_changed",
+            "Background service health changed",
+            task=event.task,
+            state=event.state.value,
+            failure_count=event.failure_count,
+            failure_window_seconds=event.failure_window_seconds,
+            next_delay_seconds=event.next_delay_seconds,
+        )
+        if gui_protocol_enabled():
+            gui_event(
+                "service_health",
+                task=event.task,
+                state=event.state.value,
+                failure_count=event.failure_count,
+                failure_window_seconds=event.failure_window_seconds,
+                next_delay_seconds=event.next_delay_seconds,
+            )
+
+    supervisor = TaskSupervisor(health_callback=publish_health)
 
     # 打开音频流
     Cosmic.stream = stream_open()
@@ -199,61 +325,91 @@ async def main_mic():
     if system() == "Windows":
         empty_current_working_set()
 
-    vision_task = start_vision_context_service()
-    control_watcher_task = asyncio.create_task(watch_control_requests())
-    level_publisher_task = asyncio.create_task(publish_overlay_levels())
-    reflection_worker_task = asyncio.create_task(
-        run_reflection_worker(),
-        name="personalization_reflection_worker",
+    async def run_vision() -> None:
+        task = start_vision_context_service()
+        if task is None:
+            await asyncio.Future()
+            return
+        try:
+            await task
+        finally:
+            await stop_vision_context_service(task)
+
+    async def run_tsf_service() -> None:
+        try:
+            if not tsf_bridge.start(Cosmic.loop):
+                raise tsf_bridge.startup_error or RuntimeError(
+                    "TSF named-pipe broker failed to start"
+                )
+            await tsf_bridge.wait_until_stopped()
+        finally:
+            tsf_bridge.stop()
+
+    supervisor.start_critical("recv_result", recv_result())
+    supervisor.start_restartable(
+        "control_request_watcher", lambda: watch_control_requests(supervisor)
     )
-    Cosmic.reflection_worker_task = reflection_worker_task
+    supervisor.start_restartable("overlay_level_publisher", publish_overlay_levels)
+    supervisor.start_restartable("reflection_worker", run_reflection_worker)
+    supervisor.start_restartable("vision_context", run_vision)
     if gui_protocol_enabled():
-        gui_command_task = asyncio.create_task(
-            run_gui_command_loop(), name="native_gui_command_loop"
+        gui_event(
+            "logging_session",
+            run_id=_logging_session.run_id,
+            session_directory=str(_logging_session.session_directory.resolve()),
+            current_text_segment=str(_logging_session.current_text_path.resolve()),
+            current_jsonl_segment=str(_logging_session.current_jsonl_path.resolve()),
         )
-        gui_snapshot_task = asyncio.create_task(
-            publish_gui_snapshots(), name="native_gui_status_publisher"
+        gui_event(
+            "logging_health",
+            channels={
+                name: state.state for name, state in _logging_session.health.items()
+            },
         )
+        supervisor.start_critical(
+            "gui_command_loop", run_gui_command_loop(graceful_shutdown)
+        )
+        supervisor.start_restartable("gui_snapshot_publisher", publish_gui_snapshots)
+        supervisor.start_restartable("logging_health_publisher", publish_logging_health)
     if tsf_bridge.enabled:
-        if tsf_bridge.start(Cosmic.loop):
-            console.print("TSF Speech TIP 实验 IPC 已启动", style="bright_black")
-        else:
-            console.print(
-                f"TSF Speech TIP 实验 IPC 启动失败：{tsf_bridge.startup_error}",
-                style="bright_yellow",
-            )
+        supervisor.start_restartable("tsf_pipe", run_tsf_service)
     console.print("已就绪", style="green")
 
+    fatal_wait = asyncio.create_task(supervisor.wait_for_fatal(), name="fatal_wait")
+    graceful_wait = asyncio.create_task(graceful_shutdown.wait(), name="graceful_wait")
     try:
-        while True:
-            await recv_result()
+        done, _pending = await asyncio.wait(
+            (fatal_wait, graceful_wait), return_when=asyncio.FIRST_COMPLETED
+        )
+        if fatal_wait in done:
+            failure = fatal_wait.result()
+            log_exception(
+                _LOGGER,
+                "CRITICAL",
+                "runtime.critical_task_failed",
+                "A critical core task failed; shutting down",
+                failure.error,
+                task=failure.task,
+            )
+            raise RuntimeError(
+                f"critical task failed: {failure.task}"
+            ) from failure.error
     finally:
+        for waiter in (fatal_wait, graceful_wait):
+            if not waiter.done():
+                waiter.cancel()
+        await asyncio.gather(fatal_wait, graceful_wait, return_exceptions=True)
+        try:
+            async with asyncio.timeout(10.0):
+                await supervisor.shutdown()
+        except TimeoutError:
+            log_event(
+                _LOGGER,
+                "CRITICAL",
+                "runtime.shutdown_deadline_exceeded",
+                "Core shutdown exceeded the ten second deadline",
+            )
         tsf_bridge.stop()
-        if level_publisher_task is not None:
-            level_publisher_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await level_publisher_task
-        if reflection_worker_task is not None:
-            reflection_worker_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await reflection_worker_task
-            if Cosmic.reflection_worker_task is reflection_worker_task:
-                Cosmic.reflection_worker_task = None
-        if gui_snapshot_task is not None:
-            gui_snapshot_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await gui_snapshot_task
-        if gui_command_task is not None:
-            gui_command_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await gui_command_task
-        if control_watcher_task is not None:
-            control_watcher_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await control_watcher_task
-        if vision_task is not None:
-            with contextlib.suppress(Exception):
-                await stop_vision_context_service(vision_task)
 
 
 def init_mic():
@@ -279,7 +435,7 @@ def init_mic():
     finally:
         if startup_slot_acquired:
             release_startup_slot(Path(ROOT_DIR), "core_client")
-        print("...")
+        _logging_session.close()
 
 
 if __name__ == "__main__":

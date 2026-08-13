@@ -2,12 +2,11 @@ import asyncio
 import gzip
 import json
 import struct
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pytest
 
-from src.infra.cosmic import Cosmic
 from src.transcribe.bytedance import bytedance_transcribe_ws as bytedance
 from src.transcribe.providers import ByteDanceProvider, make_provider
 
@@ -110,27 +109,43 @@ def test_pcm_downmixes_48khz_stereo_to_16khz_mono():
 
 
 def test_response_revisions_are_emitted_as_full_text(monkeypatch):
-    messages = []
+    revisions = []
 
-    class Queue:
-        async def put(self, message):
-            messages.append(message)
+    async def revision_sink(revision):
+        revisions.append(revision)
 
-    original_queue = getattr(Cosmic, "queue_out", None)
-    Cosmic.queue_out = cast(Any, Queue())
     monkeypatch.setattr(bytedance, "should_emit_deltas", lambda: True)
     monkeypatch.setattr(bytedance, "get_sample_rate", lambda: 16000)
     monkeypatch.setattr(bytedance, "get_chunk_ms", lambda: 200)
-    try:
-        session = bytedance.ByteDanceStreamingSession("task-1", 1.0)
-        session.t_submit = 2.0
-        asyncio.run(session._handle_text("累计全文"))
-    finally:
-        if original_queue is None:
-            del Cosmic.queue_out
-        else:
-            Cosmic.queue_out = original_queue
+    session = bytedance.ByteDanceStreamingSession(
+        "task-1", 1.0, revision_sink=revision_sink
+    )
+    session.t_submit = 2.0
+    asyncio.run(session._handle_text("累计全文"))
 
-    assert messages[0]["text"] == "累计全文"
-    assert messages[0]["transcript_revision_mode"] == "full_text"
-    assert messages[0]["is_final"] is False
+    assert revisions[0].text == "累计全文"
+    assert revisions[0].stability.value == "revisable"
+
+
+def test_close_consumes_receiver_that_already_failed(monkeypatch):
+    monkeypatch.setattr(bytedance, "get_sample_rate", lambda: 16000)
+    monkeypatch.setattr(bytedance, "get_chunk_ms", lambda: 200)
+
+    class WebSocket:
+        async def close(self):
+            return None
+
+    async def run_case():
+        async def fail():
+            raise bytedance.ByteDanceProtocolError(45000001, "receiver failed")
+
+        session = bytedance.ByteDanceStreamingSession("task", 1.0)
+        session._websocket = WebSocket()
+        receiver = asyncio.create_task(fail())
+        session._receiver = receiver
+        await asyncio.sleep(0)
+        assert receiver.done()
+        await session._close()
+        assert receiver.exception() is not None
+
+    asyncio.run(run_case())

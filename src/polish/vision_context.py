@@ -229,11 +229,12 @@ async def _vision_context_loop() -> None:
             console.print("[视觉上下文] 功能已启用。", style="dim")
         _feature_state_logged = True
 
-    if not is_vision_context_enabled():
-        return
-
-    interval_s = max(10.0, float(_cfg().get("interval_seconds", 60.0)))
     while True:
+        if not is_vision_context_enabled():
+            await asyncio.sleep(1.0)
+            continue
+
+        interval_s = max(10.0, float(_cfg().get("interval_seconds", 60.0)))
         try:
             await _refresh_vision_context_once()
         except asyncio.CancelledError:

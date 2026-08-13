@@ -1,20 +1,30 @@
 import atexit
 import io
 import json
+import logging
 import os
 import random
 import time
-from typing import Tuple
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from src.provider.domain import (
+    RevisionSink,
+    RevisionStability,
+    TranscriptionResult,
+    TranscriptionRevision,
+)
 from src.transcribe.contracts import PreparedRequestExtensions
 from src.infra.response_parse import (
     extract_text_from_body,
     extract_json_from_labeled_line,
 )
 
-from src.infra.cosmic import Cosmic, console
+from src.infra.cosmic import console
+from src.infra.runtime_logging import log_exception
 from src.provider.provider_settings import (
     get_str as ps_get_str,
     get_prompt as ps_get_prompt,
@@ -22,6 +32,13 @@ from src.provider.provider_settings import (
     get_float as ps_get_float,
 )
 from src.transcribe.openai.compatibility import adjust_transcription_form
+from src.transcribe.openai.outcomes import (
+    failure_for_exception,
+    failure_for_http_status,
+    provider_failure,
+    response_failure,
+    timing,
+)
 from src.transcribe.openai.request_headers import get_openai_gateway_headers
 
 
@@ -30,6 +47,39 @@ _HTTP_CLIENT: httpx.AsyncClient | None = None
 _HTTP2_ENABLED: bool = False
 _CLIENT_GEN: int = 0
 _REQUEST_SEQ: int = 0
+_LOGGER = logging.getLogger("capswriter.transcribe.openai.http")
+
+
+class OpenAIStreamProviderError(RuntimeError):
+    def __init__(self, message: str, *, provider_code: str | None = None) -> None:
+        super().__init__(message)
+        self.provider_code = provider_code
+
+
+class OpenAIResponseParseError(RuntimeError):
+    pass
+
+
+def _structured_transcript(value: Mapping[str, object]) -> str | None:
+    for key in ("text", "transcript"):
+        text = value.get(key)
+        if isinstance(text, str):
+            return text
+    choices = value.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            first_mapping = cast(dict[str, object], first)
+            for key in ("text", "transcript"):
+                text = first_mapping.get(key)
+                if isinstance(text, str):
+                    return text
+            message = first_mapping.get("message")
+            if isinstance(message, dict):
+                content = cast(dict[str, object], message).get("content")
+                if isinstance(content, str):
+                    return content
+    return None
 
 
 def get_api_base() -> str:
@@ -202,7 +252,8 @@ def _log_request_event(
     if elapsed_ms is not None:
         parts.append(f"elapsed_ms={elapsed_ms:.1f}")
     if url:
-        parts.append(f"url={url}")
+        endpoint_path = urlsplit(url).path or "/"
+        parts.append(f"endpoint={endpoint_path}")
     if detail:
         parts.append(f"detail={detail}")
     console.print(" ".join(parts), style="bright_black")
@@ -288,23 +339,18 @@ atexit.register(_atexit_close_client)
 
 
 async def emit_transcript_delta(
-    task_id: str, new_text: str, time_start: float, record_stop: float, t_submit: float
-):
-    """Emit an incremental transcript update to the outbound queue."""
-    await Cosmic.queue_out.put(
-        {
-            "task_id": task_id,
-            "is_final": False,
-            "text": new_text,
-            "time_start": time_start,
-            "time_stop": record_stop,
-            "time_submit": t_submit,
-            "time_complete": time.time(),
-            "source": "mic",
-            "is_transcript_delta": True,
-            # Backward compatibility for older result consumers.
-            "stream": True,
-        }
+    revision_sink: RevisionSink | None,
+    new_text: str,
+    stability: RevisionStability,
+) -> None:
+    """Emit a provider-neutral full transcript revision."""
+    if revision_sink is None or not new_text.strip():
+        return
+    await revision_sink(
+        TranscriptionRevision(
+            text=new_text,
+            stability=stability,
+        )
     )
 
 
@@ -313,20 +359,20 @@ async def sse_transcribe_incremental_results(
     url: str,
     data_form: dict,
     files: dict,
-    task_id: str,
-    time_start: float,
-    record_stop: float,
     request_id: str,
     attempt: int,
-) -> Tuple[str, int, float]:
+    revision_sink: RevisionSink | None,
+) -> tuple[str, int, float]:
     """Request incremental transcript responses and emit transcript deltas.
 
     Returns (final_text, status_code, t_complete).
     """
     t_submit = time.time()
     current_text = ""
+    emitted_text = ""
     last_emit = 0.0
     status_code = 0
+    saw_completion = False
     _log_request_event(
         request_id,
         "sse_open",
@@ -359,76 +405,70 @@ async def sse_transcribe_incremental_results(
             if s.startswith("data:"):
                 s = s[5:].strip()
             if s in ("[DONE]", "DONE"):
+                saw_completion = True
                 break
             new_text = None
             try:
                 # First try strict JSON
                 obj = json.loads(s)
-                if isinstance(obj, dict):
-                    if obj.get("type") == "error":
-                        error = obj.get("error")
-                        if isinstance(error, dict):
-                            detail = error.get("message") or error.get("code") or error
-                        else:
-                            detail = error or obj.get("message") or obj
-                        raise RuntimeError(
-                            f"OpenAI transcription stream error: {detail}"
-                        )
-                    if "delta" in obj and isinstance(obj["delta"], str):
-                        current_text += obj["delta"]
-                        new_text = current_text
-                    elif "text" in obj and isinstance(obj["text"], str):
-                        current_text = obj["text"]
-                        new_text = current_text
-                    elif "choices" in obj:
-                        try:
-                            delta = obj["choices"][0]["delta"].get("content")
-                            if isinstance(delta, str):
-                                current_text += delta
-                                new_text = current_text
-                        except Exception:
-                            pass
-                elif isinstance(obj, str):
-                    current_text = obj
+            except json.JSONDecodeError:
+                obj = extract_json_from_labeled_line(s)
+                if obj is None:
+                    raise OpenAIResponseParseError(
+                        "OpenAI transcription stream contained invalid JSON"
+                    )
+
+            if isinstance(obj, dict):
+                if obj.get("type") == "error":
+                    error = obj.get("error")
+                    provider_code = None
+                    if isinstance(error, Mapping):
+                        provider_code_value = error.get("code") or error.get("type")
+                        if provider_code_value is not None:
+                            provider_code = str(provider_code_value)
+                    raise OpenAIStreamProviderError(
+                        "OpenAI transcription stream returned an error",
+                        provider_code=provider_code,
+                    )
+                event_type = str(obj.get("type") or "")
+                if event_type.endswith(".completed") or event_type.endswith(".done"):
+                    saw_completion = True
+                if "delta" in obj and isinstance(obj["delta"], str):
+                    current_text += obj["delta"]
                     new_text = current_text
-            except Exception:
-                # Try to handle lines like: "识别结果：{...json...}"
-                try:
-                    obj2 = extract_json_from_labeled_line(s)
-                except Exception:
-                    obj2 = None
-                if isinstance(obj2, dict):
-                    if "delta" in obj2 and isinstance(obj2["delta"], str):
-                        current_text += obj2["delta"]
-                        new_text = current_text
-                    elif "text" in obj2 and isinstance(obj2["text"], str):
-                        current_text = obj2["text"]
-                        new_text = current_text
-                    else:
-                        # Fallback to best-effort body parsing
-                        txt = extract_text_from_body(s)
-                        if isinstance(txt, str) and txt:
-                            current_text = txt
+                elif "text" in obj and isinstance(obj["text"], str):
+                    current_text = obj["text"]
+                    new_text = current_text
+                elif "transcript" in obj and isinstance(obj["transcript"], str):
+                    current_text = obj["transcript"]
+                    new_text = current_text
+                elif "choices" in obj:
+                    try:
+                        delta = obj["choices"][0]["delta"].get("content")
+                        if isinstance(delta, str):
+                            current_text += delta
                             new_text = current_text
-                        else:
-                            current_text += s
-                            new_text = current_text
-                else:
-                    # Fallback to best-effort body parsing
-                    txt = extract_text_from_body(s)
-                    if isinstance(txt, str) and txt:
-                        current_text = txt
-                        new_text = current_text
-                    else:
-                        current_text += s
-                        new_text = current_text
+                    except (IndexError, KeyError, TypeError, AttributeError):
+                        pass
+            elif isinstance(obj, str):
+                current_text = obj
+                new_text = current_text
 
             now = time.time()
             if new_text is not None and (now - last_emit >= 0.05) and len(new_text) > 0:
                 last_emit = now
-                await emit_transcript_delta(
-                    task_id, new_text, time_start, record_stop, t_submit
+                stability = (
+                    RevisionStability.APPEND_ONLY
+                    if new_text.startswith(emitted_text)
+                    else RevisionStability.REVISABLE
                 )
+                await emit_transcript_delta(revision_sink, new_text, stability)
+                emitted_text = new_text
+
+    if not saw_completion:
+        raise OpenAIResponseParseError(
+            "OpenAI transcription stream ended without a completion marker"
+        )
 
     t_complete = time.time()
     _log_request_event(
@@ -452,8 +492,8 @@ async def nonstream_transcribe(
     files: dict,
     request_id: str,
     attempt: int,
-) -> tuple[str, int, float, str | None]:
-    """Perform non-streaming transcription. Returns (text, status_code, t_complete, err_text)."""
+) -> tuple[str, int, float]:
+    """Perform one non-streaming transcription request."""
     t0 = time.time()
     _log_request_event(
         request_id,
@@ -476,21 +516,32 @@ async def nonstream_transcribe(
         status=status_code,
         elapsed_ms=(t_complete - t0) * 1000,
     )
-    if resp.status_code >= 500 or resp.status_code in (408, 429):
-        return "", status_code, t_complete, resp.text
     if resp.status_code >= 400:
-        console.print(
-            f"OpenAI 服务响应错误：{resp.status_code} {resp.text}", style="bright_red"
+        raise httpx.HTTPStatusError(
+            "OpenAI transcription returned an error status",
+            request=resp.request,
+            response=resp,
         )
-        return "", status_code, t_complete, None
     # Parse plain-text, JSON, or labeled JSON bodies to extract transcript text
     body = resp.text
-    parsed = None
+    parsed: str | None = None
     try:
         parsed = extract_text_from_body(body)
     except Exception:
         parsed = None
-    text_result = parsed if isinstance(parsed, str) and parsed.strip() != "" else body
+    try:
+        structured_body = json.loads(body) if body.strip() else None
+    except json.JSONDecodeError:
+        structured_body = None
+    if isinstance(structured_body, Mapping):
+        structured_text = _structured_transcript(structured_body)
+        if structured_text is None:
+            raise OpenAIResponseParseError(
+                "OpenAI transcription response omitted transcript text"
+            )
+        text_result = structured_text
+    else:
+        text_result = parsed if isinstance(parsed, str) and parsed.strip() else body
     # Some providers return quoted plain text (e.g., "你好")
     if (
         len(text_result) >= 2
@@ -498,7 +549,7 @@ async def nonstream_transcribe(
         and text_result.endswith('"')
     ):
         text_result = text_result[1:-1]
-    return text_result, status_code, t_complete, None
+    return text_result, status_code, t_complete
 
 
 async def transcribe_with_retries(
@@ -513,56 +564,68 @@ async def transcribe_with_retries(
     max_retries: int,
     base_delay: float,
     extensions: PreparedRequestExtensions | None = None,
-) -> tuple[str, int, float, float, bool]:
-    """Retry wrapper that recreates the persistent client before each retry.
+    revision_sink: RevisionSink | None = None,
+) -> TranscriptionResult:
+    """Run an OpenAI file transcription and return one typed terminal outcome."""
+    import asyncio
 
-    Returns (text_result, status_code, t_submit, t_complete, http2_enabled).
-    """
     fname = "mic.mp3" if payload_mime == "audio/mpeg" else "mic.wav"
-    text_result = ""
-    status_code = 0
-    t_submit = time.time()
-    t_complete = t_submit
-    prepared_data_form = apply_request_extensions(data_form_base, extensions)
+    t_submit: float | None = None
+    try:
+        prepared_data_form = apply_request_extensions(data_form_base, extensions)
+    except Exception as exc:
+        failure = failure_for_exception(exc)
+        event_id = log_exception(
+            _LOGGER,
+            "ERROR",
+            "transcription.request_prepare_failed",
+            "OpenAI transcription request preparation failed",
+            exc,
+            task_id=task_id,
+        )
+        return TranscriptionResult.failure(
+            replace(failure, event_id=event_id),
+            timing(time_start, None),
+            transport={"provider": "openai", "attempts": 0},
+        )
+    attempts = max(1, int(max_retries))
+    last_failure = None
 
-    from httpx import (
-        ReadTimeout,
-        ConnectTimeout,
-        ConnectError,
-        RemoteProtocolError,
-        HTTPError,
-    )
-
-    for attempt in range(max_retries):
+    for attempt in range(attempts):
         try:
             payload_buf.seek(0)
-        except Exception:
-            pass
+        except Exception as exc:
+            completed = time.time()
+            failure = failure_for_exception(exc)
+            event_id = log_exception(
+                _LOGGER,
+                "ERROR",
+                "transcription.payload_seek_failed",
+                "OpenAI transcription audio payload could not be read",
+                exc,
+                task_id=task_id,
+            )
+            return TranscriptionResult.failure(
+                replace(failure, event_id=event_id),
+                timing(time_start, t_submit, completed),
+                transport={"provider": "openai", "attempts": attempt},
+            )
 
         if attempt > 0:
             try:
                 await close_http_client(reason=f"retry-recreate:{attempt}")
             except Exception:
                 pass
-
-        client = await get_http_client()
-        close_after_request = not should_reuse_http_client()
+        client: httpx.AsyncClient | None = None
+        close_after_request = False
         request_id = _next_request_id()
-
-        # Use incremental transcript responses on the first attempt if enabled;
-        # also allow the first retry to try them once more.
-        attempt_incremental_results = (
-            enable_incremental_results
-            if attempt == 0
-            else (enable_incremental_results and (attempt == 1))
-        )
+        attempt_incremental_results = enable_incremental_results and attempt <= 1
         data_form = dict(prepared_data_form)
-        # Provider requires the 'stream' option to be sent as a string; always include it explicitly
         data_form["stream"] = "true" if attempt_incremental_results else "false"
         files = {"file": (fname, payload_buf, payload_mime)}
-
-        err_text = None
         try:
+            client = await get_http_client()
+            close_after_request = not should_reuse_http_client()
             t_submit = time.time()
             _log_request_event(
                 request_id,
@@ -583,23 +646,14 @@ async def transcribe_with_retries(
                     url,
                     data_form,
                     files,
-                    task_id,
-                    time_start,
-                    record_stop,
                     request_id,
                     attempt + 1,
+                    revision_sink,
                 )
             else:
-                (
-                    text_result,
-                    status_code,
-                    t_complete,
-                    err_text,
-                ) = await nonstream_transcribe(
+                text_result, status_code, t_complete = await nonstream_transcribe(
                     client, url, data_form, files, request_id, attempt + 1
                 )
-                if status_code >= 500 or status_code in (408, 429):
-                    raise HTTPError("服务暂时不可用")
             _log_request_event(
                 request_id,
                 "success",
@@ -611,17 +665,60 @@ async def transcribe_with_retries(
                 elapsed_ms=(t_complete - t_submit) * 1000,
                 detail=f"text_len={len(text_result)}",
             )
-            break
-        except (
-            ReadTimeout,
-            ConnectTimeout,
-            ConnectError,
-            RemoteProtocolError,
-            HTTPError,
-            OSError,
-        ) as e:
+            request_timing = timing(time_start, t_submit, t_complete)
+            transport = {
+                "provider": "openai",
+                "http2": _HTTP2_ENABLED,
+                "attempts": attempt + 1,
+                "incremental_results": attempt_incremental_results,
+                "http_status": status_code,
+            }
+            if text_result.strip():
+                return TranscriptionResult.success(
+                    text_result,
+                    request_timing,
+                    transport=transport,
+                )
+            return TranscriptionResult.empty(request_timing, transport=transport)
+        except asyncio.CancelledError:
+            completed = time.time()
+            from src.provider.domain import CancellationReason
+
+            return TranscriptionResult.cancelled(
+                CancellationReason.INPUT_CANCELLED,
+                timing(time_start, t_submit, completed),
+                transport={
+                    "provider": "openai",
+                    "http2": _HTTP2_ENABLED,
+                    "attempts": attempt + 1,
+                },
+            )
+        except Exception as exc:
             t_complete = time.time()
-            msg = err_text or str(e)
+            if isinstance(exc, OpenAIStreamProviderError):
+                last_failure = provider_failure(
+                    provider_code=exc.provider_code,
+                    retryable=False,
+                )
+            elif isinstance(exc, OpenAIResponseParseError):
+                last_failure = response_failure()
+            elif isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                last_failure = failure_for_http_status(exc.response.status_code)
+            else:
+                last_failure = failure_for_exception(exc)
+            event_id = log_exception(
+                _LOGGER,
+                "WARNING" if last_failure.retryable else "ERROR",
+                "transcription.request_failed",
+                "OpenAI transcription request failed",
+                exc,
+                request_id=request_id,
+                attempt=attempt + 1,
+                failure_code=last_failure.code.value,
+                provider_code=last_failure.provider_code,
+                http_status=last_failure.http_status,
+            )
+            last_failure = replace(last_failure, event_id=event_id)
             _log_request_event(
                 request_id,
                 "exception",
@@ -629,29 +726,35 @@ async def transcribe_with_retries(
                 url=url,
                 attempt=attempt + 1,
                 incremental_results=attempt_incremental_results,
-                status=status_code or None,
-                elapsed_ms=(t_complete - t_submit) * 1000,
-                detail=f"{e.__class__.__name__}: {msg}",
+                status=last_failure.http_status,
+                elapsed_ms=(t_complete - t_submit) * 1000 if t_submit else None,
+                detail=exc.__class__.__name__,
             )
             console.print(
-                f"网络异常（第 {attempt + 1}/{max_retries} 次）：{msg} | http2={_HTTP2_ENABLED} | incremental_results={attempt_incremental_results}",
+                f"OpenAI 转录失败（第 {attempt + 1}/{attempts} 次，"
+                f"{last_failure.code.value}，事件 {last_failure.event_id}）",
                 style="bright_yellow",
             )
             try:
-                await close_http_client(reason=f"error:{e.__class__.__name__}")
+                await close_http_client(reason=f"error:{exc.__class__.__name__}")
             except Exception:
                 pass
-            if attempt + 1 >= max_retries:
-                console.print(
-                    "已达到最大重试次数，返回当前结果（可能为空）", style="bright_red"
+            if not last_failure.retryable or attempt + 1 >= attempts:
+                return TranscriptionResult.failure(
+                    last_failure,
+                    timing(time_start, t_submit, t_complete),
+                    transport={
+                        "provider": "openai",
+                        "http2": _HTTP2_ENABLED,
+                        "attempts": attempt + 1,
+                        "incremental_results": attempt_incremental_results,
+                        "http_status": last_failure.http_status,
+                    },
                 )
-                break
             delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
-            import asyncio
-
             await asyncio.sleep(delay)
         finally:
-            if close_after_request:
+            if close_after_request and client is not None:
                 _log_request_event(
                     request_id,
                     "client_close",
@@ -665,7 +768,16 @@ async def transcribe_with_retries(
                 except Exception:
                     pass
 
-    return text_result, status_code, t_submit, t_complete, _HTTP2_ENABLED
+    completed = time.time()
+    return TranscriptionResult.failure(
+        last_failure or response_failure(),
+        timing(time_start, t_submit, completed),
+        transport={
+            "provider": "openai",
+            "http2": _HTTP2_ENABLED,
+            "attempts": attempts,
+        },
+    )
 
 
 def http2_enabled() -> bool:

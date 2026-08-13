@@ -3,15 +3,27 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Dict, Tuple
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import numpy as np
 import websockets
 
-from src.infra.cosmic import Cosmic
+from src.infra.runtime_logging import log_exception
+from src.provider.domain import (
+    CancellationReason,
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+)
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_int as ps_get_int,
@@ -23,6 +35,11 @@ from src.transcribe.openai.compatibility import (
     realtime_route_model,
 )
 from src.transcribe.openai.request_headers import get_openai_gateway_headers
+from src.transcribe.openai.outcomes import (
+    failure_for_exception,
+    provider_failure,
+    timing,
+)
 from src.transcribe.streaming import StreamingTranscriptionSession
 
 if TYPE_CHECKING:
@@ -45,6 +62,7 @@ _TRANSIENT_ERROR_MARKERS = (
     "上游渠道暂时不可用",
     "请稍后再试",
 )
+_LOGGER = logging.getLogger("capswriter.transcribe.openai.realtime")
 
 
 class OpenAIRealtimeProtocolError(RuntimeError):
@@ -243,6 +261,7 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         time_start: float,
         *,
         extensions: PreparedRequestExtensions | None = None,
+        revision_sink: RevisionSink | None = None,
     ) -> None:
         self.task_id = task_id
         self.time_start = time_start
@@ -250,6 +269,7 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         self.t_submit = 0.0
         self.t_complete = 0.0
         self._extensions = extensions
+        self._revision_sink = revision_sink
         self._connection: Any = None
         self._websocket: Any = None
         self._receiver: asyncio.Task[str] | None = None
@@ -262,6 +282,8 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         self._emitted_deltas = False
         self._event_types: list[str] = []
         self._error: str | None = None
+        self._provider_error_code: str | None = None
+        self._received_provider_error = False
         self._reconnect_attempted = False
         self._closed = False
 
@@ -274,6 +296,7 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
             request.task_id,
             request.time_start,
             extensions=request.extensions,
+            revision_sink=request.revision_sink,
         )
 
     async def start(self) -> None:
@@ -364,6 +387,12 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
 
         if event_type == "error":
             self._error = _error_detail(event)
+            error = event.get("error")
+            if isinstance(error, Mapping):
+                provider_code = error.get("code") or error.get("type")
+                if provider_code is not None:
+                    self._provider_error_code = str(provider_code)
+            self._received_provider_error = True
             raise OpenAIRealtimeProtocolError(self._error)
 
         if event_type in _DELTA_EVENT_TYPES:
@@ -385,34 +414,34 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         return False
 
     async def _emit_delta(self, text: str) -> None:
-        if not text or not should_emit_deltas():
+        if not text or not should_emit_deltas() or self._revision_sink is None:
             return
-        await Cosmic.queue_out.put(
-            {
-                "task_id": self.task_id,
-                "is_final": False,
-                "is_transcript_delta": True,
-                "text": text,
-                "time_start": self.time_start,
-                "time_stop": self.record_stop,
-                "time_submit": self.t_submit,
-                "time_complete": time.time(),
-                "source": "mic",
-                "stream": True,
-            }
+        await self._revision_sink(
+            TranscriptionRevision(
+                text=text,
+                stability=RevisionStability.APPEND_ONLY,
+            )
         )
         self._emitted_deltas = True
 
-    async def finish(self) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def finish(self) -> TranscriptionResult:
         self.record_stop = time.time()
         if self._websocket is None or self._receiver is None:
             now = time.time()
-            return "", 204, now, now, self._metadata()
+            return TranscriptionResult.failure(
+                TranscriptionFailure.create(
+                    FailureCategory.CONFIGURATION,
+                    FailureCode.INVALID_CONFIGURATION,
+                    "OpenAI 实时转录会话尚未启动",
+                    retryable=False,
+                ),
+                timing(self.time_start, None, now),
+                transport=self._metadata(),
+            )
         if self._audio_buffer:
             await self._send_frame(bytes(self._audio_buffer))
             self._audio_buffer.clear()
 
-        status = 200
         try:
             await self._websocket.send(
                 _json_message({"type": "input_audio_buffer.commit"})
@@ -434,22 +463,69 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
                     self._receiver,
                     timeout=get_timeout_seconds(),
                 )
-            if not self._final_text:
-                status = 204
         except asyncio.CancelledError:
-            raise
+            self.t_complete = time.time()
+            await self._close()
+            return TranscriptionResult.cancelled(
+                CancellationReason.INPUT_CANCELLED,
+                timing(self.time_start, self.t_submit or None, self.t_complete),
+                transport=self._metadata(),
+            )
         except Exception as exc:
-            status = 502
-            self._error = f"{exc.__class__.__name__}: {exc}"
+            self._error = str(exc).strip() or "<no message>"
+            self.t_complete = time.time()
+            failure = (
+                provider_failure(
+                    provider_code=self._provider_error_code,
+                    retryable=_is_transient_realtime_error(exc),
+                )
+                if self._received_provider_error
+                else (
+                    TranscriptionFailure.create(
+                        FailureCategory.PROTOCOL,
+                        FailureCode.PROTOCOL_ERROR,
+                        "OpenAI 实时转录连接协议异常",
+                        retryable=True,
+                    )
+                    if isinstance(exc, OpenAIRealtimeProtocolError)
+                    else failure_for_exception(exc)
+                )
+            )
+            diagnostic_exc = (
+                OpenAIRealtimeProtocolError("OpenAI provider error")
+                if self._received_provider_error
+                else exc
+            )
+            event_id = log_exception(
+                _LOGGER,
+                "WARNING" if failure.retryable else "ERROR",
+                "transcription.realtime_failed",
+                "OpenAI realtime transcription failed",
+                diagnostic_exc,
+                provider_code=self._provider_error_code,
+                task_id=self.task_id,
+            )
+            failure = replace(failure, event_id=event_id)
+            await self._close()
+            return TranscriptionResult.failure(
+                failure,
+                timing(self.time_start, self.t_submit or None, self.t_complete),
+                transport=self._metadata(),
+            )
         self.t_complete = time.time()
         await self._close()
-        return (
-            self._final_text if status == 200 else "",
-            status,
-            self.t_submit,
+        result_timing = timing(
+            self.time_start,
+            self.t_submit or None,
             self.t_complete,
-            self._metadata(),
         )
+        if self._final_text.strip():
+            return TranscriptionResult.success(
+                self._final_text,
+                result_timing,
+                transport=self._metadata(),
+            )
+        return TranscriptionResult.empty(result_timing, transport=self._metadata())
 
     async def cancel(self) -> None:
         await self._close()
@@ -462,6 +538,8 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         self._reconnect_attempted = True
         await self._discard_transport()
         self._error = None
+        self._provider_error_code = None
+        self._received_provider_error = False
         self._current_text = ""
         self._final_text = ""
         self._audio_buffer.clear()
@@ -496,7 +574,7 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         self._closed = True
         await self._discard_transport()
 
-    def _metadata(self) -> Dict[str, Any]:
+    def _metadata(self) -> dict[str, Any]:
         return {
             "provider": "openai",
             "via": "openai-realtime-transcription-websocket",
@@ -506,7 +584,6 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
             "streaming": True,
             "emitted_deltas": self._emitted_deltas,
             "event_types": list(self._event_types),
-            "error": self._error,
             "reconnect_attempted": self._reconnect_attempted,
         }
 

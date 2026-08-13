@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from src.infra.runtime_logging import application_data_directory
+from src.infra.runtime_logging import application_data_directory, log_exception
 from src.infra import state_db
 
 
@@ -16,6 +17,7 @@ STATE_DIRECTORY_NAME = "State"
 STATE_FILE_NAME = "finalized_history.json"
 STATE_VERSION = 2
 MAX_STORED_ITEMS = 100
+_LOGGER = logging.getLogger("capswriter.history")
 
 
 def history_file_path() -> Path:
@@ -54,7 +56,14 @@ def load_finalized_history() -> list[FinalizedHistoryItem]:
                 "ORDER BY sequence DESC LIMIT ?",
                 (MAX_STORED_ITEMS,),
             ).fetchall()
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as exc:
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "history.load_failed",
+            "读取最终文本历史失败，使用空快照",
+            exc,
+        )
         return []
     return [
         FinalizedHistoryItem(
@@ -165,7 +174,15 @@ def save_finalized_history(items: Sequence[FinalizedHistoryItem | str]) -> bool:
     try:
         _replace_history(normalized_items[-MAX_STORED_ITEMS:])
         return True
-    except (OSError, sqlite3.Error, TypeError, ValueError):
+    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "history.persist_failed",
+            "保存最终文本历史失败",
+            exc,
+            item_count=len(normalized_items),
+        )
         return False
 
 

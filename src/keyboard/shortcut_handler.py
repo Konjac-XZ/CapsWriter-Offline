@@ -1,5 +1,6 @@
 import asyncio
 import time
+import uuid
 from contextlib import contextmanager
 from typing import Any, cast
 
@@ -7,11 +8,12 @@ import keyboard
 from pycaw.pycaw import AudioUtilities
 
 from src.infra.cosmic import Cosmic, console
+from src.infra.async_submission import submit_coroutine_threadsafe
 from src.keyboard.pause_other_audio import audio_playering_app_name
 from src.audio.send_audio import send_audio
 from src.audio.stream import stream_reopen
 from src.infra.config import config as Config
-from src.infra.gui_output import gui_event, gui_print
+from src.infra.gui_output import gui_event
 from src.infra.my_status import Status
 from src.polish.context_settings import toggle_textbox_context_enabled
 
@@ -234,9 +236,10 @@ def launch_task():
     if Cosmic.loop is None:
         return
     with _timed_step("launch:queue_begin"):
-        asyncio.run_coroutine_threadsafe(
+        submit_coroutine_threadsafe(
             Cosmic.queue_in.put({"type": "begin", "time": t1, "data": None}),
             Cosmic.loop,
+            operation="shortcut.queue_begin",
         )
 
     # 录音时静音其他音频播放
@@ -266,9 +269,10 @@ def launch_task():
     # 启动识别任务
     global task
     with _timed_step("launch:create_send_audio_task"):
-        task = asyncio.run_coroutine_threadsafe(
+        task = submit_coroutine_threadsafe(
             send_audio(),
             Cosmic.loop,
+            operation="shortcut.send_audio",
         )
     total_ms = (time.perf_counter() - action_start) * 1000.0
     _debug_log(f"launch end total={total_ms:.1f}ms", force=total_ms >= _DEBUG_SLOW_MS)
@@ -299,9 +303,10 @@ def cancel_task():
     if Cosmic.loop is None:
         return
     with _timed_step("cancel:queue_cancel"):
-        asyncio.run_coroutine_threadsafe(
+        submit_coroutine_threadsafe(
             Cosmic.queue_in.put({"type": "cancel", "time": time.time(), "data": None}),
             Cosmic.loop,
+            operation="shortcut.queue_cancel",
         )
 
     if Config.only_enable_microphones_when_pressed_record_shortcut:
@@ -367,11 +372,12 @@ def finish_task():
     with _timed_step("finish:overlay_show_transcribing"):
         _emit_status_overlay("show", "transcribing")
     with _timed_step("finish:queue_finish"):
-        asyncio.run_coroutine_threadsafe(
+        submit_coroutine_threadsafe(
             Cosmic.queue_in.put(
                 {"type": "finish", "time": time.time(), "data": None},
             ),
             Cosmic.loop,
+            operation="shortcut.queue_finish",
         )
 
     # 取消音频静音
@@ -484,7 +490,14 @@ def escape_abort_handler(e: keyboard.KeyboardEvent) -> None:
     escape_abort_pressed = True
     if Cosmic.on:
         abandon_current_task()
-        gui_print("已请求放弃当前任务。", "#cc4444")
+        gui_event(
+            "log_event",
+            level="INFO",
+            event="transcription.abandon_requested",
+            message="已请求放弃当前任务。",
+            event_id=str(uuid.uuid4()),
+            fields={},
+        )
 
 
 def bond_shortcut():

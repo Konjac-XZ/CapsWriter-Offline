@@ -3,6 +3,8 @@ import io
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
+
 from src.gui_api import service
 from src.provider.domain import InputMode, ModelRef
 
@@ -70,7 +72,7 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
 
     active_model = cast(dict[str, Any], snapshot["active_model"])
     models = cast(list[dict[str, Any]], snapshot["models"])
-    assert snapshot["protocol_version"] == 1
+    assert snapshot["protocol_version"] == 2
     assert active_model["provider_id"] == "provider-a"
     assert models[0]["input_mode"] == "live_audio"
     assert snapshot["daily_input_count"] == 1234
@@ -228,24 +230,25 @@ def test_tsf_dll_inspection_is_loaded_on_demand(monkeypatch):
 
 def test_command_loop_emits_correlated_result(monkeypatch):
     events = []
-    monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "1")
+    monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")
     monkeypatch.setattr(
         service.sys,
         "stdin",
         io.StringIO(
-            'CW_COMMAND:{"protocol_version":1,"request_id":"abc","command":"get_snapshot"}\n'
+            'CW_COMMAND:{"protocol_version":2,"request_id":"abc","command":"get_snapshot"}\n'
         ),
     )
     monkeypatch.setattr(
         service, "gui_event", lambda event, **payload: events.append((event, payload))
     )
     monkeypatch.setattr(
-        service, "build_service_snapshot", lambda: {"protocol_version": 1}
+        service, "build_service_snapshot", lambda: {"protocol_version": 2}
     )
 
-    asyncio.run(service.run_gui_command_loop())
+    with pytest.raises(RuntimeError, match="owner channel closed"):
+        asyncio.run(service.run_gui_command_loop())
 
-    assert events[0] == ("protocol_hello", {"protocol_version": 1})
+    assert events[0] == ("protocol_hello", {"protocol_version": 2})
     assert events[1][0] == "command_result"
     assert events[1][1]["request_id"] == "abc"
     assert events[1][1]["ok"] is True
@@ -253,24 +256,56 @@ def test_command_loop_emits_correlated_result(monkeypatch):
 
 def test_command_loop_rejects_unknown_protocol_version(monkeypatch):
     events = []
-    monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "1")
+    monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")
     monkeypatch.setattr(
         service.sys,
         "stdin",
         io.StringIO(
-            'CW_COMMAND:{"protocol_version":2,"request_id":"old","command":"get_snapshot"}\n'
+            'CW_COMMAND:{"protocol_version":1,"request_id":"old","command":"get_snapshot"}\n'
         ),
     )
     monkeypatch.setattr(
         service, "gui_event", lambda event, **payload: events.append((event, payload))
     )
 
-    asyncio.run(service.run_gui_command_loop())
+    with pytest.raises(RuntimeError, match="owner channel closed"):
+        asyncio.run(service.run_gui_command_loop())
 
     assert events[1][0] == "command_result"
     assert events[1][1]["request_id"] == "old"
     assert events[1][1]["ok"] is False
     assert events[1][1]["error"]["type"] == "ValueError"
+
+
+def test_command_loop_tolerates_bom_on_first_v2_command(monkeypatch):
+    events = []
+    monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")
+    monkeypatch.setattr(
+        service.sys,
+        "stdin",
+        io.StringIO(
+            '\ufeffCW_COMMAND:{"protocol_version":2,"request_id":"bom",'
+            '"command":"get_log_level"}\n'
+        ),
+    )
+    monkeypatch.setattr(
+        service, "gui_event", lambda event, **payload: events.append((event, payload))
+    )
+
+    with pytest.raises(RuntimeError, match="owner channel closed"):
+        asyncio.run(service.run_gui_command_loop())
+
+    assert events[1][0] == "command_result"
+    assert events[1][1]["request_id"] == "bom"
+    assert events[1][1]["ok"] is True
+    assert events[1][1]["result"]["level"] in {
+        "TRACE",
+        "DEBUG",
+        "INFO",
+        "WARNING",
+        "ERROR",
+        "CRITICAL",
+    }
 
 
 def test_reload_providers_rejects_active_recording(monkeypatch):

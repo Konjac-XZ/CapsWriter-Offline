@@ -1,9 +1,25 @@
 import asyncio
 import base64
+import io
 from types import MappingProxyType
 from typing import Any, cast
 
-from src.provider.domain import InputMode, ModelRef, ResolvedModel
+import httpx
+import pytest
+
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    InputMode,
+    ModelRef,
+    ResolvedModel,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionOutcome,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.transcribe.contracts import (
     BackendProjection,
     BackendTarget,
@@ -339,43 +355,20 @@ def test_extract_stream_text_supports_openai_transcript_events():
     ) == ("hello world", False)
 
 
-def test_emit_transcript_delta_marks_append_only_stream(monkeypatch):
-    class _Queue:
-        def __init__(self):
-            self.messages = []
+def test_emit_transcript_revision_marks_append_only_stream():
+    revisions = []
 
-        async def put(self, message):
-            self.messages.append(message)
+    async def sink(revision):
+        revisions.append(revision)
 
-    queue = _Queue()
-    monkeypatch.setattr(openrouter.Cosmic, "queue_out", queue, raising=False)
+    asyncio.run(openrouter._emit_transcript_revision(sink, "hello"))
 
-    asyncio.run(openrouter._emit_transcript_delta("task", "hello", 1.0, 2.0, 3.0))
-
-    assert queue.messages == [
-        {
-            "task_id": "task",
-            "is_final": False,
-            "text": "hello",
-            "time_start": 1.0,
-            "time_stop": 2.0,
-            "time_submit": 3.0,
-            "time_complete": queue.messages[0]["time_complete"],
-            "source": "mic",
-            "is_transcript_delta": True,
-            "stream": True,
-        }
-    ]
+    assert len(revisions) == 1
+    assert revisions[0].text == "hello"
+    assert revisions[0].stability is RevisionStability.APPEND_ONLY
 
 
-def test_stream_transcribe_emits_the_complete_accumulated_delta_text(monkeypatch):
-    class _Queue:
-        def __init__(self):
-            self.messages = []
-
-        async def put(self, message):
-            self.messages.append(message)
-
+def test_stream_transcribe_emits_the_complete_accumulated_delta_text():
     class _Response:
         status_code = 200
         http_version = "HTTP/2"
@@ -399,8 +392,10 @@ def test_stream_transcribe_emits_the_complete_accumulated_delta_text(monkeypatch
         def stream(self, method, url, headers=None, json=None):
             return _Response()
 
-    queue = _Queue()
-    monkeypatch.setattr(openrouter.Cosmic, "queue_out", queue, raising=False)
+    revisions = []
+
+    async def sink(revision):
+        revisions.append(revision)
 
     result = asyncio.run(
         openrouter.stream_transcribe(
@@ -408,16 +403,364 @@ def test_stream_transcribe_emits_the_complete_accumulated_delta_text(monkeypatch
             "https://example.test",
             {},
             {"stream": True},
-            "task",
             1.0,
-            2.0,
+            revision_sink=sink,
         )
     )
 
-    assert result[0] == "hello world"
-    assert result[1] == 200
-    assert result[4] is True
-    assert queue.messages[-1]["text"] == "hello world"
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.text == "hello world"
+    assert result.failure is None
+    assert result.transport["http_status"] == 200
+    assert result.transport["http2"] is True
+    assert revisions[-1].text == "hello world"
+    assert revisions[-1].stability is RevisionStability.APPEND_ONLY
+
+
+@pytest.mark.parametrize(
+    ("status", "category", "code", "retryable"),
+    [
+        (401, FailureCategory.AUTHENTICATION, FailureCode.AUTHENTICATION_FAILED, False),
+        (403, FailureCategory.AUTHORIZATION, FailureCode.PERMISSION_DENIED, False),
+        (408, FailureCategory.TIMEOUT, FailureCode.TIMED_OUT, True),
+        (429, FailureCategory.RATE_LIMIT, FailureCode.RATE_LIMITED, True),
+        (500, FailureCategory.HTTP, FailureCode.UPSTREAM_UNAVAILABLE, True),
+        (422, FailureCategory.HTTP, FailureCode.HTTP_ERROR, False),
+    ],
+)
+def test_stream_transcribe_maps_http_failures(status, category, code, retryable):
+    class _Response:
+        status_code = status
+        http_version = "HTTP/1.1"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aread(self):
+            return b'{"error":{"message":"must not become transcript"}}'
+
+    class _Client:
+        def stream(self, method, url, headers=None, json=None):
+            return _Response()
+
+    result = asyncio.run(
+        openrouter.stream_transcribe(
+            cast(Any, _Client()),
+            "https://example.test",
+            {},
+            {"stream": True},
+            1.0,
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.category is category
+    assert result.failure.code is code
+    assert result.failure.retryable is retryable
+    assert result.failure.http_status == status
+
+
+def test_stream_error_event_is_failure_and_never_a_revision():
+    class _Response:
+        status_code = 200
+        http_version = "HTTP/2"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_lines(self):
+            yield (
+                'data: {"type":"error","error":'
+                '{"code":"gateway_error","message":"private upstream detail"}}'
+            )
+            yield "data: [DONE]"
+
+    class _Client:
+        def stream(self, method, url, headers=None, json=None):
+            return _Response()
+
+    revisions = []
+
+    async def sink(revision):
+        revisions.append(revision)
+
+    result = asyncio.run(
+        openrouter.stream_transcribe(
+            cast(Any, _Client()),
+            "https://example.test",
+            {},
+            {"stream": True},
+            1.0,
+            revision_sink=sink,
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.category is FailureCategory.PROVIDER
+    assert result.failure.code is FailureCode.PROVIDER_ERROR
+    assert result.failure.provider_code == "gateway_error"
+    assert "private upstream detail" not in result.failure.safe_message
+    assert revisions == []
+
+
+def test_stream_transcribe_rejects_malformed_success_payload():
+    class _Response:
+        status_code = 200
+        http_version = "HTTP/2"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_lines(self):
+            yield "data: not-json"
+            yield "data: [DONE]"
+
+    class _Client:
+        def stream(self, method, url, headers=None, json=None):
+            return _Response()
+
+    result = asyncio.run(
+        openrouter.stream_transcribe(
+            cast(Any, _Client()),
+            "https://example.test",
+            {},
+            {"stream": True},
+            1.0,
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.category is FailureCategory.RESPONSE
+    assert result.failure.code is FailureCode.RESPONSE_PARSE_ERROR
+
+
+def test_stream_transcribe_rejects_done_event_without_text():
+    class _Response:
+        status_code = 200
+        http_version = "HTTP/2"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"type":"transcript.text.done"}'
+
+    class _Client:
+        def stream(self, method, url, headers=None, json=None):
+            return _Response()
+
+    result = asyncio.run(
+        openrouter.stream_transcribe(
+            cast(Any, _Client()),
+            "https://example.test",
+            {},
+            {"stream": True},
+            1.0,
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.failure is not None
+    assert result.failure.code is FailureCode.RESPONSE_PARSE_ERROR
+
+
+def test_stream_transcribe_distinguishes_confirmed_empty_from_missing_completion():
+    class _Response:
+        status_code = 200
+        http_version = "HTTP/2"
+
+        def __init__(self, lines):
+            self._lines = lines
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_lines(self):
+            for line in self._lines:
+                yield line
+
+    class _Client:
+        def __init__(self, lines):
+            self._lines = lines
+
+        def stream(self, method, url, headers=None, json=None):
+            return _Response(self._lines)
+
+    empty_result = asyncio.run(
+        openrouter.stream_transcribe(
+            cast(Any, _Client(["data: [DONE]"])),
+            "https://example.test",
+            {},
+            {"stream": True},
+            1.0,
+        )
+    )
+    incomplete_result = asyncio.run(
+        openrouter.stream_transcribe(
+            cast(
+                Any,
+                _Client(['data: {"type":"transcript.text.delta","delta":"hi"}']),
+            ),
+            "https://example.test",
+            {},
+            {"stream": True},
+            1.0,
+        )
+    )
+
+    assert empty_result.outcome is TranscriptionOutcome.EMPTY
+    assert incomplete_result.outcome is TranscriptionOutcome.FAILURE
+    assert incomplete_result.text == ""
+    assert incomplete_result.failure is not None
+    assert incomplete_result.failure.code is FailureCode.PROTOCOL_ERROR
+
+
+def test_stream_transcribe_maps_empty_network_exception_without_error_text():
+    class _Response:
+        async def __aenter__(self):
+            raise httpx.ReadError("")
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _Client:
+        def stream(self, method, url, headers=None, json=None):
+            return _Response()
+
+    result = asyncio.run(
+        openrouter.stream_transcribe(
+            cast(Any, _Client()),
+            "https://example.test",
+            {},
+            {"stream": True},
+            1.0,
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.category is FailureCategory.CONNECTION
+    assert result.failure.code is FailureCode.CONNECT_FAILED
+    assert result.failure.safe_message
+
+
+def test_transcribe_with_retries_returns_missing_credential_failure(monkeypatch):
+    monkeypatch.setattr(openrouter, "get_api_key", lambda: "")
+
+    result = asyncio.run(
+        openrouter.transcribe_with_retries(
+            io.BytesIO(b"audio"),
+            "audio/wav",
+            "task",
+            1.0,
+            2.0,
+            2,
+            0.0,
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.category is FailureCategory.CONFIGURATION
+    assert result.failure.code is FailureCode.MISSING_CREDENTIAL
+    assert result.timing.submitted_at is None
+    assert result.transport["attempts"] == 0
+
+
+def test_transcribe_with_retries_marks_reset_revision_as_revisable(monkeypatch):
+    monkeypatch.setattr(openrouter, "get_api_key", lambda: "key")
+    monkeypatch.setattr(openrouter, "get_http_client", lambda: cast(Any, object()))
+    monkeypatch.setattr(openrouter.random, "uniform", lambda start, stop: 0.0)
+
+    async def close_client():
+        return None
+
+    monkeypatch.setattr(openrouter, "close_http_client", close_client)
+    calls = 0
+
+    async def stream_transcribe(
+        client,
+        url,
+        headers,
+        request_body,
+        time_start,
+        *,
+        revision_sink=None,
+    ):
+        nonlocal calls
+        calls += 1
+        assert revision_sink is not None
+        text = "first attempt" if calls == 1 else "second attempt"
+        await revision_sink(
+            TranscriptionRevision(text, RevisionStability.APPEND_ONLY, calls)
+        )
+        timing = TranscriptionTiming(time_start, time_start + 0.1, time_start + 0.2)
+        if calls == 1:
+            return TranscriptionResult.failure(
+                TranscriptionFailure.create(
+                    FailureCategory.HTTP,
+                    FailureCode.UPSTREAM_UNAVAILABLE,
+                    "OpenRouter 转录服务暂时不可用",
+                    retryable=True,
+                    http_status=503,
+                ),
+                timing,
+                transport={"provider": "openrouter", "http_status": 503},
+            )
+        return TranscriptionResult.success(
+            "second attempt completed",
+            timing,
+            transport={"provider": "openrouter", "http_status": 200},
+        )
+
+    monkeypatch.setattr(openrouter, "stream_transcribe", stream_transcribe)
+    revisions = []
+
+    async def sink(revision):
+        revisions.append(revision)
+
+    result = asyncio.run(
+        openrouter.transcribe_with_retries(
+            io.BytesIO(b"audio"),
+            "audio/wav",
+            "task",
+            1.0,
+            2.0,
+            2,
+            0.0,
+            revision_sink=sink,
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.transport["attempts"] == 2
+    assert [revision.stability for revision in revisions] == [
+        RevisionStability.APPEND_ONLY,
+        RevisionStability.REVISABLE,
+    ]
 
 
 def test_build_prompt_provider_options_supports_flat_prompt(monkeypatch):

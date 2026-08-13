@@ -1,18 +1,31 @@
+import asyncio
 import io
 import json
+import logging
 import os
 import random
 import time
-from typing import Tuple
 
-from src.infra.cosmic import console
+from src.provider.domain import (
+    CancellationReason,
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.provider.provider_config import provider_manager
 from src.transcribe.contracts import PreparedRequestExtensions
-from src.transcribe.openai.openai_transcribe_http import emit_transcript_delta
 from src.transcribe.provider_profiles.soniox import (
     SONIOX_REALTIME_PROFILE_ID,
     get_soniox_projection_payload,
 )
+
+
+logger = logging.getLogger("capswriter.transcribe.soniox.ws")
 
 
 def _get_ws_url() -> str:
@@ -92,7 +105,8 @@ async def _ws_transcribe(
     time_start: float,
     record_stop: float,
     extensions: PreparedRequestExtensions | None = None,
-) -> Tuple[str, int, float, float]:
+    revision_sink: RevisionSink | None = None,
+) -> TranscriptionResult:
     import websockets
 
     url = _get_ws_url()
@@ -118,12 +132,20 @@ async def _ws_transcribe(
         audio_bytes = payload_buf.read()
 
     if not audio_bytes:
-        return "", 400, time.time(), time.time()
+        completed = time.time()
+        return _failed(
+            time_start,
+            None,
+            completed,
+            FailureCategory.INPUT,
+            FailureCode.INVALID_INPUT,
+            retryable=False,
+        )
 
     t_submit = time.time()
     current_text = ""
     last_emit = 0.0
-    status_code = 200
+    finished = False
 
     try:
         async with websockets.connect(url, max_size=None, ping_interval=20) as ws:
@@ -147,10 +169,18 @@ async def _ws_transcribe(
                     msg = await ws.recv()
                 except websockets.exceptions.ConnectionClosedOK:
                     break
-                except websockets.exceptions.ConnectionClosedError:
-                    # Treat as transient failure
-                    status_code = 503
-                    break
+                except websockets.exceptions.ConnectionClosedError as exc:
+                    completed = time.time()
+                    logger.exception("Soniox WebSocket closed unexpectedly")
+                    return _failed(
+                        time_start,
+                        t_submit,
+                        completed,
+                        FailureCategory.CONNECTION,
+                        FailureCode.CONNECT_FAILED,
+                        retryable=True,
+                        provider_code=type(exc).__name__,
+                    )
 
                 if isinstance(msg, (bytes, bytearray)):
                     # Unexpected binary response; ignore
@@ -161,28 +191,32 @@ async def _ws_transcribe(
                     continue
                 try:
                     obj = json.loads(s)
-                except Exception:
-                    # Best effort: append raw
-                    current_text += s
-                    continue
+                except Exception as exc:
+                    completed = time.time()
+                    logger.exception("Soniox WebSocket returned malformed JSON")
+                    return _failed(
+                        time_start,
+                        t_submit,
+                        completed,
+                        FailureCategory.RESPONSE,
+                        FailureCode.RESPONSE_PARSE_ERROR,
+                        retryable=False,
+                        provider_code=type(exc).__name__,
+                    )
 
                 if isinstance(obj, dict):
                     if obj.get("error_code"):
-                        try:
-                            status_code = int(obj.get("error_code", 500))
-                        except Exception:
-                            status_code = 500
-                        # Optionally log error message
-                        err = obj.get("error_message") or ""
-                        if err:
-                            try:
-                                console.print(
-                                    f"Soniox 错误：{status_code} {err}",
-                                    style="bright_red",
-                                )
-                            except Exception:
-                                pass
-                        break
+                        provider_code = str(obj.get("error_code"))
+                        completed = time.time()
+                        return _failed(
+                            time_start,
+                            t_submit,
+                            completed,
+                            FailureCategory.PROVIDER,
+                            FailureCode.PROVIDER_ERROR,
+                            retryable=False,
+                            provider_code=provider_code,
+                        )
 
                     tokens = obj.get("tokens")
                     if isinstance(tokens, list):
@@ -201,31 +235,93 @@ async def _ws_transcribe(
                                     parts.append(t["text"])
                             current_text = "".join(parts)
 
-                        if enable_incremental_results and current_text:
+                        if (
+                            enable_incremental_results
+                            and current_text
+                            and revision_sink is not None
+                        ):
                             now = time.time()
                             if now - last_emit >= 0.05:
                                 last_emit = now
-                                await emit_transcript_delta(
-                                    task_id,
-                                    current_text,
-                                    time_start,
-                                    record_stop,
-                                    t_submit,
+                                await revision_sink(
+                                    TranscriptionRevision(
+                                        current_text,
+                                        RevisionStability.REVISABLE,
+                                        emitted_at=now,
+                                    )
                                 )
 
                     if obj.get("finished") is True:
+                        finished = True
                         break
 
-    except Exception as e:
-        try:
-            console.print(f"Soniox WebSocket 异常：{e}", style="bright_yellow")
-        except Exception:
-            pass
-        if status_code == 200:
-            status_code = 503
+    except asyncio.CancelledError:
+        completed = time.time()
+        return TranscriptionResult.cancelled(
+            CancellationReason.INPUT_CANCELLED,
+            _timing(time_start, t_submit, completed),
+            transport={"websocket": True},
+        )
+    except Exception as exc:
+        completed = time.time()
+        logger.exception("Soniox WebSocket transcription failed")
+        return _failed(
+            time_start,
+            t_submit,
+            completed,
+            FailureCategory.CONNECTION,
+            FailureCode.CONNECT_FAILED,
+            retryable=True,
+            provider_code=type(exc).__name__,
+        )
 
     t_complete = time.time()
-    return current_text, status_code, t_submit, t_complete
+    if not finished:
+        return _failed(
+            time_start,
+            t_submit,
+            t_complete,
+            FailureCategory.PROTOCOL,
+            FailureCode.PROTOCOL_ERROR,
+            retryable=True,
+        )
+    return TranscriptionResult.success(
+        current_text,
+        _timing(time_start, t_submit, t_complete),
+        transport={"websocket": True},
+    )
+
+
+def _timing(
+    started: float, submitted: float | None, completed: float
+) -> TranscriptionTiming:
+    effective_start = started if started > 0 and started <= completed else completed
+    if submitted is not None and not (effective_start <= submitted <= completed):
+        submitted = None
+    return TranscriptionTiming(effective_start, submitted, completed)
+
+
+def _failed(
+    started: float,
+    submitted: float | None,
+    completed: float,
+    category: FailureCategory,
+    code: FailureCode,
+    *,
+    retryable: bool,
+    provider_code: str | None = None,
+) -> TranscriptionResult:
+    return TranscriptionResult.failure(
+        TranscriptionFailure.create(
+            category,
+            code,
+            "Soniox 实时转录失败",
+            retryable=retryable,
+            provider_code=provider_code,
+        ),
+        _timing(started, submitted, completed),
+        transport={"websocket": True},
+    )
 
 
 def build_websocket_config(
@@ -274,15 +370,13 @@ async def transcribe_with_retries(
     max_retries: int,
     base_delay: float,
     extensions: PreparedRequestExtensions | None = None,
-) -> Tuple[str, int, float, float]:
+    revision_sink: RevisionSink | None = None,
+) -> TranscriptionResult:
     """Retry wrapper for Soniox WebSocket transcription with optional incremental results.
 
-    Returns (text_result, status_code, t_submit, t_complete).
+    Returns one typed terminal result.
     """
-    text_result = ""
-    status_code = 0
-    t_submit = time.time()
-    t_complete = t_submit
+    last_result: TranscriptionResult | None = None
 
     for attempt in range(max_retries):
         # Reset buffer position each attempt
@@ -292,33 +386,68 @@ async def transcribe_with_retries(
             pass
 
         try:
-            t_submit = time.time()
-            text_result, status_code, _, t_complete = await _ws_transcribe(
+            last_result = await _ws_transcribe(
                 payload_buf,
                 enable_incremental_results,
                 task_id,
                 time_start,
                 record_stop,
                 extensions,
+                revision_sink,
             )
-            # If success or client error, stop retrying
-            if status_code < 500 and status_code not in (408, 429):
-                break
-        except (OSError, Exception) as e:
-            t_complete = time.time()
-            try:
-                console.print(
-                    f"Soniox 重试（第 {attempt + 1}/{max_retries} 次）异常：{e}",
-                    style="bright_yellow",
-                )
-            except Exception:
-                pass
+            if last_result.failure is None or not last_result.failure.retryable:
+                return last_result
+        except asyncio.CancelledError:
+            completed = time.time()
+            return TranscriptionResult.cancelled(
+                CancellationReason.INPUT_CANCELLED,
+                _timing(time_start, None, completed),
+                transport={"websocket": True},
+            )
+        except RuntimeError as exc:
+            completed = time.time()
+            logger.exception("Soniox WebSocket configuration failed")
+            missing_key = "SONIOX_API_KEY" in str(exc)
+            return _failed(
+                time_start,
+                None,
+                completed,
+                FailureCategory.CONFIGURATION,
+                (
+                    FailureCode.MISSING_CREDENTIAL
+                    if missing_key
+                    else FailureCode.INVALID_CONFIGURATION
+                ),
+                retryable=False,
+                provider_code=type(exc).__name__,
+            )
+        except Exception as exc:
+            completed = time.time()
+            logger.exception("Soniox WebSocket retry attempt failed")
+            last_result = _failed(
+                time_start,
+                None,
+                completed,
+                FailureCategory.INTERNAL,
+                FailureCode.INTERNAL_ERROR,
+                retryable=False,
+                provider_code=type(exc).__name__,
+            )
+            return last_result
 
         if attempt + 1 >= max_retries:
             break
         delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
-        import asyncio
-
         await asyncio.sleep(delay)
 
-    return text_result, status_code, t_submit, t_complete
+    if last_result is not None:
+        return last_result
+    completed = time.time()
+    return _failed(
+        time_start,
+        None,
+        completed,
+        FailureCategory.INTERNAL,
+        FailureCode.INTERNAL_ERROR,
+        retryable=False,
+    )

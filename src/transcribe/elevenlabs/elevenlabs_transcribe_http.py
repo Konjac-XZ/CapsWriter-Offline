@@ -1,13 +1,22 @@
 import atexit
+import asyncio
 import io
 import json
+import logging
 import random
 import time
-from typing import Tuple
 
 import httpx
 
 from src.infra.cosmic import console
+from src.provider.domain import (
+    CancellationReason,
+    FailureCategory,
+    FailureCode,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
 from src.transcribe.contracts import PreparedRequestExtensions
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
@@ -15,6 +24,9 @@ from src.provider.provider_settings import (
     get_int as ps_get_int,
     get_str as ps_get_str,
 )
+
+
+logger = logging.getLogger("capswriter.transcribe.elevenlabs")
 
 
 _HTTP_CLIENT: httpx.AsyncClient | None = None
@@ -189,24 +201,18 @@ async def _do_transcribe(
     url: str,
     form: dict,
     files: dict,
-) -> tuple[str, int, float]:
+) -> tuple[str | None, int, float, bool]:
     resp = await client.post(url, data=form, files=files)
     t_complete = time.time()
     status = resp.status_code
     if status >= 400:
-        # Try to extract error
-        try:
-            err = resp.text
-        except Exception:
-            err = ""
-        try:
-            console.print(f"ElevenLabs 响应错误：{status} {err}", style="bright_red")
-        except Exception:
-            pass
-        return "", status, t_complete
+        logger.warning(
+            "ElevenLabs returned HTTP error",
+            extra={"http_status": status},
+        )
+        return None, status, t_complete, False
 
     # Parse JSON and normalize to simple text
-    text = ""
     try:
         obj = resp.json()
         if isinstance(obj, dict):
@@ -219,14 +225,61 @@ async def _do_transcribe(
                         parts.append(item["text"])
                 text = "\n".join(p for p in parts if p)
             else:
-                # Fallback: stringify whole payload
-                text = json.dumps(obj, ensure_ascii=False)
+                return None, status, t_complete, True
         else:
-            text = resp.text
+            return None, status, t_complete, True
     except Exception:
-        text = resp.text
+        return None, status, t_complete, True
 
-    return text, status, t_complete
+    return text, status, t_complete, False
+
+
+def _timing(
+    started: float, submitted: float | None, completed: float
+) -> TranscriptionTiming:
+    effective_start = started if started > 0 and started <= completed else completed
+    if submitted is not None and not (effective_start <= submitted <= completed):
+        submitted = None
+    return TranscriptionTiming(effective_start, submitted, completed)
+
+
+def _http_failure(status: int) -> tuple[FailureCategory, FailureCode, bool]:
+    if status == 401:
+        return FailureCategory.AUTHENTICATION, FailureCode.AUTHENTICATION_FAILED, False
+    if status == 403:
+        return FailureCategory.AUTHORIZATION, FailureCode.PERMISSION_DENIED, False
+    if status == 408:
+        return FailureCategory.TIMEOUT, FailureCode.TIMED_OUT, True
+    if status == 429:
+        return FailureCategory.RATE_LIMIT, FailureCode.RATE_LIMITED, True
+    if status >= 500:
+        return FailureCategory.HTTP, FailureCode.UPSTREAM_UNAVAILABLE, True
+    return FailureCategory.HTTP, FailureCode.HTTP_ERROR, False
+
+
+def _failed(
+    *,
+    started: float,
+    submitted: float | None,
+    completed: float,
+    category: FailureCategory,
+    code: FailureCode,
+    retryable: bool,
+    http_status: int | None = None,
+    provider_code: str | None = None,
+) -> TranscriptionResult:
+    return TranscriptionResult.failure(
+        TranscriptionFailure.create(
+            category,
+            code,
+            "ElevenLabs 转录失败",
+            retryable=retryable,
+            http_status=http_status,
+            provider_code=provider_code,
+        ),
+        _timing(started, submitted, completed),
+        transport={"http2": _HTTP2_ENABLED, "http_status": http_status},
+    )
 
 
 async def transcribe_with_retries(
@@ -238,27 +291,62 @@ async def transcribe_with_retries(
     max_retries: int,
     base_delay: float,
     extensions: PreparedRequestExtensions | None = None,
-) -> Tuple[str, int, float, float, bool]:
+) -> TranscriptionResult:
     """Retry wrapper for ElevenLabs synchronous STT.
 
-    Returns (text_result, status_code, t_submit, t_complete, http2_enabled).
+    Returns one typed terminal result; errors are never returned as transcript text.
     """
-    form = build_transcription_form(extensions)
+    try:
+        position = payload_buf.tell()
+        payload_buf.seek(0, io.SEEK_END)
+        payload_size = payload_buf.tell()
+        payload_buf.seek(position)
+    except Exception:
+        payload_size = None
+    if payload_size == 0:
+        completed = time.time()
+        return _failed(
+            started=time_start,
+            submitted=None,
+            completed=completed,
+            category=FailureCategory.INPUT,
+            code=FailureCode.INVALID_INPUT,
+            retryable=False,
+        )
+
+    try:
+        form = build_transcription_form(extensions)
+    except Exception as exc:
+        completed = time.time()
+        logger.exception("ElevenLabs request configuration failed")
+        missing_key = isinstance(exc, RuntimeError) and "ELEVENLABS_API_KEY" in str(exc)
+        return _failed(
+            started=time_start,
+            submitted=None,
+            completed=completed,
+            category=FailureCategory.CONFIGURATION,
+            code=(
+                FailureCode.MISSING_CREDENTIAL
+                if missing_key
+                else FailureCode.INVALID_CONFIGURATION
+            ),
+            retryable=False,
+            provider_code=type(exc).__name__,
+        )
 
     # File field
     fname = "mic.mp3" if payload_mime == "audio/mpeg" else "mic.wav"
 
-    text_result = ""
-    status_code = 0
-    t_submit = time.time()
-    t_complete = t_submit
+    t_submit: float | None = None
+    t_complete = time.time()
+    last_result: TranscriptionResult | None = None
 
     from httpx import (
         ReadTimeout,
+        ReadError,
         ConnectTimeout,
         ConnectError,
         RemoteProtocolError,
-        HTTPError,
     )
 
     for attempt in range(max_retries):
@@ -273,54 +361,129 @@ async def transcribe_with_retries(
             except Exception:
                 pass
 
-        client = await get_http_client()
+        try:
+            client = await get_http_client()
+        except Exception as exc:
+            t_complete = time.time()
+            logger.exception("ElevenLabs HTTP client initialization failed")
+            missing_key = isinstance(exc, RuntimeError) and "ELEVENLABS_API_KEY" in str(
+                exc
+            )
+            return _failed(
+                started=time_start,
+                submitted=None,
+                completed=t_complete,
+                category=FailureCategory.CONFIGURATION,
+                code=(
+                    FailureCode.MISSING_CREDENTIAL
+                    if missing_key
+                    else FailureCode.INVALID_CONFIGURATION
+                ),
+                retryable=False,
+                provider_code=type(exc).__name__,
+            )
 
         files = {"file": (fname, payload_buf, payload_mime)}
 
         try:
             t_submit = time.time()
-            text_result, status_code, t_complete = await _do_transcribe(
+            text_result, status_code, t_complete, parse_error = await _do_transcribe(
                 client, f"{get_api_base()}/v1/speech-to-text", form, files
             )
-            # Retry on transient server/networky status codes
-            if status_code >= 500 or status_code in (408, 429):
-                raise HTTPError("服务暂时不可用")
-            break
+            if parse_error:
+                return _failed(
+                    started=time_start,
+                    submitted=t_submit,
+                    completed=t_complete,
+                    category=FailureCategory.RESPONSE,
+                    code=FailureCode.RESPONSE_PARSE_ERROR,
+                    retryable=False,
+                    http_status=status_code,
+                )
+            if status_code < 400:
+                return TranscriptionResult.success(
+                    text_result or "",
+                    _timing(time_start, t_submit, t_complete),
+                    transport={"http2": _HTTP2_ENABLED, "http_status": status_code},
+                )
+            category, code, retryable = _http_failure(status_code)
+            last_result = _failed(
+                started=time_start,
+                submitted=t_submit,
+                completed=t_complete,
+                category=category,
+                code=code,
+                retryable=retryable,
+                http_status=status_code,
+            )
+            if not retryable:
+                return last_result
+        except asyncio.CancelledError:
+            t_complete = time.time()
+            return TranscriptionResult.cancelled(
+                CancellationReason.INPUT_CANCELLED,
+                _timing(time_start, t_submit, t_complete),
+                transport={"http2": _HTTP2_ENABLED},
+            )
         except (
             ReadTimeout,
+            ReadError,
             ConnectTimeout,
             ConnectError,
             RemoteProtocolError,
-            HTTPError,
             OSError,
-        ) as e:
+        ) as exc:
             t_complete = time.time()
-            try:
-                console.print(
-                    f"网络异常（第 {attempt + 1}/{max_retries} 次）：{e} | http2={_HTTP2_ENABLED} (ElevenLabs)",
-                    style="bright_yellow",
-                )
-            except Exception:
-                pass
+            logger.exception(
+                "ElevenLabs transport attempt failed",
+                extra={"attempt": attempt + 1, "max_retries": max_retries},
+            )
+            if isinstance(exc, (ReadTimeout, ConnectTimeout)):
+                category, code = FailureCategory.TIMEOUT, FailureCode.TIMED_OUT
+            elif isinstance(exc, RemoteProtocolError):
+                category, code = FailureCategory.PROTOCOL, FailureCode.PROTOCOL_ERROR
+            else:
+                category, code = FailureCategory.CONNECTION, FailureCode.CONNECT_FAILED
+            last_result = _failed(
+                started=time_start,
+                submitted=t_submit,
+                completed=t_complete,
+                category=category,
+                code=code,
+                retryable=True,
+                provider_code=type(exc).__name__,
+            )
             try:
                 await close_http_client()
             except Exception:
                 pass
-            if attempt + 1 >= max_retries:
-                try:
-                    console.print(
-                        "已达到最大重试次数，返回当前结果（可能为空）",
-                        style="bright_red",
-                    )
-                except Exception:
-                    pass
-                break
-            delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
-            import asyncio
+        except Exception as exc:
+            t_complete = time.time()
+            logger.exception("ElevenLabs unexpected transcription failure")
+            return _failed(
+                started=time_start,
+                submitted=t_submit,
+                completed=t_complete,
+                category=FailureCategory.INTERNAL,
+                code=FailureCode.INTERNAL_ERROR,
+                retryable=False,
+                provider_code=type(exc).__name__,
+            )
 
+        if attempt + 1 < max_retries:
+            delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
             await asyncio.sleep(delay)
 
-    return text_result, status_code, t_submit, t_complete, _HTTP2_ENABLED
+    if last_result is not None:
+        return last_result
+    return _failed(
+        started=time_start,
+        submitted=t_submit,
+        completed=t_complete,
+        category=FailureCategory.INTERNAL,
+        code=FailureCode.INTERNAL_ERROR,
+        retryable=False,
+    )
 
 
 def http2_enabled() -> bool:

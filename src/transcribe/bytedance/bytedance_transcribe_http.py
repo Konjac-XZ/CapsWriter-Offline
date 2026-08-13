@@ -3,14 +3,24 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import logging
 import time
 import uuid
-from typing import Any, Dict, Tuple
+from dataclasses import dataclass, replace
+from typing import Any
 
 import httpx
 
 from src.infra.cosmic import console
-from src.provider.domain import TranscriptionRequest
+from src.infra.runtime_logging import log_exception
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    TranscriptionFailure,
+    TranscriptionRequest,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_float as ps_get_float,
@@ -24,6 +34,7 @@ _DEFAULT_RESOURCE_ID = "volc.bigasr.auc_turbo"
 _SUCCESS_CODE = "20000000"
 _SILENT_AUDIO_CODE = "20000003"
 _MAX_AUDIO_BYTES = 100 * 1024 * 1024
+_LOGGER = logging.getLogger("capswriter.transcribe.bytedance.http")
 
 
 class ByteDanceHTTPError(RuntimeError):
@@ -39,6 +50,15 @@ class ByteDanceHTTPError(RuntimeError):
         self.status_code = status_code
         self.api_status_code = api_status_code
         self.log_id = log_id
+
+
+@dataclass(slots=True)
+class _TransportAttempt:
+    text: str
+    status: int
+    submitted_at: float
+    completed_at: float
+    metadata: dict[str, Any]
 
 
 def get_api_key() -> str:
@@ -247,7 +267,7 @@ async def _transcribe_once(
     audio: bytes,
     payload_mime: str,
     extensions: PreparedRequestExtensions | None = None,
-) -> tuple[str, int, float, float, dict[str, Any]]:
+) -> _TransportAttempt:
     request_id = str(uuid.uuid4())
     body = build_request_body(
         audio,
@@ -271,7 +291,7 @@ async def _transcribe_once(
         raise _api_error(response)
     text = extract_transcript(payload)
     status = 200 if text else 204
-    return (
+    return _TransportAttempt(
         text,
         status,
         t_submit,
@@ -295,22 +315,22 @@ async def transcribe_with_retries(
     base_delay: float,
     *,
     extensions: PreparedRequestExtensions | None = None,
-) -> Tuple[str, int, float, float, Dict[str, Any]]:
-    del task_id, time_start, record_stop
+) -> TranscriptionResult:
+    del task_id, record_stop
     now = time.time()
     try:
         build_headers(str(uuid.uuid4()))
     except RuntimeError as exc:
         console.print(str(exc), style="bright_red")
-        return (
-            "",
-            0,
-            now,
-            now,
-            {
-                "provider": "bytedance",
-                "error": str(exc),
-            },
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.CONFIGURATION,
+                FailureCode.MISSING_CREDENTIAL,
+                "豆包转录服务凭据未配置",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, now),
+            transport={"provider": "bytedance"},
         )
 
     payload_buf.seek(0)
@@ -323,15 +343,21 @@ async def transcribe_with_retries(
             extensions=extensions,
         )
     except ValueError as exc:
-        return (
-            "",
-            0,
-            now,
-            time.time(),
-            {
-                "provider": "bytedance",
-                "error": str(exc),
-            },
+        complete = time.time()
+        code = (
+            FailureCode.INPUT_TOO_LARGE
+            if "exceeds" in str(exc).lower()
+            else FailureCode.INVALID_INPUT
+        )
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.INPUT,
+                code,
+                "音频输入无效",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, complete),
+            transport={"provider": "bytedance"},
         )
 
     attempts = max(1, max_retries + 1)
@@ -340,11 +366,34 @@ async def transcribe_with_retries(
     async with httpx.AsyncClient(http2=True, timeout=timeout) as client:
         for attempt in range(attempts):
             try:
-                return await _transcribe_once(
+                attempt_result = await _transcribe_once(
                     client,
                     audio,
                     payload_mime,
                     extensions,
+                )
+                text = attempt_result.text
+                status = attempt_result.status
+                submitted = attempt_result.submitted_at
+                completed = attempt_result.completed_at
+                meta = attempt_result.metadata
+                timing = TranscriptionTiming(time_start, submitted, completed)
+                if text:
+                    return TranscriptionResult.success(text, timing, transport=meta)
+                if meta.get("api_status_code") == _SILENT_AUDIO_CODE:
+                    return TranscriptionResult.empty(timing, transport=meta)
+                return TranscriptionResult.failure(
+                    TranscriptionFailure.create(
+                        FailureCategory.RESPONSE,
+                        FailureCode.RESPONSE_PARSE_ERROR,
+                        "豆包转录服务返回了无法解析的识别结果",
+                        retryable=False,
+                        http_status=status,
+                        provider_code=meta.get("api_status_code"),
+                        log_id=meta.get("log_id"),
+                    ),
+                    timing,
+                    transport=meta,
                 )
             except asyncio.CancelledError:
                 raise
@@ -356,18 +405,27 @@ async def transcribe_with_retries(
 
     error = f"{last_error.__class__.__name__}: {last_error}"
     console.print(f"豆包非流式 ASR 转写失败：{error}", style="bright_red")
+    event_id = log_exception(
+        _LOGGER,
+        "ERROR",
+        "transcription.request_failed",
+        "ByteDance transcription request failed",
+        last_error,
+        provider_id="bytedance",
+    )
     status_code = 502
-    if isinstance(last_error, ByteDanceHTTPError) and last_error.status_code >= 400:
+    if isinstance(last_error, ByteDanceHTTPError) and last_error.status_code:
         status_code = last_error.status_code
-    return (
-        "",
-        status_code,
-        now,
-        time.time(),
-        {
+    complete = time.time()
+    return TranscriptionResult.failure(
+        replace(
+            _failure_from_exception(last_error, status_code),
+            event_id=event_id,
+        ),
+        TranscriptionTiming(time_start, now, complete),
+        transport={
             "provider": "bytedance",
             "resource_id": get_resource_id(),
-            "error": error,
             "log_id": (
                 last_error.log_id
                 if isinstance(last_error, ByteDanceHTTPError)
@@ -384,7 +442,7 @@ async def transcribe_with_retries(
 
 async def transcribe_prepared_request(
     request: TranscriptionRequest,
-) -> Tuple[str, int, float, float, Dict[str, Any]]:
+) -> TranscriptionResult:
     """Typed transport entry point for ``ByteDanceProvider`` migration."""
 
     return await transcribe_with_retries(
@@ -396,4 +454,72 @@ async def transcribe_prepared_request(
         request.max_retries,
         request.base_delay,
         extensions=request.extensions,
+    )
+
+
+def _failure_from_exception(exc: Exception, status: int) -> TranscriptionFailure:
+    if isinstance(exc, httpx.TimeoutException) or status == 408:
+        category, code, retryable = (
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            True,
+        )
+    elif isinstance(exc, httpx.RemoteProtocolError):
+        category, code, retryable = (
+            FailureCategory.PROTOCOL,
+            FailureCode.PROTOCOL_ERROR,
+            True,
+        )
+    elif isinstance(exc, (httpx.NetworkError, OSError)):
+        category, code, retryable = (
+            FailureCategory.CONNECTION,
+            FailureCode.CONNECT_FAILED,
+            True,
+        )
+    elif status == 401:
+        category, code, retryable = (
+            FailureCategory.AUTHENTICATION,
+            FailureCode.AUTHENTICATION_FAILED,
+            False,
+        )
+    elif status == 403:
+        category, code, retryable = (
+            FailureCategory.AUTHORIZATION,
+            FailureCode.PERMISSION_DENIED,
+            False,
+        )
+    elif status == 429:
+        category, code, retryable = (
+            FailureCategory.RATE_LIMIT,
+            FailureCode.RATE_LIMITED,
+            True,
+        )
+    elif status >= 500:
+        category, code, retryable = (
+            FailureCategory.HTTP,
+            FailureCode.UPSTREAM_UNAVAILABLE,
+            True,
+        )
+    elif isinstance(exc, ByteDanceHTTPError):
+        category, code, retryable = (
+            FailureCategory.PROVIDER,
+            FailureCode.PROVIDER_ERROR,
+            _should_retry(exc),
+        )
+    else:
+        category, code, retryable = (
+            FailureCategory.INTERNAL,
+            FailureCode.INTERNAL_ERROR,
+            False,
+        )
+    return TranscriptionFailure.create(
+        category,
+        code,
+        "豆包转录服务请求失败",
+        retryable=retryable,
+        http_status=status or None,
+        provider_code=(
+            exc.api_status_code if isinstance(exc, ByteDanceHTTPError) else None
+        ),
+        log_id=exc.log_id if isinstance(exc, ByteDanceHTTPError) else None,
     )

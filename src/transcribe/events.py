@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Mapping, TypeAlias, Any
+from typing import Any, Mapping, TypeAlias
 
 from src.provider.domain import (
     CancellationReason,
-    RevisionStability,
     TranscriptionFailure,
+    TranscriptionRevision,
     TranscriptionTiming,
 )
 
@@ -18,7 +19,6 @@ from src.provider.domain import (
 @dataclass(frozen=True, slots=True)
 class TranscriptionEventBase:
     task_id: str
-    timing: TranscriptionTiming
     model: Mapping[str, Any] = field(default_factory=dict)
     emitted_at: float = field(default_factory=time.time)
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -26,44 +26,57 @@ class TranscriptionEventBase:
 
 @dataclass(frozen=True, slots=True)
 class TranscriptionRevisionEvent(TranscriptionEventBase):
-    text: str = ""
-    revision: int = 0
-    stability: RevisionStability = RevisionStability.REVISABLE
+    revision: TranscriptionRevision | None = None
 
     def __post_init__(self) -> None:
-        if not self.text.strip():
-            raise ValueError("Revision event text cannot be empty")
-        if self.revision < 1:
-            raise ValueError("Revision number must be positive")
+        if self.revision is None:
+            raise ValueError("Revision event requires a transcript revision")
 
 
 @dataclass(frozen=True, slots=True)
 class TranscriptionFinalEvent(TranscriptionEventBase):
     text: str = ""
-    polish_prefetch_task: object | None = None
+    timing: TranscriptionTiming | None = None
+    polish_prefetch_task: asyncio.Task[Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.text.strip():
             raise ValueError("Final transcript text cannot be empty")
+        if self.timing is None:
+            raise ValueError("Final event requires timing")
 
 
 @dataclass(frozen=True, slots=True)
 class TranscriptionEmptyEvent(TranscriptionEventBase):
-    pass
+    timing: TranscriptionTiming | None = None
+
+    def __post_init__(self) -> None:
+        if self.timing is None:
+            raise ValueError("Empty event requires timing")
 
 
 @dataclass(frozen=True, slots=True)
 class TranscriptionFailureEvent(TranscriptionEventBase):
     failure: TranscriptionFailure | None = None
+    timing: TranscriptionTiming | None = None
 
     def __post_init__(self) -> None:
         if self.failure is None:
             raise ValueError("Failure event requires a failure")
+        if self.timing is None:
+            raise ValueError("Failure event requires timing")
 
 
 @dataclass(frozen=True, slots=True)
 class TranscriptionCancelledEvent(TranscriptionEventBase):
-    reason: CancellationReason = CancellationReason.INPUT_CANCELLED
+    reason: CancellationReason | None = None
+    timing: TranscriptionTiming | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason is None:
+            raise ValueError("Cancelled event requires a reason")
+        if self.timing is None:
+            raise ValueError("Cancelled event requires timing")
 
 
 TranscriptionEvent: TypeAlias = (

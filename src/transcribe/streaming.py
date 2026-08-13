@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Tuple
-
 import numpy as np
 
-from src.provider.domain import ResolvedModel
+from src.provider.domain import ResolvedModel, TranscriptionResult
 from src.provider.provider_settings import use_resolved_model
 
 
@@ -21,8 +19,8 @@ class StreamingTranscriptionSession(ABC):
         """Send one float32 audio chunk captured at 48 kHz."""
 
     @abstractmethod
-    async def finish(self) -> Tuple[str, int, float, float, Dict[str, Any]]:
-        """Finish input and return final transcript tuple."""
+    async def finish(self) -> TranscriptionResult:
+        """Finish input and return exactly one typed terminal outcome."""
 
     @abstractmethod
     async def cancel(self) -> None:
@@ -46,9 +44,10 @@ class BoundStreamingTranscriptionSession(StreamingTranscriptionSession):
         with use_resolved_model(self._model):
             await self._delegate.send_audio(audio_chunk)
 
-    async def finish(self) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def finish(self) -> TranscriptionResult:
         with use_resolved_model(self._model):
-            return await self._delegate.finish()
+            result = await self._delegate.finish()
+        return result.with_model_metadata(self._model)
 
     async def cancel(self) -> None:
         with use_resolved_model(self._model):

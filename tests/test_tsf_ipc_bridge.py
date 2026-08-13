@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import uuid
 
@@ -125,6 +126,43 @@ def test_bridge_sends_full_text_revisions_then_commits(enable_bridge):
         CompositionStyle.POLISHING,
         0,
     ]
+
+
+def test_bridge_exposes_broker_lifecycle(enable_bridge):
+    class LifecycleBroker(FakeBroker):
+        async def wait_for_lifecycle(self):
+            raise RuntimeError("accept stopped")
+
+    bridge = TsfSpeechTipBridge(LifecycleBroker())
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match="accept stopped"):
+            await bridge.wait_until_stopped()
+
+    asyncio.run(exercise())
+
+
+def test_native_diagnostic_without_level_defaults_to_info(enable_bridge, caplog):
+    broker = FakeBroker()
+    TsfSpeechTipBridge(broker)
+    payload = json.dumps(
+        {
+            "event": "tsf.pipe.connected",
+            "message": "Native TIP connected to the core TSF pipe",
+            "run_id": "native-run",
+            "event_id": "native-event",
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger="capswriter.tsf.bridge"):
+        broker.emit_event(
+            Frame(Operation.NATIVE_DIAGNOSTIC, uuid.uuid4(), 0, text=payload)
+        )
+
+    record = next(
+        item for item in caplog.records if item.message.startswith("Native TIP")
+    )
+    assert record.levelno == logging.INFO
 
 
 def test_applied_request_is_hidden_from_info_and_available_at_trace(

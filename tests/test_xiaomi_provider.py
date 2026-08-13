@@ -1,13 +1,21 @@
 import asyncio
 import base64
+import io
 import json
 from types import MappingProxyType
-from typing import Any, cast
 
 import httpx
+import pytest
 
-from src.infra.cosmic import Cosmic
-from src.provider.domain import InputMode, ModelRef, ResolvedModel
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    InputMode,
+    ModelRef,
+    ResolvedModel,
+    RevisionStability,
+    TranscriptionOutcome,
+)
 from src.transcribe.contracts import (
     BackendTarget,
     EndpointingOptions,
@@ -252,7 +260,7 @@ def test_extract_text_reads_chat_completion_message():
         def json(self):
             return {"choices": [{"message": {"content": "hello world"}}]}
 
-    assert xiaomi._extract_text(DummyResponse()) == "hello world"
+    assert xiaomi._extract_text(DummyResponse()) == (True, "hello world")
 
 
 def test_extract_stream_text_reads_openai_chat_delta():
@@ -281,12 +289,11 @@ def test_stream_transcribe_joins_deltas_and_emits_cumulative_text(monkeypatch):
     )
     emitted = []
 
-    async def capture_delta(*args):
-        emitted.append(args[1])
+    async def capture_revision(revision):
+        emitted.append(revision)
 
-    monkeypatch.setattr(xiaomi, "_emit_transcript_delta", capture_delta)
     timestamps = iter([10.0, 10.0, 10.1, 10.2, 10.3])
-    monkeypatch.setattr(xiaomi.time, "time", lambda: next(timestamps))
+    monkeypatch.setattr(xiaomi.time, "time", lambda: next(timestamps, 10.3))
 
     async def run_case():
         async with httpx.AsyncClient(transport=transport) as client:
@@ -295,36 +302,269 @@ def test_stream_transcribe_joins_deltas_and_emits_cumulative_text(monkeypatch):
                 "https://example.test/v1/chat/completions",
                 {},
                 {"stream": True},
+                1.0,
+                attempt=1,
+                revision_sink=capture_revision,
+            )
+
+    result = asyncio.run(run_case())
+
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.text == "hello world"
+    assert result.timing.submitted_at == 10.0
+    assert result.timing.completed_at >= 10.1
+    assert [revision.text for revision in emitted] == ["hello", "hello world"]
+    assert all(
+        revision.stability is RevisionStability.REVISABLE for revision in emitted
+    )
+
+
+def test_stream_provider_error_never_reaches_revision_sink():
+    body = (
+        'data: {"type":"error","error":{"code":"rate_limited",'
+        '"message":"private upstream detail"}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=body, request=request)
+    )
+    revisions = []
+
+    async def capture_revision(revision):
+        revisions.append(revision)
+
+    async def run_case():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await xiaomi.stream_transcribe(
+                client,
+                "https://example.test/v1/chat/completions",
+                {},
+                {"stream": True},
+                1.0,
+                attempt=1,
+                revision_sink=capture_revision,
+            )
+
+    result = asyncio.run(run_case())
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.category is FailureCategory.PROVIDER
+    assert result.failure.code is FailureCode.PROVIDER_ERROR
+    assert result.failure.provider_code == "rate_limited"
+    assert "private upstream detail" not in result.failure.safe_message
+    assert revisions == []
+
+
+def test_stream_without_completion_is_failure_even_after_partial():
+    body = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=body, request=request)
+    )
+    revisions = []
+
+    async def capture_revision(revision):
+        revisions.append(revision)
+
+    async def run_case():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await xiaomi.stream_transcribe(
+                client,
+                "https://example.test/v1/chat/completions",
+                {},
+                {"stream": True},
+                1.0,
+                attempt=1,
+                revision_sink=capture_revision,
+            )
+
+    result = asyncio.run(run_case())
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.category is FailureCategory.PROTOCOL
+    assert [revision.text for revision in revisions] == ["partial"]
+
+
+def test_stream_done_without_text_is_confirmed_empty():
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text="data: [DONE]\n\n", request=request)
+    )
+
+    async def run_case():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await xiaomi.stream_transcribe(
+                client,
+                "https://example.test/v1/chat/completions",
+                {},
+                {"stream": True},
+                1.0,
+                attempt=1,
+            )
+
+    result = asyncio.run(run_case())
+
+    assert result.outcome is TranscriptionOutcome.EMPTY
+    assert result.text == ""
+
+
+def test_missing_api_key_is_structured_failure(monkeypatch):
+    monkeypatch.setattr(xiaomi, "get_api_key", lambda: "")
+
+    result = asyncio.run(
+        xiaomi.transcribe_with_retries(
+            io.BytesIO(b"audio"), "audio/wav", "task-1", 1.0, 2.0, 1, 0.0
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.timing.submitted_at is None
+    assert result.failure is not None
+    assert result.failure.category is FailureCategory.CONFIGURATION
+    assert result.failure.code is FailureCode.MISSING_CREDENTIAL
+    assert result.failure.retryable is False
+
+
+def test_empty_audio_is_invalid_input_before_submit(monkeypatch):
+    monkeypatch.setattr(xiaomi, "get_api_key", lambda: "test-key")
+
+    result = asyncio.run(
+        xiaomi.transcribe_with_retries(
+            io.BytesIO(), "audio/wav", "task-1", 1.0, 2.0, 1, 0.0
+        )
+    )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.timing.submitted_at is None
+    assert result.failure is not None
+    assert result.failure.category is FailureCategory.INPUT
+    assert result.failure.code is FailureCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize(
+    ("status", "category", "code", "retryable"),
+    [
+        (401, FailureCategory.AUTHENTICATION, FailureCode.AUTHENTICATION_FAILED, False),
+        (403, FailureCategory.AUTHORIZATION, FailureCode.PERMISSION_DENIED, False),
+        (408, FailureCategory.TIMEOUT, FailureCode.TIMED_OUT, True),
+        (429, FailureCategory.RATE_LIMIT, FailureCode.RATE_LIMITED, True),
+        (500, FailureCategory.HTTP, FailureCode.UPSTREAM_UNAVAILABLE, True),
+        (422, FailureCategory.HTTP, FailureCode.HTTP_ERROR, False),
+    ],
+)
+def test_http_status_failure_mapping(status, category, code, retryable):
+    failure = xiaomi._failure_for_status(status)
+
+    assert failure.category is category
+    assert failure.code is code
+    assert failure.retryable is retryable
+    assert failure.http_status == status
+
+
+def test_nonstream_empty_transcript_is_empty_outcome(monkeypatch):
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "  "}}]},
+            request=request,
+        )
+    )
+    monkeypatch.setattr(xiaomi, "get_api_key", lambda: "test-key")
+    monkeypatch.setattr(xiaomi, "is_streaming_enabled", lambda: False)
+
+    async def run_case():
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(xiaomi, "get_http_client", lambda: client)
+            return await xiaomi.transcribe_with_retries(
+                io.BytesIO(b"audio"),
+                "audio/wav",
                 "task-1",
                 1.0,
                 2.0,
+                1,
+                0.0,
             )
 
-    text, status, t_submit, t_complete, _ = asyncio.run(run_case())
+    result = asyncio.run(run_case())
 
-    assert text == "hello world"
-    assert status == 200
-    assert t_submit == 10.0
-    assert t_complete == 10.3
-    assert emitted == ["hello", "hello world"]
+    assert result.outcome is TranscriptionOutcome.EMPTY
+    assert result.text == ""
 
 
-def test_xiaomi_cumulative_delta_is_marked_as_full_text_revision():
-    messages = []
+def test_nonstream_missing_transcript_is_response_failure(monkeypatch):
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"usage": {}}, request=request)
+    )
+    monkeypatch.setattr(xiaomi, "get_api_key", lambda: "test-key")
+    monkeypatch.setattr(xiaomi, "is_streaming_enabled", lambda: False)
 
-    class Queue:
-        async def put(self, message):
-            messages.append(message)
+    async def run_case():
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(xiaomi, "get_http_client", lambda: client)
+            return await xiaomi.transcribe_with_retries(
+                io.BytesIO(b"audio"),
+                "audio/wav",
+                "task-1",
+                1.0,
+                2.0,
+                1,
+                0.0,
+            )
 
-    missing = object()
-    original_queue = getattr(Cosmic, "queue_out", missing)
-    Cosmic.queue_out = cast(Any, Queue())
-    try:
-        asyncio.run(xiaomi._emit_transcript_delta("task-1", "累计全文", 1.0, 2.0, 3.0))
-    finally:
-        if original_queue is missing:
-            delattr(Cosmic, "queue_out")
-        else:
-            Cosmic.queue_out = cast(Any, original_queue)
+    result = asyncio.run(run_case())
 
-    assert messages[0]["transcript_revision_mode"] == "full_text"
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.category is FailureCategory.RESPONSE
+    assert result.failure.code is FailureCode.RESPONSE_PARSE_ERROR
+
+
+@pytest.mark.parametrize(
+    ("exception", "category", "code"),
+    [
+        (httpx.ReadError(""), FailureCategory.CONNECTION, FailureCode.CONNECT_FAILED),
+        (httpx.ReadTimeout(""), FailureCategory.TIMEOUT, FailureCode.TIMED_OUT),
+        (
+            httpx.RemoteProtocolError(""),
+            FailureCategory.PROTOCOL,
+            FailureCode.PROTOCOL_ERROR,
+        ),
+    ],
+)
+def test_empty_message_network_exception_has_safe_failure(
+    monkeypatch, caplog, exception, category, code
+):
+    class FailingClient:
+        async def post(self, *args, **kwargs):
+            raise exception
+
+    monkeypatch.setattr(xiaomi, "get_api_key", lambda: "test-key")
+    monkeypatch.setattr(xiaomi, "is_streaming_enabled", lambda: False)
+    monkeypatch.setattr(xiaomi, "get_http_client", FailingClient)
+    monkeypatch.setattr(xiaomi, "close_http_client", lambda: asyncio.sleep(0))
+
+    with caplog.at_level("ERROR", logger="capswriter.transcribe.xiaomi"):
+        result = asyncio.run(
+            xiaomi.transcribe_with_retries(
+                io.BytesIO(b"audio"),
+                "audio/wav",
+                "task-1",
+                1.0,
+                2.0,
+                1,
+                0.0,
+            )
+        )
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.category is category
+    assert result.failure.code is code
+    assert result.failure.safe_message.strip()
+    assert type(exception).__name__ in caplog.text

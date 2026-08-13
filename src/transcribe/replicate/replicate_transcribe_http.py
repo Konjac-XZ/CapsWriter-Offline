@@ -1,17 +1,39 @@
 import base64
+import asyncio
 import io
+import logging
 import os
-import time
 import random
-from typing import Tuple
+import time
+from collections.abc import Iterable
+from typing import cast
+
+import httpx
 
 from src.infra.cosmic import console
+from src.provider.domain import (
+    CancellationReason,
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.transcribe.contracts import PreparedRequestExtensions
-from src.transcribe.openai.openai_transcribe_http import emit_transcript_delta
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_str as ps_get_str,
 )
+
+
+logger = logging.getLogger("capswriter.transcribe.replicate")
+
+
+class _ReplicateResponseError(Exception):
+    pass
 
 
 def _get_model() -> str:
@@ -161,6 +183,28 @@ def build_transcription_inputs(
     return inputs
 
 
+def _normalize_output(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        payload = cast(dict[str, object], value)
+        if payload.get("error") is not None:
+            raise _ReplicateResponseError("Replicate returned an error event")
+        for key in ("text", "output"):
+            if key in payload:
+                return _normalize_output(payload[key])
+        raise _ReplicateResponseError("Replicate response omitted transcript")
+    if isinstance(value, Iterable) and not isinstance(value, (bytes, bytearray)):
+        return "".join(_normalize_output(item) for item in value)
+    event_name = getattr(value, "event", None)
+    if event_name == "error":
+        raise _ReplicateResponseError("Replicate returned an error event")
+    data = getattr(value, "data", None)
+    if isinstance(data, str):
+        return data
+    raise _ReplicateResponseError("Unsupported Replicate response payload")
+
+
 async def _incremental_results_run(
     audio_input,
     language: str,
@@ -170,7 +214,8 @@ async def _incremental_results_run(
     prompt: str | None = None,
     temperature: float | None = None,
     extensions: PreparedRequestExtensions | None = None,
-) -> Tuple[str, int, float, float]:
+    revision_sink: RevisionSink | None = None,
+) -> TranscriptionResult:
     import replicate
 
     model = _get_model()
@@ -190,24 +235,38 @@ async def _incremental_results_run(
     try:
         for event in replicate.stream(model, input=inputs):
             # Each event renders to the next chunk of text
-            chunk = str(event)
+            chunk = _normalize_output(event)
             if not chunk:
                 continue
             current += chunk
             now = time.time()
             if now - last_emit >= 0.05:
                 last_emit = now
-                await emit_transcript_delta(
-                    task_id, current, time_start, record_stop, t_submit
-                )
-    except Exception as e:
-        console.print(f"Replicate 增量转录结果异常：{e}", style="bright_yellow")
-        # Treat as failure; caller may retry without incremental result delivery.
-        t_complete = time.time()
-        return current, 503, t_submit, t_complete
+                if revision_sink is not None:
+                    await revision_sink(
+                        TranscriptionRevision(
+                            current,
+                            RevisionStability.APPEND_ONLY,
+                            emitted_at=now,
+                        )
+                    )
+    except Exception as exc:
+        completed = time.time()
+        logger.exception("Replicate streaming transcription failed")
+        return _failure_result(
+            exc,
+            time_start,
+            t_submit,
+            completed,
+            transport={"streaming": True},
+        )
 
     t_complete = time.time()
-    return current, 200, t_submit, t_complete
+    return TranscriptionResult.success(
+        current,
+        _timing(time_start, t_submit, t_complete),
+        transport={"streaming": True},
+    )
 
 
 async def _nonstream_run(
@@ -216,7 +275,8 @@ async def _nonstream_run(
     prompt: str | None = None,
     temperature: float | None = None,
     extensions: PreparedRequestExtensions | None = None,
-) -> Tuple[str, int, float, float]:
+    time_start: float = 0.0,
+) -> TranscriptionResult:
     import replicate
 
     model = _get_model()
@@ -234,16 +294,111 @@ async def _nonstream_run(
     try:
         text = replicate.run(model, input=inputs)
         t_complete = time.time()
-        # replicate.run may return a list/iterator or dict depending on model; normalize to str
-        if isinstance(text, (list, tuple)):
-            text = "".join(str(x) for x in text)
-        elif not isinstance(text, str):
-            text = str(text)
-        return text, 200, t_submit, t_complete
-    except Exception as e:
+        text = _normalize_output(text)
+        return TranscriptionResult.success(
+            text,
+            _timing(time_start, t_submit, t_complete),
+            transport={"streaming": False},
+        )
+    except Exception as exc:
         t_complete = time.time()
-        console.print(f"Replicate 转录异常：{e}", style="bright_yellow")
-        return "", 503, t_submit, t_complete
+        logger.exception("Replicate transcription failed")
+        return _failure_result(
+            exc,
+            time_start,
+            t_submit,
+            t_complete,
+            transport={"streaming": False},
+        )
+
+
+def _timing(
+    started: float, submitted: float | None, completed: float
+) -> TranscriptionTiming:
+    effective_start = started if started > 0 and started <= completed else completed
+    effective_submit = submitted
+    if effective_submit is not None and not (
+        effective_start <= effective_submit <= completed
+    ):
+        effective_submit = None
+    return TranscriptionTiming(effective_start, effective_submit, completed)
+
+
+def _failure_result(
+    exc: BaseException,
+    started: float,
+    submitted: float | None,
+    completed: float,
+    *,
+    transport: dict[str, object] | None = None,
+) -> TranscriptionResult:
+    status = getattr(exc, "status", None)
+    http_status = status if isinstance(status, int) else None
+    if http_status is not None:
+        category, code, retryable = _http_failure(http_status)
+    elif isinstance(
+        exc,
+        (TimeoutError, asyncio.TimeoutError, httpx.ReadTimeout, httpx.ConnectTimeout),
+    ):
+        category = FailureCategory.TIMEOUT
+        code = FailureCode.TIMED_OUT
+        retryable = True
+    elif isinstance(exc, ValueError):
+        category = FailureCategory.INPUT
+        code = FailureCode.INVALID_INPUT
+        retryable = False
+    elif isinstance(exc, httpx.RemoteProtocolError):
+        category = FailureCategory.PROTOCOL
+        code = FailureCode.PROTOCOL_ERROR
+        retryable = True
+    elif isinstance(
+        exc, (ConnectionError, OSError, httpx.ConnectError, httpx.ReadError)
+    ):
+        category = FailureCategory.CONNECTION
+        code = FailureCode.CONNECT_FAILED
+        retryable = True
+    elif isinstance(exc, _ReplicateResponseError):
+        category = FailureCategory.RESPONSE
+        code = FailureCode.RESPONSE_PARSE_ERROR
+        retryable = False
+    elif isinstance(exc, RuntimeError) and "REPLICATE_API_TOKEN" in str(exc):
+        category = FailureCategory.CONFIGURATION
+        code = FailureCode.MISSING_CREDENTIAL
+        retryable = False
+    else:
+        category = FailureCategory.PROVIDER
+        code = FailureCode.PROVIDER_ERROR
+        retryable = False
+    failure = TranscriptionFailure.create(
+        category,
+        code,
+        "Replicate 转录失败",
+        retryable=retryable,
+        http_status=http_status,
+        provider_code=type(exc).__name__,
+    )
+    failure_transport = dict(transport or {})
+    if http_status is not None:
+        failure_transport["http_status"] = http_status
+    return TranscriptionResult.failure(
+        failure,
+        _timing(started, submitted, completed),
+        transport=failure_transport,
+    )
+
+
+def _http_failure(status: int) -> tuple[FailureCategory, FailureCode, bool]:
+    if status == 401:
+        return FailureCategory.AUTHENTICATION, FailureCode.AUTHENTICATION_FAILED, False
+    if status == 403:
+        return FailureCategory.AUTHORIZATION, FailureCode.PERMISSION_DENIED, False
+    if status == 408:
+        return FailureCategory.TIMEOUT, FailureCode.TIMED_OUT, True
+    if status == 429:
+        return FailureCategory.RATE_LIMIT, FailureCode.RATE_LIMITED, True
+    if status >= 500:
+        return FailureCategory.HTTP, FailureCode.UPSTREAM_UNAVAILABLE, True
+    return FailureCategory.HTTP, FailureCode.HTTP_ERROR, False
 
 
 async def transcribe_with_retries(
@@ -259,15 +414,16 @@ async def transcribe_with_retries(
     prompt: str | None = None,
     temperature: float | None = None,
     extensions: PreparedRequestExtensions | None = None,
-) -> Tuple[str, int, float, float]:
+    revision_sink: RevisionSink | None = None,
+) -> TranscriptionResult:
     """Replicate retry wrapper. Tries incremental results first, then falls back with backoff."""
-    _ensure_token()
-    payload_bytes = _payload_bytes(payload_buf)
-
-    text_result = ""
-    status_code = 0
-    t_submit = time.time()
-    t_complete = t_submit
+    try:
+        _ensure_token()
+        payload_bytes = _payload_bytes(payload_buf)
+    except Exception as exc:
+        completed = time.time()
+        logger.exception("Replicate request preparation failed")
+        return _failure_result(exc, time_start, None, completed)
 
     transport_mode = _get_audio_transport_mode()
     if _replicate_debug():
@@ -286,16 +442,12 @@ async def transcribe_with_retries(
 
     # Send audio directly to Replicate. Incremental result delivery is attempted once;
     # fall back to sync with retries.
+    last_result: TranscriptionResult | None = None
     for attempt in range(max_retries):
         try:
             if enable_incremental_results and attempt == 0:
                 incremental_input = _build_audio_input()
-                (
-                    text_result,
-                    status_code,
-                    t_submit,
-                    t_complete,
-                ) = await _incremental_results_run(
+                last_result = await _incremental_results_run(
                     incremental_input,
                     language,
                     task_id,
@@ -304,28 +456,47 @@ async def transcribe_with_retries(
                     prompt,
                     temperature,
                     extensions,
+                    revision_sink,
                 )
-                if status_code == 200:
-                    break
+                if last_result.failure is None:
+                    return last_result
             # Non-incremental path or retry after incremental result delivery failure
             run_input = _build_audio_input()
-            text_result, status_code, t_submit, t_complete = await _nonstream_run(
-                run_input, language, prompt, temperature, extensions
+            last_result = await _nonstream_run(
+                run_input,
+                language,
+                prompt,
+                temperature,
+                extensions,
+                time_start,
             )
-            if status_code == 200:
-                break
-        except Exception as e:
-            t_complete = time.time()
-            console.print(
-                f"Replicate 转录异常（第 {attempt + 1}/{max_retries} 次）：{e}",
-                style="bright_yellow",
+            if last_result.failure is None or not last_result.failure.retryable:
+                return last_result
+        except asyncio.CancelledError:
+            completed = time.time()
+            return TranscriptionResult.cancelled(
+                CancellationReason.INPUT_CANCELLED,
+                _timing(time_start, None, completed),
             )
+        except Exception as exc:
+            completed = time.time()
+            logger.exception(
+                "Replicate transcription attempt failed",
+                extra={"attempt": attempt + 1, "max_retries": max_retries},
+            )
+            last_result = _failure_result(exc, time_start, None, completed)
 
         if attempt + 1 >= max_retries:
             break
         delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
-        import asyncio
-
         await asyncio.sleep(delay)
 
-    return text_result, status_code, t_submit, t_complete
+    if last_result is not None:
+        return last_result
+    completed = time.time()
+    return _failure_result(
+        RuntimeError("No Replicate attempt was made"),
+        time_start,
+        None,
+        completed,
+    )

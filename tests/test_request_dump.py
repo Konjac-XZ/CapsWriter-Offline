@@ -9,6 +9,8 @@ from src.provider.domain import (
     ModelRef,
     ResolvedModel,
     TranscriptionRequest,
+    TranscriptionResult,
+    TranscriptionTiming,
 )
 from src.provider.provider_settings import use_resolved_model
 from src.transcribe import request_dump
@@ -41,8 +43,10 @@ class _Adapter(TranscriptionProvider):
     def name(self) -> str:
         return "openai"
 
-    async def transcribe(self, *args, **kwargs):
-        return "text", 200, 1.0, 2.0, {}
+    async def _transcribe_prepared(self, request):
+        return TranscriptionResult.success(
+            "text", TranscriptionTiming(request.time_start, 1.0, 2.0)
+        )
 
 
 def _request(enabled: bool) -> TranscriptionRequest:

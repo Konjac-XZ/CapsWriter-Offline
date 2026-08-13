@@ -5,17 +5,29 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 import time
 import uuid
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Dict, Tuple
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 import numpy as np
 import websockets
 
-from src.infra.cosmic import Cosmic
+from src.infra.runtime_logging import log_exception
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_int as ps_get_int,
@@ -31,6 +43,7 @@ _DEFAULT_HOST = "asr.cloud.tencent.com"
 _DEFAULT_ENGINE = "Hy-ASR-3.0-preview"
 _SAMPLE_RATE = 16000
 _MAX_AUDIO_SECONDS = 60
+_LOGGER = logging.getLogger("capswriter.transcribe.tencent.streaming")
 _EXTENSION_QUERY_FIELDS = frozenset(
     {"convert_num_mode", "filter_modal", "filter_punc", "needvad"}
 )
@@ -223,6 +236,7 @@ class TencentStreamingSession(StreamingTranscriptionSession):
         time_start: float,
         *,
         extensions: PreparedRequestExtensions | None = None,
+        revision_sink: RevisionSink | None = None,
     ) -> None:
         self.task_id = task_id
         self.time_start = time_start
@@ -242,6 +256,7 @@ class TencentStreamingSession(StreamingTranscriptionSession):
         self._emitted_deltas = False
         self._closed = False
         self._extensions = extensions or PreparedRequestExtensions.empty()
+        self._revision_sink = revision_sink
 
     @classmethod
     def from_request(
@@ -252,6 +267,7 @@ class TencentStreamingSession(StreamingTranscriptionSession):
             request.task_id,
             request.time_start,
             extensions=request.extensions,
+            revision_sink=request.revision_sink,
         )
 
     async def start(self) -> None:
@@ -263,9 +279,9 @@ class TencentStreamingSession(StreamingTranscriptionSession):
             close_timeout=5,
             max_size=8 * 1024 * 1024,
         )
-        self._websocket = await self._connection
-        self.t_submit = time.time()
         try:
+            self._websocket = await self._connection
+            self.t_submit = time.time()
             handshake = await asyncio.wait_for(
                 self._websocket.recv(), timeout=get_timeout_seconds()
             )
@@ -278,23 +294,27 @@ class TencentStreamingSession(StreamingTranscriptionSession):
         )
 
     async def send_audio(self, audio_chunk: np.ndarray) -> None:
-        if self._websocket is None:
-            await self.start()
-        pcm = downmix_resample_to_pcm16(audio_chunk)
-        if not pcm:
-            return
-        if self._audio_bytes_sent + len(self._audio_buffer) + len(pcm) > (
-            _SAMPLE_RATE * 2 * _MAX_AUDIO_SECONDS
-        ):
-            raise ValueError(
-                "Tencent Hy-ASR-3.0-preview currently supports at most 60 seconds "
-                "of audio per recognition session"
-            )
-        self._audio_buffer.extend(pcm)
-        while len(self._audio_buffer) >= self._chunk_bytes:
-            frame = bytes(self._audio_buffer[: self._chunk_bytes])
-            del self._audio_buffer[: self._chunk_bytes]
-            await self._send_frame(frame)
+        try:
+            if self._websocket is None:
+                await self.start()
+            pcm = downmix_resample_to_pcm16(audio_chunk)
+            if not pcm:
+                return
+            if self._audio_bytes_sent + len(self._audio_buffer) + len(pcm) > (
+                _SAMPLE_RATE * 2 * _MAX_AUDIO_SECONDS
+            ):
+                raise ValueError(
+                    "Tencent Hy-ASR-3.0-preview currently supports at most 60 seconds "
+                    "of audio per recognition session"
+                )
+            self._audio_buffer.extend(pcm)
+            while len(self._audio_buffer) >= self._chunk_bytes:
+                frame = bytes(self._audio_buffer[: self._chunk_bytes])
+                del self._audio_buffer[: self._chunk_bytes]
+                await self._send_frame(frame)
+        except BaseException:
+            await self._close()
+            raise
 
     async def _send_frame(self, frame: bytes) -> None:
         if self._websocket is None or not frame:
@@ -327,45 +347,56 @@ class TencentStreamingSession(StreamingTranscriptionSession):
     async def _emit_revision(self, text: str) -> None:
         if not should_emit_deltas():
             return
-        await Cosmic.queue_out.put(
-            {
-                "task_id": self.task_id,
-                "is_final": False,
-                "is_transcript_delta": True,
-                "text": text,
-                "time_start": self.time_start,
-                "time_stop": self.record_stop,
-                "time_submit": self.t_submit,
-                "time_complete": time.time(),
-                "source": "mic",
-                "stream": True,
-                "transcript_revision_mode": "full_text",
-            }
+        if self._revision_sink is None:
+            return
+        await self._revision_sink(
+            TranscriptionRevision(text, RevisionStability.REVISABLE)
         )
         self._emitted_deltas = True
 
-    async def finish(self) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def finish(self) -> TranscriptionResult:
         self.record_stop = time.time()
         if self._websocket is None or self._receiver is None:
             now = time.time()
-            return "", 204, now, now, self._metadata(error=None)
-        if self._audio_buffer:
-            await self._send_frame(bytes(self._audio_buffer))
-            self._audio_buffer.clear()
-        error: str | None = None
+            return TranscriptionResult.empty(
+                TranscriptionTiming(self.time_start, None, now),
+                transport=self._metadata(),
+            )
+        error: Exception | None = None
         try:
+            if self._audio_buffer:
+                await self._send_frame(bytes(self._audio_buffer))
+                self._audio_buffer.clear()
             await self._websocket.send(json.dumps({"type": "end"}))
             text = await asyncio.wait_for(self._receiver, timeout=get_timeout_seconds())
-            status = 200 if text else 204
         except asyncio.CancelledError:
+            await self._close()
             raise
         except Exception as exc:
             text = ""
-            status = 502
-            error = f"{exc.__class__.__name__}: {exc}"
+            error = exc
         self.t_complete = time.time()
         await self._close()
-        return text, status, self.t_submit, self.t_complete, self._metadata(error=error)
+        timing = TranscriptionTiming(
+            self.time_start, self.t_submit or None, self.t_complete
+        )
+        if error is not None:
+            event_id = log_exception(
+                _LOGGER,
+                "ERROR",
+                "transcription.streaming_failed",
+                "Tencent streaming transcription failed",
+                error,
+                provider_id="tencent",
+            )
+            return TranscriptionResult.failure(
+                replace(_stream_failure(error), event_id=event_id),
+                timing,
+                transport=self._metadata(),
+            )
+        if not text:
+            return TranscriptionResult.empty(timing, transport=self._metadata())
+        return TranscriptionResult.success(text, timing, transport=self._metadata())
 
     async def cancel(self) -> None:
         await self._close()
@@ -374,8 +405,9 @@ class TencentStreamingSession(StreamingTranscriptionSession):
         if self._closed:
             return
         self._closed = True
-        if self._receiver is not None and not self._receiver.done():
-            self._receiver.cancel()
+        if self._receiver is not None:
+            if not self._receiver.done():
+                self._receiver.cancel()
             await asyncio.gather(self._receiver, return_exceptions=True)
         if self._websocket is not None:
             try:
@@ -383,7 +415,7 @@ class TencentStreamingSession(StreamingTranscriptionSession):
             except Exception:
                 pass
 
-    def _metadata(self, *, error: str | None) -> Dict[str, Any]:
+    def _metadata(self) -> dict[str, Any]:
         return {
             "provider": "tencent",
             "via": "tencent-realtime-asr-websocket",
@@ -404,5 +436,24 @@ class TencentStreamingSession(StreamingTranscriptionSession):
             "projected_query_options": tuple(
                 sorted(query_options_from_extensions(self._extensions))
             ),
-            "error": error,
         }
+
+
+def _stream_failure(exc: Exception) -> TranscriptionFailure:
+    if isinstance(exc, asyncio.TimeoutError):
+        category, code = FailureCategory.TIMEOUT, FailureCode.TIMED_OUT
+    elif isinstance(exc, TencentProtocolError):
+        category, code = FailureCategory.PROTOCOL, FailureCode.PROTOCOL_ERROR
+    elif isinstance(exc, OSError):
+        category, code = FailureCategory.CONNECTION, FailureCode.CONNECT_FAILED
+    else:
+        category, code = FailureCategory.PROVIDER, FailureCode.PROVIDER_ERROR
+    return TranscriptionFailure.create(
+        category,
+        code,
+        "腾讯实时转录失败",
+        retryable=True,
+        provider_code=(
+            str(exc.code) if isinstance(exc, TencentProtocolError) else None
+        ),
+    )

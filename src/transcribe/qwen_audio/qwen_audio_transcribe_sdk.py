@@ -2,12 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
-from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Tuple, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, cast
 
 import numpy as np
 
-from src.infra.cosmic import Cosmic, console
+from src.infra.cosmic import console
+from src.infra.runtime_logging import log_event, log_exception
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_int as ps_get_int,
@@ -33,6 +46,7 @@ _DEFAULT_REALTIME_MODEL = "qwen-audio-3.0-asr-flash-streaming"
 _DEFAULT_BEIJING_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 _DEFAULT_SINGAPORE_URL = "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference"
 _STOP_EVENT = object()
+_LOGGER = logging.getLogger("capswriter.transcribe.qwen_audio.streaming")
 
 
 def should_use_realtime() -> bool:
@@ -296,6 +310,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         recognition_factory: Callable[..., Any] | None = None,
         projection: Mapping[str, Any] | None = None,
         prepared_request: StreamingTranscriptionRequest | None = None,
+        revision_sink: RevisionSink | None = None,
     ) -> None:
         self.task_id = task_id
         self.time_start = time_start
@@ -305,6 +320,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         self._recognition_factory = recognition_factory
         self._projection = projection
         self._prepared_request = prepared_request
+        self._revision_sink = revision_sink
         self._recognition: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._callback_queue: asyncio.Queue[Any] | None = None
@@ -325,6 +341,8 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         self._last_full_text = ""
         self._emitted_deltas = False
         self._context_timed_out = False
+        self._protocol_completed = False
+        self._failure_event_id: str | None = None
 
     @classmethod
     def from_request(
@@ -341,6 +359,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
             recognition_factory=recognition_factory,
             projection=projection_payload(request.extensions),
             prepared_request=request,
+            revision_sink=request.revision_sink,
         )
 
     def _post_callback_event(self, kind: str, payload: Any) -> None:
@@ -431,102 +450,106 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
             self._pump_callbacks(),
             name=f"qwen_stream_callbacks:{self.task_id}",
         )
-        if self._prepared_request is not None:
-            from src.transcribe.backend_profiles import get_backend_profile
-            from src.transcribe.context_builder import enrich_recognition_context
-
-            captured = await self._capture_request_context()
-            prepared = self._prepared_request
-            context = enrich_recognition_context(prepared.context, captured)
-            plan = prepared.execution_plan
-            if plan is not None and len(plan.targets) == 1:
-                target = plan.targets[0]
-                self._projection = (
-                    get_backend_profile(target.profile_id)
-                    .project(
-                        target,
-                        prepared.model,
-                        context,
-                        prepared.options,
-                    )
-                    .payload
-                )
-        if self._projection is None:
-            request_context = await self._capture_request_context()
-            context_messages = build_asr_context_messages(request_context)
-        else:
-            projected_input = self._projection.get("input")
-            raw_messages = (
-                projected_input.get("context")
-                if isinstance(projected_input, Mapping)
-                else None
-            )
-            context_messages = (
-                [
-                    dict(message)
-                    for message in raw_messages
-                    if isinstance(message, Mapping)
-                ]
-                if isinstance(raw_messages, (list, tuple))
-                else []
-            )
-        raw_input = {"context": context_messages} if context_messages else None
-        options = (
-            build_recognition_options()
-            if self._projection is None
-            else build_recognition_options(self._projection)
-        )
-        realtime_url = get_realtime_url()
-
-        import dashscope
-
-        dashscope.base_websocket_api_url = realtime_url
-
-        debug_payload = {
-            "transport": "dashscope.audio.asr.Recognition",
-            "base_websocket_api_url": realtime_url,
-            "model": get_realtime_model(),
-            "format": get_realtime_format(),
-            "sample_rate": self._sample_rate,
-            "workspace": get_workspace_id(),
-            "parameters": options,
-            "input": raw_input or {},
-        }
-        if should_log_request_payload():
-            console.print(
-                "[qwen-audio][sdk-stream-config; audio omitted]\n"
-                + json.dumps(
-                    request_body_for_debug(debug_payload),
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                style="bright_black",
-            )
-
-        callback = _RecognitionCallbackAdapter(self)
-        self._recognition = self._create_recognition(callback, options, api_key)
-        self.t_submit = time.time()
-        start_kwargs = {"raw_input": raw_input} if raw_input else {}
         try:
+            if self._prepared_request is not None:
+                from src.transcribe.backend_profiles import get_backend_profile
+                from src.transcribe.context_builder import enrich_recognition_context
+
+                captured = await self._capture_request_context()
+                prepared = self._prepared_request
+                context = enrich_recognition_context(prepared.context, captured)
+                plan = prepared.execution_plan
+                if plan is not None and len(plan.targets) == 1:
+                    target = plan.targets[0]
+                    self._projection = (
+                        get_backend_profile(target.profile_id)
+                        .project(
+                            target,
+                            prepared.model,
+                            context,
+                            prepared.options,
+                        )
+                        .payload
+                    )
+            if self._projection is None:
+                request_context = await self._capture_request_context()
+                context_messages = build_asr_context_messages(request_context)
+            else:
+                projected_input = self._projection.get("input")
+                raw_messages = (
+                    projected_input.get("context")
+                    if isinstance(projected_input, Mapping)
+                    else None
+                )
+                context_messages = (
+                    [
+                        dict(message)
+                        for message in raw_messages
+                        if isinstance(message, Mapping)
+                    ]
+                    if isinstance(raw_messages, (list, tuple))
+                    else []
+                )
+            raw_input = {"context": context_messages} if context_messages else None
+            options = (
+                build_recognition_options()
+                if self._projection is None
+                else build_recognition_options(self._projection)
+            )
+            realtime_url = get_realtime_url()
+
+            import dashscope
+
+            dashscope.base_websocket_api_url = realtime_url
+
+            debug_payload = {
+                "transport": "dashscope.audio.asr.Recognition",
+                "base_websocket_api_url": realtime_url,
+                "model": get_realtime_model(),
+                "format": get_realtime_format(),
+                "sample_rate": self._sample_rate,
+                "workspace": get_workspace_id(),
+                "parameters": options,
+                "input": raw_input or {},
+            }
+            if should_log_request_payload():
+                console.print(
+                    "[qwen-audio][sdk-stream-config; audio omitted]\n"
+                    + json.dumps(
+                        request_body_for_debug(debug_payload),
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    style="bright_black",
+                )
+
+            callback = _RecognitionCallbackAdapter(self)
+            self._recognition = self._create_recognition(callback, options, api_key)
+            self.t_submit = time.time()
+            start_kwargs = {"raw_input": raw_input} if raw_input else {}
             await asyncio.to_thread(self._recognition.start, **start_kwargs)
-        except Exception:
-            await self._stop_callback_pump()
+        except BaseException:
+            await self._stop_callback_pump(suppress_errors=True)
             raise
         self._started = True
 
     async def send_audio(self, audio_chunk: np.ndarray) -> None:
-        if self._error:
-            raise RuntimeError(self._error)
-        if not self._started:
-            await self.start()
-        pcm = downmix_resample_to_pcm16(audio_chunk, self._sample_rate)
-        if not pcm:
-            return
-        self._audio_buffer.extend(pcm)
-        while len(self._audio_buffer) >= self._chunk_bytes:
-            frame = bytes(self._audio_buffer[: self._chunk_bytes])
-            del self._audio_buffer[: self._chunk_bytes]
-            self._send_frame(frame)
+        try:
+            if self._error:
+                raise RuntimeError(self._error)
+            if not self._started:
+                await self.start()
+            pcm = downmix_resample_to_pcm16(audio_chunk, self._sample_rate)
+            if not pcm:
+                return
+            self._audio_buffer.extend(pcm)
+            while len(self._audio_buffer) >= self._chunk_bytes:
+                frame = bytes(self._audio_buffer[: self._chunk_bytes])
+                del self._audio_buffer[: self._chunk_bytes]
+                self._send_frame(frame)
+        except BaseException:
+            await self.cancel()
+            raise
 
     def _send_frame(self, frame: bytes) -> None:
         if not frame or self._recognition is None:
@@ -534,15 +557,43 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         self._recognition.send_audio_frame(frame)
         self._audio_bytes_sent += len(frame)
 
-    async def finish(self) -> Tuple[str, int, float, float, Dict[str, Any]]:
+    async def finish(self) -> TranscriptionResult:
         self.record_stop = time.time()
         if not self._started or self._recognition is None:
             now = time.time()
-            return "", 204, now, now, self._metadata(204)
+            return TranscriptionResult.empty(
+                TranscriptionTiming(self.time_start, None, now),
+                transport=self._metadata(204),
+            )
 
         if self._audio_buffer:
-            self._send_frame(bytes(self._audio_buffer))
-            self._audio_buffer.clear()
+            try:
+                self._send_frame(bytes(self._audio_buffer))
+                self._audio_buffer.clear()
+            except asyncio.CancelledError:
+                await self.cancel()
+                raise
+            except Exception as exc:
+                self._error = f"{exc.__class__.__name__}: {exc}"
+                event_id = log_exception(
+                    _LOGGER,
+                    "ERROR",
+                    "transcription.streaming_send_failed",
+                    "Qwen Audio streaming final frame failed",
+                    exc,
+                    provider_id="qwen-audio",
+                )
+                await self.cancel()
+                completed = time.time()
+                return TranscriptionResult.failure(
+                    replace(_stream_failure(self._error), event_id=event_id),
+                    TranscriptionTiming(
+                        self.time_start,
+                        self.t_submit or None,
+                        completed,
+                    ),
+                    transport=self._metadata(502),
+                )
 
         stop_task = asyncio.create_task(
             asyncio.to_thread(self._recognition.stop),
@@ -561,16 +612,68 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
             stop_task.add_done_callback(
                 lambda done: done.exception() if not done.cancelled() else None
             )
+            self._failure_event_id = log_event(
+                _LOGGER,
+                "ERROR",
+                "transcription.streaming_stop_timed_out",
+                "Qwen Audio streaming stop timed out",
+                provider_id="qwen-audio",
+            )
+        except asyncio.CancelledError:
+            stop_task.add_done_callback(
+                lambda done: done.exception() if not done.cancelled() else None
+            )
+            self._closed = True
+            await self._stop_callback_pump(suppress_errors=True)
+            raise
         except Exception as exc:
             self._error = f"{exc.__class__.__name__}: {exc}"
+            self._failure_event_id = log_exception(
+                _LOGGER,
+                "ERROR",
+                "transcription.streaming_stop_failed",
+                "Qwen Audio streaming stop failed",
+                exc,
+                provider_id="qwen-audio",
+            )
 
         await asyncio.sleep(0)
         await self._stop_callback_pump()
         text = self._current_full_text()
         self.t_complete = time.time()
-        status = 200 if text else (502 if self._error else 204)
         self._closed = True
-        return text, status, self.t_submit, self.t_complete, self._metadata(status)
+        timing = TranscriptionTiming(
+            self.time_start,
+            self.t_submit or None,
+            self.t_complete,
+        )
+        if self._error:
+            failure = _stream_failure(self._error)
+            if self._failure_event_id is not None:
+                failure = replace(failure, event_id=self._failure_event_id)
+            return TranscriptionResult.failure(
+                failure,
+                timing,
+                transport=self._metadata(502),
+            )
+        if not self._protocol_completed:
+            return TranscriptionResult.failure(
+                TranscriptionFailure.create(
+                    FailureCategory.RESPONSE,
+                    FailureCode.RESPONSE_PARSE_ERROR,
+                    "Qwen Audio 实时转录未正常完成",
+                    retryable=False,
+                ),
+                timing,
+                transport=self._metadata(502),
+            )
+        if not text:
+            return TranscriptionResult.empty(timing, transport=self._metadata(204))
+        return TranscriptionResult.success(
+            text,
+            timing,
+            transport=self._metadata(200),
+        )
 
     async def cancel(self) -> None:
         if self._closed:
@@ -584,15 +687,24 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 )
             except Exception:
                 pass
-        await self._stop_callback_pump()
+        await self._stop_callback_pump(suppress_errors=True)
 
-    async def _stop_callback_pump(self) -> None:
+    async def _stop_callback_pump(self, *, suppress_errors: bool = False) -> None:
         if self._callback_queue is not None and self._callback_pump is not None:
+            pump = self._callback_pump
             await self._callback_queue.put(_STOP_EVENT)
             try:
-                await self._callback_pump
+                await asyncio.shield(pump)
             except asyncio.CancelledError:
-                pass
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    pump.cancel()
+                    await asyncio.gather(pump, return_exceptions=True)
+                    raise
+                await asyncio.gather(pump, return_exceptions=True)
+            except Exception:
+                if not suppress_errors:
+                    raise
         self._callback_pump = None
 
     async def _pump_callbacks(self) -> None:
@@ -606,6 +718,15 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 await self._handle_sentence(payload)
             elif kind == "error":
                 self._error = str(payload or "Qwen Audio 3 realtime SDK error")
+                self._failure_event_id = log_event(
+                    _LOGGER,
+                    "ERROR",
+                    "transcription.provider_error",
+                    "Qwen Audio streaming provider reported an error",
+                    provider_id="qwen-audio",
+                )
+            elif kind == "complete":
+                self._protocol_completed = True
 
     async def _handle_sentence(self, sentence: dict[str, Any]) -> None:
         if bool(sentence.get("heartbeat")):
@@ -633,21 +754,12 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         if full_text == self._last_full_text:
             return
         self._last_full_text = full_text
-        if should_emit_realtime_deltas():
-            await Cosmic.queue_out.put(
-                {
-                    "task_id": self.task_id,
-                    "is_final": False,
-                    "is_transcript_delta": True,
-                    "text": full_text,
-                    "time_start": self.time_start,
-                    "time_stop": self.record_stop,
-                    "time_submit": self.t_submit or time.time(),
-                    "time_complete": time.time(),
-                    "source": "mic",
-                    "stream": True,
-                    "transcript_revision_mode": "full_text",
-                }
+        if should_emit_realtime_deltas() and self._revision_sink is not None:
+            await self._revision_sink(
+                TranscriptionRevision(
+                    full_text,
+                    RevisionStability.REVISABLE,
+                )
             )
             self._emitted_deltas = True
 
@@ -685,6 +797,27 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
             "request_id": request_id,
             "first_package_delay_ms": first_package_delay,
             "last_package_delay_ms": last_package_delay,
-            "error": self._error,
             "status": status,
         }
+
+
+def _stream_failure(detail: str) -> TranscriptionFailure:
+    lowered = detail.lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        category, code, retryable = (
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            True,
+        )
+    else:
+        category, code, retryable = (
+            FailureCategory.PROVIDER,
+            FailureCode.PROVIDER_ERROR,
+            True,
+        )
+    return TranscriptionFailure.create(
+        category,
+        code,
+        "Qwen Audio 实时转录失败",
+        retryable=retryable,
+    )

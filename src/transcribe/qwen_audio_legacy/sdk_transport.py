@@ -5,8 +5,9 @@ import json
 import os
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Mapping, Tuple
+from typing import Any, Dict, Mapping
 
 from src.transcribe.qwen_audio_legacy.response_parser import (
     extract_transcript,
@@ -25,6 +26,15 @@ from src.transcribe.qwen_audio_legacy.settings import (
 DEBUG_BUILD = "qwen-audio-legacy-sdk-status-normalize-v2"
 
 
+@dataclass(slots=True)
+class TransportAttempt:
+    text: str
+    status: int
+    completed_at: float
+    metadata: dict[str, Any]
+    error: str | None
+
+
 def _read_audio_bytes(payload_buf: io.BytesIO) -> bytes:
     try:
         payload_buf.seek(0)
@@ -37,7 +47,7 @@ async def send_with_sdk(
     payload_buf: io.BytesIO,
     payload_mime: str,
     projection: Mapping[str, Any] | None = None,
-) -> Tuple[str, int, float, Dict[str, Any], str | None]:
+) -> TransportAttempt:
     """Use the official SDK for Qwen Audio Legacy transcription."""
     import asyncio
 
@@ -51,7 +61,7 @@ async def send_with_sdk(
     except Exception as exc:
         err = f"{exc.__class__.__name__}: {exc}"
         meta["qwen_audio_legacy_sdk_import_error"] = err
-        return "", 503, t_complete, meta, err
+        return TransportAttempt("", 503, t_complete, meta, err)
 
     audio_bytes = _read_audio_bytes(payload_buf)
     ext = ext_for_mime(payload_mime)
@@ -121,12 +131,12 @@ async def send_with_sdk(
             preview = sdk_response_preview(response, payload_data)
             if preview:
                 meta["qwen_audio_legacy_payload_preview"] = preview
-        return transcript, status, t_complete, meta, None if transcript else None
+        return TransportAttempt(transcript, status, t_complete, meta, None)
     except Exception as exc:
         t_complete = time.time()
         err = f"{exc.__class__.__name__}: {exc}"
         meta["qwen_audio_legacy_sdk_exception"] = err
-        return "", 400, t_complete, meta, err
+        return TransportAttempt("", 400, t_complete, meta, err)
     finally:
         if tmp_path:
             try:

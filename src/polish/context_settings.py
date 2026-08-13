@@ -75,8 +75,7 @@ def _set_section_bool(section: str, key: str, enabled: bool) -> bool:
             path.write_text("".join(lines), encoding="utf-8")
             from src.polish.llm_polish import reload_polish_config
 
-            reload_polish_config()
-            return True
+            return reload_polish_config()
         except Exception:
             return False
 
@@ -99,8 +98,7 @@ def _set_section_bool(section: str, key: str, enabled: bool) -> bool:
         path.write_text("".join(lines), encoding="utf-8")
         from src.polish.llm_polish import reload_polish_config
 
-        reload_polish_config()
-        return True
+        return reload_polish_config()
     except Exception:
         return False
 

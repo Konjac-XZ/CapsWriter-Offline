@@ -9,7 +9,16 @@ from typing import Any
 
 import numpy as np
 
-from src.provider.domain import InputMode, ResolvedModel
+from src.provider.domain import (
+    CancellationReason,
+    FailureCategory,
+    FailureCode,
+    InputMode,
+    ResolvedModel,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import use_resolved_model
 from src.infra.cosmic import Cosmic, console
 from src.audio.create_file import create_file
@@ -22,11 +31,13 @@ from src.audio.retry_cache import (
 from src.audio.write_file import write_file
 from src.infra.config import config as Config
 from src.infra.gui_output import gui_event
+from src.infra.runtime_logging import log_exception
+import logging
+from src.pipeline.transcription_state import TranscriptionTaskMachine
 
 # New modules for clearer separation of concerns
 from src.transcribe.openai.openai_transcribe_audio import preprocess_audio
 from src.transcribe.openai.openai_transcribe_audio import make_audio_payload
-from src.transcribe.openai.openai_transcribe_audio import get_mp3_bitrate
 from src.transcribe.api import transcribe_audio
 from src.transcribe.context_builder import (
     build_recognition_context,
@@ -40,6 +51,8 @@ from src.polish.llm_polish import (
     prefetch_request_context,
     should_polish_text,
 )
+
+logger = logging.getLogger("capswriter.audio.send_audio")
 
 
 def _emit_status_overlay(action: str, state: str | None = None) -> None:
@@ -157,7 +170,14 @@ def _cache_recording_for_retry(
             },
         )
     except Exception as exc:
-        console.print(f"保存重试录音缓存失败：{exc}", style="bright_red")
+        log_exception(
+            logger,
+            "WARNING",
+            "retry_cache.wav_write_failed",
+            "Failed to save retry WAV cache",
+            exc,
+            task_id=task_id,
+        )
 
 
 async def _cache_recording_in_worker(
@@ -208,7 +228,14 @@ async def _cache_upload_payload_after_wav(
             keep_source_wav=True,
         )
     except Exception as exc:
-        console.print(f"保存重试录音缓存失败：{exc}", style="bright_red")
+        log_exception(
+            logger,
+            "WARNING",
+            "retry_cache.upload_write_failed",
+            "Failed to save retry upload cache",
+            exc,
+            task_id=task_id,
+        )
 
 
 def _consume_background_task_result(task: asyncio.Task[None]) -> None:
@@ -235,6 +262,7 @@ async def _submit_payload(
     cache_retry_audio: bool,
     polish_prefetch_task: asyncio.Task | None = None,
     resolved_model: ResolvedModel | None = None,
+    machine: TranscriptionTaskMachine,
 ) -> bool:
     if hasattr(payload_buf, "seek"):
         payload_buf.seek(0)
@@ -255,7 +283,14 @@ async def _submit_payload(
                 },
             )
         except Exception as exc:
-            console.print(f"保存重试录音缓存失败：{exc}", style="bright_red")
+            log_exception(
+                logger,
+                "WARNING",
+                "retry_cache.write_failed",
+                "Failed to save retry audio cache",
+                exc,
+                task_id=task_id,
+            )
 
     max_retries = int(os.getenv("OPENAI_TRANSCRIBE_RETRIES", "3"))
     base_delay = float(os.getenv("OPENAI_TRANSCRIBE_BACKOFF_BASE", "0.05"))
@@ -293,13 +328,7 @@ async def _submit_payload(
 
     t_presubmit = time.time()
     upload_buf = io.BytesIO(payload_bytes)
-    (
-        text_result,
-        status_code,
-        t_submit,
-        t_complete,
-        transport_info,
-    ) = await transcribe_audio(
+    result = await transcribe_audio(
         upload_buf,
         payload_mime,
         task_id,
@@ -310,64 +339,50 @@ async def _submit_payload(
         context=recognition_context,
         options=build_recognition_options(resolved_model),
         resolved_model=resolved_model,
+        revision_sink=machine.emit_revision,
     )
-    if isinstance(transport_info, dict):
-        transport_info["asr_context_capture_timed_out"] = asr_context_timed_out
-        transport_info["fell_back"] = fell_back
     if Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids:
+        await machine.cancel(CancellationReason.USER_ABORT, result.timing)
         return False
 
     if os.getenv("CAPSWRITER_DEBUG_TIMING"):
-        pre_submit_ms = (t_submit - t_presubmit) * 1000.0
+        submitted = result.timing.submitted_at or result.timing.completed_at
+        pre_submit_ms = (submitted - t_presubmit) * 1000.0
         queue_delay_ms = (t_finish_entry - record_stop) * 1000.0
-        upload_s = t_complete - t_submit
-        total_s = t_complete - record_stop
-        http2_flag = (
-            transport_info.get("http2") if isinstance(transport_info, dict) else None
-        )
+        upload_s = result.timing.completed_at - submitted
+        total_s = result.timing.completed_at - record_stop
+        http2_flag = result.transport.get("http2")
         console.print(
             f"[debug] 阶段: 队列等待 {queue_delay_ms:.0f}ms | 编码 {encode_ms:.0f}ms | 准备发送 {pre_submit_ms:.0f}ms | 上传+服务 {upload_s:.2f}s | 自抬键总计 {total_s:.2f}s | 大小 {len(payload_bytes) / 1024:.1f}KB @ {payload_sr}Hz/{payload_ch}ch [{payload_mime}] | http2={http2_flag}",
             style="dim",
         )
 
-    message: dict[str, Any] = {
-        "task_id": task_id,
-        "is_final": True,
-        "text": text_result,
-        "time_start": time_start,
-        "time_stop": record_stop,
-        "time_submit": t_submit,
-        "time_complete": t_complete,
-        "source": source,
-        "has_incremental_transcript": resolved_model.incremental_output,
-        # Backward compatibility for older result consumers.
-        "stream": resolved_model.incremental_output,
-        "debug_timing": {
-            "queue_delay_ms": max(0.0, (t_finish_entry - record_stop) * 1000.0),
-            "wav_ms": max(0.0, encode_ms),
-            "pre_submit_ms": max(0.0, (t_submit - t_presubmit) * 1000.0),
-            "upload_s": max(0.0, (t_complete - t_submit)),
-            "total_since_keyup_s": max(0.0, (t_complete - record_stop)),
-            "wav_bytes": len(payload_bytes),
-            "sr": int(payload_sr or 0),
-            "channels": int(payload_ch or 0),
-            "record_duration_s": float(duration),
-            "record_duration_by_key_s": max(0.0, record_stop - time_start),
-            "http_status": int(status_code),
-            "mime": payload_mime,
-            "bitrate": get_mp3_bitrate() if payload_mime == "audio/mpeg" else None,
-            "http2": (
-                transport_info.get("http2")
-                if isinstance(transport_info, dict)
-                else None
-            ),
-        },
-    }
+    model_meta = dict(result.model)
+    model_meta.update(
+        {
+            "fell_back": fell_back,
+            "fallback_attempted": fell_back,
+            "completed_input_mode": InputMode.FILE_UPLOAD.value,
+            "asr_context_capture_timed_out": asr_context_timed_out,
+            "source": source,
+        }
+    )
+    result = TranscriptionResult(
+        result.outcome,
+        result.text,
+        result.timing,
+        _failure=result.failure,
+        cancellation=result.cancellation,
+        transport=result.transport,
+        model=model_meta,
+    )
     context_task_attached = False
-    if should_polish_text(text_result) and context_task is not None:
-        message["polish_prefetch_task"] = context_task
+    if result.text and should_polish_text(result.text) and context_task is not None:
         context_task_attached = True
-    await Cosmic.queue_out.put(message)
+    await machine.emit_result(
+        result,
+        polish_prefetch_task=context_task if context_task_attached else None,
+    )
     if (
         owns_context_task
         and context_task is not None
@@ -409,7 +424,10 @@ async def _await_qwen_asr_context(
 
 
 def _create_streaming_session(
-    resolved_model: ResolvedModel, task_id: str, time_start: float
+    resolved_model: ResolvedModel,
+    task_id: str,
+    time_start: float,
+    machine: TranscriptionTaskMachine,
 ) -> StreamingTranscriptionSession | None:
     if resolved_model.input_mode is not InputMode.LIVE_AUDIO:
         return None
@@ -428,11 +446,17 @@ def _create_streaming_session(
             )
     except Exception:
         pass
-    return provider.create_bound_streaming_session(resolved_model, task_id, time_start)
+    return provider.create_bound_streaming_session(
+        resolved_model,
+        task_id,
+        time_start,
+        revision_sink=machine.emit_revision,
+    )
 
 
 async def _gather_audio_once(
     task_id: str,
+    machine: TranscriptionTaskMachine,
 ) -> tuple[
     np.ndarray,
     float,
@@ -467,7 +491,7 @@ async def _gather_audio_once(
             resolved_model = provider_manager.resolve_model()
             try:
                 streaming_session = _create_streaming_session(
-                    resolved_model, task_id, time_start
+                    resolved_model, task_id, time_start, machine
                 )
                 if streaming_session is not None:
                     await streaming_session.start()
@@ -583,6 +607,8 @@ async def _gather_audio_once(
 
 async def send_audio():
     task_id = str(uuid.uuid1())
+    machine = TranscriptionTaskMachine(task_id, Cosmic.queue_out)
+    await machine.begin()
     message_queued = False
     polish_prefetch_task: asyncio.Task | None = None
     wav_cache_task: asyncio.Task[None] | None = None
@@ -606,23 +632,17 @@ async def send_audio():
             cancel_reason,
             streaming_session,
             resolved_model,
-        ) = await _gather_audio_once(task_id)
+        ) = await _gather_audio_once(task_id, machine)
 
         if cancel_reason is not None:
             if Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids:
                 return
-            # Emit a final empty result to restore UI state
-            await Cosmic.queue_out.put(
-                {
-                    "task_id": task_id,
-                    "is_final": True,
-                    "text": "",
-                    "time_start": time_start,
-                    "time_submit": time.time(),
-                    "time_complete": time.time(),
-                    "source": "mic",
-                }
+            now = time.time()
+            await machine.cancel(
+                CancellationReason.INPUT_CANCELLED,
+                TranscriptionTiming(time_start or now, None, now),
             )
+            message_queued = True
             return
 
         # Log identifiers
@@ -645,79 +665,46 @@ async def send_audio():
         if streaming_session is not None:
             try:
                 with _timed_realtime_step("streaming_session.finish"):
-                    (
-                        text_result,
-                        status_code,
-                        t_submit,
-                        t_complete,
-                        transport_info,
-                    ) = await streaming_session.finish()
-                    transport_info = dict(transport_info or {})
-                    if resolved_model is not None:
-                        transport_info.update(
-                            {
-                                "provider_id": resolved_model.ref.provider_id,
-                                "model_id": resolved_model.ref.model_id,
-                                "upstream_model": resolved_model.upstream_model,
-                                "input_mode": InputMode.LIVE_AUDIO.value,
-                                "fell_back": False,
-                            }
-                        )
+                    realtime_result = await streaming_session.finish()
             except Exception as exc:
-                console.print(
-                    f"实时转写结束失败，回退到录完上传：{exc}", style="bright_yellow"
+                log_exception(
+                    logger,
+                    "WARNING",
+                    "transcription.streaming_finish_failed",
+                    "Streaming transcription failed; attempting file fallback",
+                    exc,
+                    task_id=task_id,
                 )
             else:
                 if Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids:
                     return
-                if text_result:
-                    emitted_deltas = bool((transport_info or {}).get("emitted_deltas"))
-                    message: dict[str, Any] = {
-                        "task_id": task_id,
-                        "is_final": True,
-                        "text": text_result,
-                        "time_start": time_start,
-                        "time_stop": record_stop,
-                        "time_submit": t_submit,
-                        "time_complete": t_complete,
-                        "source": "mic",
-                        "has_incremental_transcript": emitted_deltas,
-                        "stream": emitted_deltas,
-                        "debug_timing": {
-                            "queue_delay_ms": max(
-                                0.0, (t_finish_entry - record_stop) * 1000.0
-                            ),
-                            "wav_ms": 0.0,
-                            "pre_submit_ms": 0.0,
-                            "upload_s": max(0.0, (t_complete - t_submit)),
-                            "total_since_keyup_s": max(0.0, (t_complete - record_stop)),
-                            "wav_bytes": 0,
-                            "sr": int((transport_info or {}).get("sample_rate") or 0),
-                            "channels": 1,
-                            "record_duration_s": float(duration),
-                            "record_duration_by_key_s": max(
-                                0.0, record_stop - time_start
-                            ),
-                            "http_status": int(status_code),
-                            "mime": "audio/pcm",
-                            "bitrate": None,
-                            "http2": False,
-                            "streaming_input": True,
-                            "realtime_finish_wait_s": max(0.0, (t_complete - t_submit)),
-                        },
-                    }
-                    if should_polish_text(text_result):
-                        message["polish_prefetch_task"] = polish_prefetch_task
-                        polish_prefetch_task = None
+                can_file_fallback = bool(
+                    resolved_model is not None
+                    and InputMode.FILE_UPLOAD in resolved_model.input_modes
+                )
+                if realtime_result.outcome.value in {"success", "cancelled"} or (
+                    not can_file_fallback
+                    and realtime_result.outcome.value in {"empty", "failure"}
+                ):
                     with _timed_realtime_step("queue_final_result"):
-                        await Cosmic.queue_out.put(message)
+                        await machine.emit_result(
+                            realtime_result,
+                            polish_prefetch_task=(
+                                polish_prefetch_task
+                                if realtime_result.text
+                                and should_polish_text(realtime_result.text)
+                                else None
+                            ),
+                        )
+                    if realtime_result.text and should_polish_text(
+                        realtime_result.text
+                    ):
+                        polish_prefetch_task = None
                     message_queued = True
                     await wav_cache_task
                     return
-                console.print(
-                    _format_realtime_failure(status_code, transport_info),
-                    style="bright_yellow",
-                )
+                # A retryable/non-terminal streaming failure is intentionally
+                # held inside orchestration while the file fallback runs.
 
         if (
             resolved_model is not None
@@ -729,6 +716,7 @@ async def send_audio():
 
         if resolved_model is None:
             raise RuntimeError("录音任务没有绑定转录模型")
+        await machine.begin_fallback()
         with use_resolved_model(resolved_model):
             # Preprocess audio and build the upload for the task-bound model.
             audio_proc, actual_sr = preprocess_audio(audio_concat)
@@ -769,12 +757,36 @@ async def send_audio():
             cache_retry_audio=False,
             polish_prefetch_task=polish_prefetch_task,
             resolved_model=resolved_model,
+            machine=machine,
         )
         if message_queued:
             polish_prefetch_task = None
     except Exception as e:
         _emit_status_overlay("hide")
-        console.print(e)
+        log_exception(
+            logger,
+            "ERROR",
+            "transcription.orchestration_failed",
+            "Transcription orchestration failed",
+            e,
+            task_id=task_id,
+        )
+        if not machine.terminal:
+            now = time.time()
+            failure = TranscriptionFailure.create(
+                FailureCategory.INTERNAL,
+                FailureCode.INTERNAL_ERROR,
+                "转录处理失败，请稍后重试",
+                retryable=False,
+                provider_code=type(e).__name__,
+            )
+            await machine.emit_result(
+                TranscriptionResult.failure(
+                    failure,
+                    TranscriptionTiming(now, None, now),
+                )
+            )
+            message_queued = True
     finally:
         pending_cache_task = upload_cache_task or wav_cache_task
         if pending_cache_task is not None:
@@ -786,7 +798,14 @@ async def send_audio():
                 # cancelled send cannot leak an unobserved task exception.
                 pending_cache_task.add_done_callback(_consume_background_task_result)
             except Exception as exc:
-                console.print(f"保存重试录音缓存失败：{exc}", style="bright_red")
+                log_exception(
+                    logger,
+                    "WARNING",
+                    "retry_cache.background_write_failed",
+                    "Retry cache background write failed",
+                    exc,
+                    task_id=task_id,
+                )
         if polish_prefetch_task is not None and not polish_prefetch_task.done():
             polish_prefetch_task.cancel()
         if getattr(Cosmic, "active_task_id", None) == task_id and not message_queued:
@@ -801,6 +820,8 @@ async def send_audio():
 
 async def retry_latest_audio() -> None:
     task_id = str(uuid.uuid1())
+    machine = TranscriptionTaskMachine(task_id, Cosmic.queue_out)
+    await machine.begin()
     latest_path = get_latest_audio_path()
     if latest_path is None:
         console.print("没有可重试的最近录音。", style="bright_yellow")
@@ -832,8 +853,30 @@ async def retry_latest_audio() -> None:
             duration=0.0,
             source="retry",
             cache_retry_audio=False,
+            machine=machine,
         )
     except Exception as e:
-        console.print(f"重试最近请求失败：{e}", style="bright_red")
+        log_exception(
+            logger,
+            "ERROR",
+            "transcription.retry_failed",
+            "Retrying the latest recording failed",
+            e,
+            task_id=task_id,
+        )
+        if not machine.terminal:
+            now = time.time()
+            await machine.emit_result(
+                TranscriptionResult.failure(
+                    TranscriptionFailure.create(
+                        FailureCategory.INTERNAL,
+                        FailureCode.INTERNAL_ERROR,
+                        "重试转录失败，请稍后再试",
+                        retryable=False,
+                        provider_code=type(e).__name__,
+                    ),
+                    TranscriptionTiming(now, None, now),
+                )
+            )
     finally:
         Cosmic.transcribe_busy = False

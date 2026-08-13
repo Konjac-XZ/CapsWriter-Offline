@@ -4,15 +4,25 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import random
 import time
 from collections.abc import Iterable, Mapping
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 import httpx
 
-from src.infra.cosmic import Cosmic, console
 from src.infra.user_lexicon import load_words
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    RevisionSink,
+    RevisionStability,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import (
     get_float as ps_get_float,
     get_context_prompt as ps_get_context_prompt,
@@ -25,6 +35,7 @@ from src.transcribe.contracts import BackendProjection
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 _HTTP2_ENABLED = True
 _REQUEST_SEQ = 0
+_LOGGER = logging.getLogger("capswriter.transcribe.openrouter")
 
 
 def _clean_base_url(url: str) -> str:
@@ -390,6 +401,8 @@ def _extract_stream_text(event: Any) -> tuple[str | None, bool]:
         return None, False
 
     event_type = str(event.get("type") or "")
+    if event_type == "error" or event_type.endswith(".failed"):
+        return None, False
     if event_type == "transcript.text.delta" and isinstance(event.get("delta"), str):
         return event["delta"], True
     if event_type == "transcript.text.done" and isinstance(event.get("text"), str):
@@ -401,26 +414,170 @@ def _extract_stream_text(event: Any) -> tuple[str | None, bool]:
     return None, False
 
 
-async def _emit_transcript_delta(
-    task_id: str,
+async def _emit_transcript_revision(
+    revision_sink: RevisionSink | None,
     text: str,
-    time_start: float,
-    record_stop: float,
-    t_submit: float,
 ) -> None:
-    await Cosmic.queue_out.put(
-        {
-            "task_id": task_id,
-            "is_final": False,
-            "text": text,
-            "time_start": time_start,
-            "time_stop": record_stop,
-            "time_submit": t_submit,
-            "time_complete": time.time(),
-            "source": "mic",
-            "is_transcript_delta": True,
-            "stream": True,
-        }
+    if revision_sink is None or not text.strip():
+        return
+    await revision_sink(
+        TranscriptionRevision(
+            text=text,
+            stability=RevisionStability.APPEND_ONLY,
+        )
+    )
+
+
+def _timing(
+    started_at: float,
+    submitted_at: float | None,
+    completed_at: float | None = None,
+) -> TranscriptionTiming:
+    return TranscriptionTiming(
+        started_at=started_at,
+        submitted_at=submitted_at,
+        completed_at=completed_at if completed_at is not None else time.time(),
+    )
+
+
+def _transport(*, http_status: int | None, http2: bool) -> dict[str, Any]:
+    return {
+        "provider": "openrouter",
+        "http_status": http_status,
+        "http2": http2,
+    }
+
+
+def _http_failure(status_code: int) -> TranscriptionFailure:
+    if status_code == 401:
+        return TranscriptionFailure.create(
+            FailureCategory.AUTHENTICATION,
+            FailureCode.AUTHENTICATION_FAILED,
+            "OpenRouter 身份验证失败",
+            retryable=False,
+            http_status=status_code,
+        )
+    if status_code == 403:
+        return TranscriptionFailure.create(
+            FailureCategory.AUTHORIZATION,
+            FailureCode.PERMISSION_DENIED,
+            "OpenRouter 拒绝了当前请求",
+            retryable=False,
+            http_status=status_code,
+        )
+    if status_code == 408:
+        return TranscriptionFailure.create(
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            "OpenRouter 转录请求超时",
+            retryable=True,
+            http_status=status_code,
+        )
+    if status_code == 429:
+        return TranscriptionFailure.create(
+            FailureCategory.RATE_LIMIT,
+            FailureCode.RATE_LIMITED,
+            "OpenRouter 请求过于频繁，请稍后重试",
+            retryable=True,
+            http_status=status_code,
+        )
+    if status_code >= 500:
+        return TranscriptionFailure.create(
+            FailureCategory.HTTP,
+            FailureCode.UPSTREAM_UNAVAILABLE,
+            "OpenRouter 转录服务暂时不可用",
+            retryable=True,
+            http_status=status_code,
+        )
+    return TranscriptionFailure.create(
+        FailureCategory.HTTP,
+        FailureCode.HTTP_ERROR,
+        "OpenRouter 转录请求失败",
+        retryable=False,
+        http_status=status_code,
+    )
+
+
+def _provider_code(value: Any) -> str | None:
+    if not isinstance(value, Mapping):
+        return None
+    for key in ("code", "type"):
+        code = value.get(key)
+        if code is not None and str(code).strip():
+            return str(code)
+    return None
+
+
+def _provider_failure(
+    value: Any,
+    *,
+    http_status: int | None,
+) -> TranscriptionFailure:
+    code = _provider_code(value)
+    normalized_code = (code or "").strip().lower().replace("-", "_")
+    retryable = http_status is not None and http_status >= 500
+    retryable = retryable or any(
+        token in normalized_code
+        for token in (
+            "rate_limit",
+            "timeout",
+            "temporarily_unavailable",
+            "upstream_unavailable",
+            "overloaded",
+            "internal_error",
+        )
+    )
+    return TranscriptionFailure.create(
+        FailureCategory.PROVIDER,
+        FailureCode.PROVIDER_ERROR,
+        "OpenRouter 转录服务返回错误",
+        retryable=retryable,
+        http_status=http_status,
+        provider_code=code,
+    )
+
+
+def _exception_failure(exc: BaseException) -> TranscriptionFailure:
+    if isinstance(exc, httpx.TimeoutException):
+        return TranscriptionFailure.create(
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            "OpenRouter 转录请求超时",
+            retryable=True,
+        )
+    if isinstance(exc, httpx.RemoteProtocolError):
+        return TranscriptionFailure.create(
+            FailureCategory.PROTOCOL,
+            FailureCode.PROTOCOL_ERROR,
+            "OpenRouter 转录连接协议错误",
+            retryable=True,
+        )
+    if isinstance(exc, (httpx.NetworkError, OSError)):
+        return TranscriptionFailure.create(
+            FailureCategory.CONNECTION,
+            FailureCode.CONNECT_FAILED,
+            "无法连接 OpenRouter 转录服务",
+            retryable=True,
+        )
+    return TranscriptionFailure.create(
+        FailureCategory.INTERNAL,
+        FailureCode.INTERNAL_ERROR,
+        "OpenRouter 转录处理失败",
+        retryable=False,
+    )
+
+
+def _response_failure(
+    failure: TranscriptionFailure,
+    timing: TranscriptionTiming,
+    *,
+    http_status: int | None,
+    http2: bool,
+) -> TranscriptionResult:
+    return TranscriptionResult.failure(
+        failure,
+        timing,
+        transport=_transport(http_status=http_status, http2=http2),
     )
 
 
@@ -429,78 +586,154 @@ async def stream_transcribe(
     url: str,
     headers: dict[str, str],
     request_body: dict[str, Any],
-    task_id: str,
     time_start: float,
-    record_stop: float,
-) -> tuple[str, int, float, float, bool]:
+    *,
+    revision_sink: RevisionSink | None = None,
+) -> TranscriptionResult:
     t_submit = time.time()
     current_text = ""
     last_emit = 0.0
     last_emitted_text = ""
     saw_delta = False
+    saw_terminal = False
+    status_code: int | None = None
+    http2_flag = False
 
-    async with client.stream("POST", url, headers=headers, json=request_body) as resp:
-        status_code = resp.status_code
-        http2_flag = resp.http_version == "HTTP/2"
-        if not 200 <= status_code < 300:
-            await resp.aread()
-            return _error_text(resp), status_code, t_submit, time.time(), http2_flag
-
-        async for raw_line in resp.aiter_lines():
-            line = raw_line.strip()
-            if not line or line.startswith(":") or line.startswith("event:"):
-                continue
-            if line.startswith("data:"):
-                line = line[5:].strip()
-            if line in {"[DONE]", "DONE"}:
-                break
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(event, dict) and event.get("error"):
-                status_code = 502
-                current_text = _compact_json(event["error"])
-                break
-            text_part, is_delta = _extract_stream_text(event)
-            if not text_part:
-                continue
-            saw_delta = saw_delta or is_delta
-            current_text = current_text + text_part if is_delta else text_part
-
-            now = time.time()
-            if is_delta and current_text and now - last_emit >= 0.05:
-                last_emit = now
-                await _emit_transcript_delta(
-                    task_id, current_text, time_start, record_stop, t_submit
-                )
-                last_emitted_text = current_text
-
-        if saw_delta and current_text and current_text != last_emitted_text:
-            await _emit_transcript_delta(
-                task_id, current_text, time_start, record_stop, t_submit
-            )
-
-    return current_text, status_code, t_submit, time.time(), http2_flag
-
-
-def _error_text(resp: Optional[httpx.Response]) -> str:
-    if resp is None:
-        return "OpenRouter request failed: no response"
     try:
-        data = resp.json()
-        if isinstance(data, dict):
-            err = data.get("error")
-            if isinstance(err, dict):
-                message = err.get("message")
-                if message:
-                    return str(message)
-            message = data.get("message")
-            if message:
-                return str(message)
-    except Exception:
-        pass
-    return resp.text.strip()
+        async with client.stream(
+            "POST", url, headers=headers, json=request_body
+        ) as resp:
+            status_code = resp.status_code
+            http2_flag = resp.http_version == "HTTP/2"
+            if not 200 <= status_code < 300:
+                await resp.aread()
+                timing = _timing(time_start, t_submit)
+                return _response_failure(
+                    _http_failure(status_code),
+                    timing,
+                    http_status=status_code,
+                    http2=http2_flag,
+                )
+
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line or line.startswith(":") or line.startswith("event:"):
+                    continue
+                if line.startswith("data:"):
+                    line = line[5:].strip()
+                if line in {"[DONE]", "DONE"}:
+                    saw_terminal = True
+                    break
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    failure = TranscriptionFailure.create(
+                        FailureCategory.RESPONSE,
+                        FailureCode.RESPONSE_PARSE_ERROR,
+                        "OpenRouter 转录响应无法解析",
+                        retryable=False,
+                        http_status=status_code,
+                    )
+                    return _response_failure(
+                        failure,
+                        _timing(time_start, t_submit),
+                        http_status=status_code,
+                        http2=http2_flag,
+                    )
+
+                event_type = (
+                    str(event.get("type") or "") if isinstance(event, Mapping) else ""
+                )
+                error_value = event.get("error") if isinstance(event, Mapping) else None
+                if (
+                    event_type == "error"
+                    or event_type.endswith(".failed")
+                    or error_value is not None
+                ):
+                    return _response_failure(
+                        _provider_failure(
+                            error_value if error_value is not None else event,
+                            http_status=status_code,
+                        ),
+                        _timing(time_start, t_submit),
+                        http_status=status_code,
+                        http2=http2_flag,
+                    )
+
+                if event_type == "transcript.text.done" and not isinstance(
+                    event.get("text"), str
+                ):
+                    failure = TranscriptionFailure.create(
+                        FailureCategory.RESPONSE,
+                        FailureCode.RESPONSE_PARSE_ERROR,
+                        "OpenRouter 转录响应缺少最终文本",
+                        retryable=False,
+                        http_status=status_code,
+                    )
+                    return _response_failure(
+                        failure,
+                        _timing(time_start, t_submit),
+                        http_status=status_code,
+                        http2=http2_flag,
+                    )
+
+                text_part, is_delta = _extract_stream_text(event)
+                if event_type == "transcript.text.done":
+                    saw_terminal = True
+                if text_part is None:
+                    continue
+                saw_delta = saw_delta or is_delta
+                current_text = current_text + text_part if is_delta else text_part
+
+                now = time.time()
+                if is_delta and current_text and now - last_emit >= 0.05:
+                    last_emit = now
+                    await _emit_transcript_revision(revision_sink, current_text)
+                    last_emitted_text = current_text
+
+            if not saw_terminal:
+                failure = TranscriptionFailure.create(
+                    FailureCategory.PROTOCOL,
+                    FailureCode.PROTOCOL_ERROR,
+                    "OpenRouter 转录流未正常完成",
+                    retryable=True,
+                    http_status=status_code,
+                )
+                return _response_failure(
+                    failure,
+                    _timing(time_start, t_submit),
+                    http_status=status_code,
+                    http2=http2_flag,
+                )
+
+            if saw_delta and current_text and current_text != last_emitted_text:
+                await _emit_transcript_revision(revision_sink, current_text)
+
+        timing = _timing(time_start, t_submit)
+        transport = _transport(http_status=status_code, http2=http2_flag)
+        if current_text.strip():
+            return TranscriptionResult.success(
+                current_text,
+                timing,
+                transport=transport,
+            )
+        return TranscriptionResult.empty(timing, transport=transport)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        failure = _exception_failure(exc)
+        log = _LOGGER.debug if failure.retryable else _LOGGER.error
+        log(
+            "OpenRouter transcription transport failed request_error_type=%s",
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return _response_failure(
+            failure,
+            _timing(time_start, t_submit),
+            http_status=status_code,
+            http2=http2_flag,
+        )
 
 
 def _compact_json(value: Any, max_chars: int = 4000) -> str:
@@ -546,8 +779,21 @@ def _safe_request_summary(request_body: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-def _should_retry(status_code: int) -> bool:
-    return status_code in (0, 408, 429, 500, 502, 503, 504)
+def _with_attempt_count(
+    result: TranscriptionResult,
+    attempts: int,
+) -> TranscriptionResult:
+    transport = dict(result.transport)
+    transport["attempts"] = attempts
+    return TranscriptionResult(
+        result.outcome,
+        result.text,
+        result.timing,
+        _failure=result.failure,
+        cancellation=result.cancellation,
+        transport=transport,
+        model=result.model,
+    )
 
 
 async def transcribe_with_retries(
@@ -559,112 +805,134 @@ async def transcribe_with_retries(
     max_retries: int,
     base_delay: float,
     *,
+    revision_sink: RevisionSink | None = None,
     model: str | None = None,
     backend_projections: Iterable[BackendProjection] = (),
     common_fields: Mapping[str, Any] | None = None,
     provider_routing: Mapping[str, Any] | None = None,
-) -> Tuple[str, int, float, float, bool]:
+) -> TranscriptionResult:
     api_key = get_api_key()
     now = time.time()
     if not api_key:
-        return (
-            "OpenRouter API key is missing. Set OPENROUTER_API_KEY or fill config/providers/openrouter.yaml.",
-            0,
-            now,
-            now,
-            False,
+        failure = TranscriptionFailure.create(
+            FailureCategory.CONFIGURATION,
+            FailureCode.MISSING_CREDENTIAL,
+            "OpenRouter API key 未配置",
+            retryable=False,
+        )
+        return TranscriptionResult.failure(
+            failure,
+            _timing(time_start, None, now),
+            transport={"provider": "openrouter", "attempts": 0, "http2": False},
         )
 
-    url = f"{get_base_url()}/api/v1/audio/transcriptions"
-    audio_b64 = _encode_audio(payload_buf)
-    request_body = build_request_body(
-        payload_mime,
-        audio_b64,
-        model=model,
-        backend_projections=backend_projections,
-        common_fields=common_fields,
-        provider_routing=provider_routing,
-    )
-    headers = build_headers(api_key)
+    try:
+        url = f"{get_base_url()}/api/v1/audio/transcriptions"
+        audio_b64 = _encode_audio(payload_buf)
+        request_body = build_request_body(
+            payload_mime,
+            audio_b64,
+            model=model,
+            backend_projections=backend_projections,
+            common_fields=common_fields,
+            provider_routing=provider_routing,
+        )
+        headers = build_headers(api_key)
+    except Exception as exc:
+        _LOGGER.exception(
+            "OpenRouter transcription request preparation failed error_type=%s",
+            type(exc).__name__,
+        )
+        failure = TranscriptionFailure.create(
+            FailureCategory.INPUT,
+            FailureCode.INVALID_INPUT,
+            "OpenRouter 转录输入无效",
+            retryable=False,
+        )
+        return TranscriptionResult.failure(
+            failure,
+            _timing(time_start, None),
+            transport={"provider": "openrouter", "attempts": 0, "http2": False},
+        )
 
-    last_text = ""
-    last_status = 0
-    http2_flag = False
-    t_submit = now
-    t_complete = now
+    last_revision_text = ""
+
+    async def emit_revision(revision: TranscriptionRevision) -> None:
+        nonlocal last_revision_text
+        if revision_sink is None:
+            return
+        stability = revision.stability
+        if last_revision_text and not revision.text.startswith(last_revision_text):
+            stability = RevisionStability.REVISABLE
+        last_revision_text = revision.text
+        await revision_sink(
+            TranscriptionRevision(
+                text=revision.text,
+                stability=stability,
+                emitted_at=revision.emitted_at,
+            )
+        )
 
     retry_count = max(1, int(max_retries))
     for attempt in range(retry_count):
         request_id = _next_request_id()
-        client = get_http_client()
-        t_submit = time.time()
         try:
-            console.print(
-                f"[openrouter:{request_id}] dispatch attempt={attempt + 1} url={url} task_id={task_id}",
-                style="bright_black",
-            )
-            (
-                text_out,
-                last_status,
-                t_submit,
-                t_complete,
-                http2_flag,
-            ) = await stream_transcribe(
+            client = get_http_client()
+            result = await stream_transcribe(
                 client,
                 url,
                 headers,
                 request_body,
-                task_id,
                 time_start,
-                record_stop,
+                revision_sink=emit_revision if revision_sink is not None else None,
             )
-            if 200 <= last_status < 300:
-                console.print(
-                    f"[openrouter:{request_id}] success status={last_status} "
-                    f"elapsed_ms={(t_complete - t_submit) * 1000:.1f} text_len={len(text_out)}",
-                    style="bright_black",
-                )
-                return text_out, last_status, t_submit, t_complete, http2_flag
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.exception(
+                "OpenRouter transcription attempt setup failed "
+                "request_id=%s task_id=%s attempt=%d error_type=%s",
+                request_id,
+                task_id,
+                attempt + 1,
+                type(exc).__name__,
+            )
+            result = TranscriptionResult.failure(
+                _exception_failure(exc),
+                _timing(time_start, None),
+                transport=_transport(http_status=None, http2=False),
+            )
 
-            last_text = text_out
-            if not _should_retry(last_status):
-                console.print(
-                    f"OpenRouter 服务响应错误：{last_status} {last_text}",
-                    style="bright_red",
-                )
-                console.print(
-                    f"[openrouter:{request_id}] request_summary {_compact_json(_safe_request_summary(request_body))}",
-                    style="bright_yellow",
-                )
-                return last_text, last_status, t_submit, t_complete, http2_flag
-        except (
-            httpx.ReadTimeout,
-            httpx.ConnectTimeout,
-            httpx.ConnectError,
-            httpx.RemoteProtocolError,
-            httpx.HTTPError,
-            OSError,
-        ) as exc:
-            t_complete = time.time()
-            last_status = 0
-            last_text = f"OpenRouter request error: {exc}"
+        if result.failure is None or not result.failure.retryable:
+            return _with_attempt_count(result, attempt + 1)
+
+        if attempt + 1 < retry_count:
             try:
                 await close_http_client()
-            except Exception:
-                pass
-
-        if attempt + 1 < retry_count and _should_retry(last_status):
+            except Exception as exc:
+                _LOGGER.warning(
+                    "OpenRouter HTTP client cleanup failed request_id=%s error_type=%s",
+                    request_id,
+                    type(exc).__name__,
+                    exc_info=True,
+                )
             delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
-            console.print(
-                f"OpenRouter 网络或服务异常（第 {attempt + 1}/{retry_count} 次）：{last_text}",
-                style="bright_yellow",
+            _LOGGER.debug(
+                "OpenRouter transcription retry scheduled "
+                "request_id=%s task_id=%s attempt=%d/%d category=%s code=%s",
+                request_id,
+                task_id,
+                attempt + 1,
+                retry_count,
+                result.failure.category.value,
+                result.failure.code.value,
             )
             await asyncio.sleep(delay)
             continue
 
-        return last_text, last_status, t_submit, t_complete, http2_flag
+        return _with_attempt_count(result, attempt + 1)
 
-    return last_text, last_status, t_submit, t_complete, http2_flag
+    raise AssertionError("OpenRouter retry loop did not produce a result")
 
 
 def http2_enabled() -> bool:

@@ -9,8 +9,13 @@ from typing import Any, cast
 import numpy as np
 import yaml
 
-from src.infra.cosmic import Cosmic
-from src.provider.domain import InputMode, ModelRef, ResolvedModel
+from src.provider.domain import (
+    InputMode,
+    ModelRef,
+    ResolvedModel,
+    StreamingTranscriptionRequest,
+    TranscriptionOutcome,
+)
 from src.provider.provider_config import ProviderManager
 from src.provider.provider_settings import use_resolved_model
 from src.transcribe.contracts import RecognitionContext
@@ -173,15 +178,14 @@ class _FakeVercelWebSocket:
 def test_vercel_live_transcription_uses_gateway_stream_envelope(monkeypatch) -> None:
     fake_websocket = _FakeVercelWebSocket()
     connect_call: dict[str, Any] = {}
-    emitted: list[dict[str, Any]] = []
+    emitted = []
 
     async def fake_connect(url: str, **kwargs):
         connect_call.update({"url": url, **kwargs})
         return fake_websocket
 
-    class _Queue:
-        async def put(self, message: dict[str, Any]) -> None:
-            emitted.append(message)
+    async def revision_sink(revision) -> None:
+        emitted.append(revision)
 
     model = _model(
         "vercel-ai-gateway",
@@ -198,28 +202,30 @@ def test_vercel_live_transcription_uses_gateway_stream_envelope(monkeypatch) -> 
             "realtime_timeout_seconds": 5,
         },
     )
-    original_queue = getattr(Cosmic, "queue_out", None)
-    Cosmic.queue_out = cast(Any, _Queue())
     monkeypatch.setattr(vercel_transcribe.websockets, "connect", fake_connect)
 
     async def run_session():
-        session = VercelAIGatewayProvider().create_bound_streaming_session(
-            model,
-            "task-vercel-live",
-            1.0,
-            context=RecognitionContext(language_hints=("zh-cn", "en")),
+        provider = VercelAIGatewayProvider()
+        context = RecognitionContext(language_hints=("zh-cn", "en"))
+        request = StreamingTranscriptionRequest(
+            task_id="task-vercel-live",
+            time_start=1.0,
+            model=model,
+            context=context,
+            revision_sink=revision_sink,
         )
-        await session.start()
-        await session.send_audio(np.full((4_800, 2), 0.25, dtype=np.float32))
-        return await session.finish()
+        plan = provider.resolve_execution_plan(model)
+        prepared = request.with_prepared_extensions(
+            plan,
+            provider.prepare_request_extensions(model, context, request.options, plan),
+        )
+        with use_resolved_model(model):
+            session = provider.create_prepared_streaming_session(prepared)
+            await session.start()
+            await session.send_audio(np.full((4_800, 2), 0.25, dtype=np.float32))
+            return await session.finish()
 
-    try:
-        text, status, _, _, metadata = asyncio.run(run_session())
-    finally:
-        if original_queue is None:
-            del Cosmic.queue_out
-        else:
-            Cosmic.queue_out = original_queue
+    result = asyncio.run(run_session())
 
     assert connect_call["url"].endswith(
         "/transcription-model?ai-model-id=openai%2Fgpt-realtime-whisper"
@@ -238,10 +244,10 @@ def test_vercel_live_transcription_uses_gateway_stream_envelope(monkeypatch) -> 
     assert json.loads(cast(str, fake_websocket.sent[2])) == {
         "type": "transcription-stream.audio-done"
     }
-    assert text == "Hello, world!"
-    assert status == 200
-    assert metadata["via"] == "ai-sdk-v4-transcription-websocket"
-    assert emitted[0]["text"] == "Hello"
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.text == "Hello, world!"
+    assert result.transport["via"] == "ai-sdk-v4-transcription-websocket"
+    assert emitted[0].text == "Hello"
     assert fake_websocket.closed is True
 
 

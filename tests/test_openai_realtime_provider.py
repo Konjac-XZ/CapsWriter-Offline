@@ -5,17 +5,21 @@ import base64
 import io
 import json
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import yaml
 
-from src.infra.cosmic import Cosmic
 from src.provider.domain import (
     InputMode,
     ModelRef,
     ResolvedModel,
+    StreamingTranscriptionRequest,
     TranscriptionRequest,
+    TranscriptionOutcome,
+    TranscriptionResult,
+    TranscriptionRevision,
+    TranscriptionTiming,
 )
 from src.provider.provider_config import ProviderManager
 from src.provider.provider_settings import use_resolved_model
@@ -127,6 +131,7 @@ def test_gpt_transcribe_file_request_uses_current_context_fields(
         max_retries,
         base_delay,
         extensions,
+        revision_sink=None,
     ):
         del (
             payload_buf,
@@ -137,12 +142,17 @@ def test_gpt_transcribe_file_request_uses_current_context_fields(
             record_stop,
             max_retries,
             base_delay,
+            revision_sink,
         )
         captured["url"] = url
         captured["form"] = openai_http.apply_request_extensions(
             data_form_base, extensions
         )
-        return "测试", 200, 2.0, 3.0, True
+        return TranscriptionResult.success(
+            "测试",
+            TranscriptionTiming(1.0, 2.0, 3.0),
+            transport={"http2": True},
+        )
 
     monkeypatch.setattr(
         openai_http,
@@ -302,48 +312,73 @@ class _TransientErrorWebSocket(_FakeWebSocket):
             )
 
 
+class _ProviderErrorWebSocket(_FakeWebSocket):
+    async def send(self, raw: str) -> None:
+        payload = json.loads(raw)
+        self.sent.append(payload)
+        if payload.get("type") == "input_audio_buffer.commit":
+            await self.events.put(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "error": {
+                            "code": "invalid_audio",
+                            "message": "raw provider detail",
+                        },
+                    }
+                )
+            )
+
+
 def test_gpt_live_transcribe_uses_realtime_transcription_session(
     monkeypatch,
 ) -> None:
     fake_websocket = _FakeWebSocket()
     connect_call: dict[str, Any] = {}
-    emitted: list[dict[str, Any]] = []
+    emitted: list[TranscriptionRevision] = []
 
     async def fake_connect(url: str, **kwargs):
         connect_call.update({"url": url, **kwargs})
         return fake_websocket
 
-    class _Queue:
-        async def put(self, message: dict[str, Any]) -> None:
-            emitted.append(message)
+    async def revision_sink(revision: TranscriptionRevision) -> None:
+        emitted.append(revision)
 
-    original_queue = getattr(Cosmic, "queue_out", None)
-    Cosmic.queue_out = cast(Any, _Queue())
     monkeypatch.setattr(openai_ws.websockets, "connect", fake_connect)
 
     async def run_session():
         model = _resolved_model("gpt-live-transcribe", InputMode.LIVE_AUDIO)
-        session = OpenAIProvider().create_bound_streaming_session(
-            model,
-            "task-live",
-            1.0,
-            context=RecognitionContext(
-                background="A bilingual CapsWriter dictation.",
-                hotwords=(HotwordHint("CapsWriter"),),
-                language_hints=("zh-cn", "en"),
-            ),
-        )
-        await session.start()
-        await session.send_audio(np.full((4_800, 2), 0.25, dtype=np.float32))
-        return await session.finish()
+        with use_resolved_model(model):
+            session = openai_ws.create_prepared_streaming_session(
+                StreamingTranscriptionRequest(
+                    task_id="task-live",
+                    time_start=1.0,
+                    model=model,
+                    revision_sink=revision_sink,
+                    extensions=PreparedRequestExtensions(
+                        backend_projections=(
+                            BackendProjection(
+                                target=BackendTarget(
+                                    gateway="direct",
+                                    endpoint="live_audio",
+                                    provider_slug="openai",
+                                    profile_id="openai",
+                                ),
+                                payload={
+                                    "prompt": "A bilingual CapsWriter dictation.",
+                                    "keywords": ["CapsWriter"],
+                                    "languages": ["zh-cn", "en"],
+                                },
+                            ),
+                        )
+                    ),
+                ),
+            )
+            await session.start()
+            await session.send_audio(np.full((4_800, 2), 0.25, dtype=np.float32))
+            return await session.finish()
 
-    try:
-        text, status, _, _, metadata = asyncio.run(run_session())
-    finally:
-        if original_queue is None:
-            del Cosmic.queue_out
-        else:
-            Cosmic.queue_out = original_queue
+    result = asyncio.run(run_session())
 
     assert connect_call["url"] == (
         "wss://api.openai.com/v1/realtime?model=gpt-live-transcribe"
@@ -371,12 +406,11 @@ def test_gpt_live_transcribe_uses_realtime_transcription_session(
     assert fake_websocket.sent[1]["type"] == "input_audio_buffer.append"
     assert len(base64.b64decode(fake_websocket.sent[1]["audio"])) == 4_800
     assert fake_websocket.sent[2] == {"type": "input_audio_buffer.commit"}
-    assert text == "Hello, world!"
-    assert status == 200
-    assert metadata["sample_rate"] == 24_000
-    assert metadata["emitted_deltas"] is True
-    assert emitted[0]["text"] == "Hello"
-    assert emitted[0]["is_transcript_delta"] is True
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.text == "Hello, world!"
+    assert result.transport["sample_rate"] == 24_000
+    assert result.transport["emitted_deltas"] is True
+    assert emitted[0].text == "Hello"
     assert fake_websocket.closed is True
 
 
@@ -399,20 +433,23 @@ def test_gpt_live_transcribe_reconnects_and_replays_transient_failure(
             InputMode.LIVE_AUDIO,
             settings_extra={"realtime_emit_deltas": False},
         )
-        session = OpenAIProvider().create_bound_streaming_session(
-            model,
-            "task-live-retry",
-            1.0,
-        )
-        await session.start()
-        chunk = np.full((4_800, 2), 0.25, dtype=np.float32)
-        await session.send_audio(chunk)
-        for _ in range(20):
-            await asyncio.sleep(0)
-        await session.send_audio(chunk)
-        return await session.finish()
+        with use_resolved_model(model):
+            session = openai_ws.create_prepared_streaming_session(
+                StreamingTranscriptionRequest(
+                    task_id="task-live-retry",
+                    time_start=1.0,
+                    model=model,
+                )
+            )
+            await session.start()
+            chunk = np.full((4_800, 2), 0.25, dtype=np.float32)
+            await session.send_audio(chunk)
+            for _ in range(20):
+                await asyncio.sleep(0)
+            await session.send_audio(chunk)
+            return await session.finish()
 
-    text, status, _, _, metadata = asyncio.run(run_session())
+    result = asyncio.run(run_session())
 
     assert first_websocket.closed is True
     assert [item["type"] for item in second_websocket.sent] == [
@@ -421,9 +458,76 @@ def test_gpt_live_transcribe_reconnects_and_replays_transient_failure(
         "input_audio_buffer.append",
         "input_audio_buffer.commit",
     ]
-    assert text == "Hello, world!"
-    assert status == 200
-    assert metadata["reconnect_attempted"] is True
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.text == "Hello, world!"
+    assert result.transport["reconnect_attempted"] is True
+
+
+def test_gpt_live_transcribe_provider_error_is_not_transcript(
+    monkeypatch,
+) -> None:
+    websocket = _ProviderErrorWebSocket()
+    revisions: list[TranscriptionRevision] = []
+
+    async def fake_connect(url: str, **kwargs):
+        del url, kwargs
+        return websocket
+
+    async def revision_sink(revision: TranscriptionRevision) -> None:
+        revisions.append(revision)
+
+    monkeypatch.setattr(openai_ws.websockets, "connect", fake_connect)
+
+    async def run_session():
+        model = _resolved_model("gpt-live-transcribe", InputMode.LIVE_AUDIO)
+        with use_resolved_model(model):
+            session = openai_ws.create_prepared_streaming_session(
+                StreamingTranscriptionRequest(
+                    task_id="task-live-error",
+                    time_start=1.0,
+                    model=model,
+                    revision_sink=revision_sink,
+                )
+            )
+            await session.start()
+            return await session.finish()
+
+    result = asyncio.run(run_session())
+
+    assert result.outcome is TranscriptionOutcome.FAILURE
+    assert result.text == ""
+    assert result.failure is not None
+    assert result.failure.provider_code == "invalid_audio"
+    assert revisions == []
+    assert "error" not in result.transport
+    assert websocket.closed is True
+
+
+def test_realtime_cancel_gathers_already_faulted_receiver(monkeypatch) -> None:
+    gathered: list[asyncio.Task[str]] = []
+    original_gather = asyncio.gather
+
+    async def gather_spy(*tasks, **kwargs):
+        gathered.extend(tasks)
+        return await original_gather(*tasks, **kwargs)
+
+    monkeypatch.setattr(openai_ws.asyncio, "gather", gather_spy)
+
+    async def run_session() -> asyncio.Task[str]:
+        async def fail() -> str:
+            raise RuntimeError("receiver failed")
+
+        session = openai_ws.OpenAIStreamingSession("task-fault", 1.0)
+        receiver = asyncio.create_task(fail())
+        await asyncio.sleep(0)
+        assert receiver.done()
+        session._receiver = receiver
+        await session.cancel()
+        return receiver
+
+    receiver = asyncio.run(run_session())
+
+    assert gathered == [receiver]
 
 
 def test_current_and_legacy_provider_groups_are_distinct(tmp_path) -> None:

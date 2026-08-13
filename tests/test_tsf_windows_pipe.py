@@ -25,6 +25,21 @@ def test_pipe_server_does_not_cap_loaded_tip_clients_at_sixteen():
     assert PIPE_UNLIMITED_INSTANCES == 255
 
 
+def test_accept_lifecycle_preserves_thread_failure():
+    async def exercise() -> None:
+        broker = WindowsNamedPipeBroker("unused")
+        broker._loop = asyncio.get_running_loop()
+        broker._lifecycle_future = broker._loop.create_future()
+        error = RuntimeError("accept failed")
+
+        broker._notify_lifecycle_exit(error)
+
+        with pytest.raises(RuntimeError, match="accept failed"):
+            await broker.wait_for_lifecycle()
+
+    asyncio.run(exercise())
+
+
 def test_tsf_transport_uses_event_waits_with_bounded_background_recovery():
     broker_source = inspect.getsource(WindowsNamedPipeBroker)
     native_source = (

@@ -3,11 +3,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import logging
 import time
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import httpx
 
+from src.provider.domain import (
+    FailureCategory,
+    FailureCode,
+    TranscriptionFailure,
+    TranscriptionResult,
+    TranscriptionTiming,
+)
 from src.provider.provider_settings import get_float as ps_get_float
 from src.provider.provider_settings import get_prompt as ps_get_prompt
 from src.provider.provider_settings import get_str as ps_get_str
@@ -17,6 +25,7 @@ if TYPE_CHECKING:
 
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 _HTTP2_ENABLED = True
+_LOGGER = logging.getLogger(__name__)
 
 
 def _clean_base_url(url: str) -> str:
@@ -118,23 +127,115 @@ def _extract_text(resp_json: Dict[str, Any]) -> str:
     return "\n".join([t for t in texts if isinstance(t, str)]).strip()
 
 
-def _error_text(resp: Optional[httpx.Response]) -> str:
-    if resp is None:
-        return "Gemini request failed: no response"
+def _provider_error_code(resp: httpx.Response) -> str | None:
     try:
         data = resp.json()
         if isinstance(data, dict):
-            # Prefer explicit message fields if present
-            err = data.get("error") or {}
-            message = err.get("message")
-            if message:
-                return str(message)
-            msg = data.get("message")
-            if msg:
-                return str(msg)
+            error = data.get("error")
+            if isinstance(error, dict):
+                code = error.get("status") or error.get("code")
+                if code is not None:
+                    return str(code)
     except Exception:
         pass
-    return resp.text.strip()
+    return None
+
+
+def _failure_for_status(
+    status: int, *, provider_code: str | None = None
+) -> TranscriptionFailure:
+    if status == 401:
+        return TranscriptionFailure.create(
+            FailureCategory.AUTHENTICATION,
+            FailureCode.AUTHENTICATION_FAILED,
+            "Gemini 身份验证失败",
+            retryable=False,
+            http_status=status,
+            provider_code=provider_code,
+        )
+    if status == 403:
+        return TranscriptionFailure.create(
+            FailureCategory.AUTHORIZATION,
+            FailureCode.PERMISSION_DENIED,
+            "Gemini 没有访问权限",
+            retryable=False,
+            http_status=status,
+            provider_code=provider_code,
+        )
+    if status == 408:
+        return TranscriptionFailure.create(
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            "Gemini 请求超时",
+            retryable=True,
+            http_status=status,
+            provider_code=provider_code,
+        )
+    if status == 429:
+        return TranscriptionFailure.create(
+            FailureCategory.RATE_LIMIT,
+            FailureCode.RATE_LIMITED,
+            "Gemini 请求过于频繁",
+            retryable=True,
+            http_status=status,
+            provider_code=provider_code,
+        )
+    if status >= 500:
+        return TranscriptionFailure.create(
+            FailureCategory.HTTP,
+            FailureCode.UPSTREAM_UNAVAILABLE,
+            "Gemini 服务暂时不可用",
+            retryable=True,
+            http_status=status,
+            provider_code=provider_code,
+        )
+    return TranscriptionFailure.create(
+        FailureCategory.HTTP,
+        FailureCode.HTTP_ERROR,
+        "Gemini 请求失败",
+        retryable=False,
+        http_status=status,
+        provider_code=provider_code,
+    )
+
+
+def _failure_for_exception(exc: BaseException) -> TranscriptionFailure:
+    if isinstance(exc, httpx.TimeoutException):
+        return TranscriptionFailure.create(
+            FailureCategory.TIMEOUT,
+            FailureCode.TIMED_OUT,
+            "Gemini 请求超时",
+            retryable=True,
+        )
+    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, OSError)):
+        return TranscriptionFailure.create(
+            FailureCategory.CONNECTION,
+            FailureCode.CONNECT_FAILED,
+            "无法连接 Gemini 服务",
+            retryable=True,
+        )
+    if isinstance(exc, httpx.ProtocolError):
+        return TranscriptionFailure.create(
+            FailureCategory.PROTOCOL,
+            FailureCode.PROTOCOL_ERROR,
+            "Gemini 通信协议错误",
+            retryable=True,
+        )
+    return TranscriptionFailure.create(
+        FailureCategory.INTERNAL,
+        FailureCode.INTERNAL_ERROR,
+        "Gemini 转录处理失败",
+        retryable=False,
+    )
+
+
+def _transport_metadata(status: int, http2: bool, attempts: int) -> dict[str, Any]:
+    return {
+        "provider": "gemini",
+        "http_status": status or None,
+        "http2": http2,
+        "attempt_count": attempts,
+    }
 
 
 def _build_request_body(
@@ -209,69 +310,175 @@ async def transcribe_with_retries(
     max_retries: int,
     base_delay: float,
     projection: BackendProjection | None = None,
-) -> Tuple[str, int, float, float, bool]:
-    """
-    Send audio to Gemini and return (text, status_code, t_submit, t_complete, http2_flag).
-    """
+) -> TranscriptionResult:
+    """Send audio to Gemini and return one structured terminal outcome."""
     api_key = get_api_key()
     if not api_key:
-        return (
-            "Gemini API key is missing. Set GEMINI_API_KEY or fill config/providers/gemini.yaml.",
-            0,
-            time.time(),
-            time.time(),
-            False,
+        completed = time.time()
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.CONFIGURATION,
+                FailureCode.MISSING_CREDENTIAL,
+                "Gemini API 密钥未配置",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, completed),
+            transport=_transport_metadata(0, False, 0),
         )
 
     model = get_model()
-    base_url = get_base_url()
-    url = f"{base_url}/v1beta/models/{model}:generateContent"
-
-    audio_b64 = _encode_audio(payload_buf)
-    prompt_text = ps_get_prompt()
-    if projection is None:
-        request_body = _build_request_body(payload_mime, audio_b64, prompt_text, model)
-    else:
-        request_body = build_request_body_from_projection(
-            payload_mime,
-            audio_b64,
-            model,
-            projection,
-            fallback_prompt=prompt_text,
+    try:
+        base_url = get_base_url()
+        url = f"{base_url}/v1beta/models/{model}:generateContent"
+        audio_b64 = _encode_audio(payload_buf)
+        if not audio_b64:
+            completed = time.time()
+            return TranscriptionResult.failure(
+                TranscriptionFailure.create(
+                    FailureCategory.INPUT,
+                    FailureCode.INVALID_INPUT,
+                    "没有可转录的音频数据",
+                    retryable=False,
+                ),
+                TranscriptionTiming(time_start, None, completed),
+                transport=_transport_metadata(0, False, 0),
+            )
+        prompt_text = ps_get_prompt()
+        if projection is None:
+            request_body = _build_request_body(
+                payload_mime, audio_b64, prompt_text, model
+            )
+        else:
+            request_body = build_request_body_from_projection(
+                payload_mime,
+                audio_b64,
+                model,
+                projection,
+                fallback_prompt=prompt_text,
+            )
+        headers = build_headers(api_key)
+    except Exception as exc:
+        completed = time.time()
+        _LOGGER.error(
+            "Gemini request preparation failed exception_type=%s",
+            type(exc).__name__,
+            exc_info=True,
         )
-    headers = build_headers(api_key)
+        return TranscriptionResult.failure(
+            TranscriptionFailure.create(
+                FailureCategory.INTERNAL,
+                FailureCode.INTERNAL_ERROR,
+                "Gemini 转录请求准备失败",
+                retryable=False,
+            ),
+            TranscriptionTiming(time_start, None, completed),
+            transport=_transport_metadata(0, False, 0),
+        )
 
     client = get_http_client()
-    last_text = ""
     last_status = 0
     http2_flag = False
+    last_failure: TranscriptionFailure | None = None
+    last_submitted: float | None = None
+    attempts = 0
 
     for attempt in range(max_retries + 1):
         t_submit = time.time()
-        resp: Optional[httpx.Response] = None
+        last_submitted = t_submit
+        attempts = attempt + 1
         try:
             resp = await client.post(url, headers=headers, json=request_body)
             last_status = resp.status_code
             http2_flag = resp.http_version == "HTTP/2"
             if resp.status_code == 200:
-                text_out = _extract_text(resp.json())
                 t_complete = time.time()
-                return text_out, resp.status_code, t_submit, t_complete, http2_flag
+                timing = TranscriptionTiming(time_start, t_submit, t_complete)
+                metadata = _transport_metadata(last_status, http2_flag, attempts)
+                try:
+                    data = resp.json()
+                except (ValueError, TypeError):
+                    return TranscriptionResult.failure(
+                        TranscriptionFailure.create(
+                            FailureCategory.RESPONSE,
+                            FailureCode.RESPONSE_PARSE_ERROR,
+                            "Gemini 返回了无法解析的响应",
+                            retryable=False,
+                            http_status=last_status,
+                        ),
+                        timing,
+                        transport=metadata,
+                    )
+                candidates = data.get("candidates") if isinstance(data, dict) else None
+                first = (
+                    candidates[0]
+                    if isinstance(candidates, list) and candidates
+                    else None
+                )
+                content = first.get("content") if isinstance(first, dict) else None
+                parts = content.get("parts") if isinstance(content, dict) else None
+                if not isinstance(parts, list):
+                    return TranscriptionResult.failure(
+                        TranscriptionFailure.create(
+                            FailureCategory.RESPONSE,
+                            FailureCode.RESPONSE_PARSE_ERROR,
+                            "Gemini 响应缺少转录结果",
+                            retryable=False,
+                            http_status=last_status,
+                        ),
+                        timing,
+                        transport=metadata,
+                    )
+                text_out = _extract_text(data)
+                return TranscriptionResult.success(
+                    text_out,
+                    timing,
+                    transport=metadata,
+                )
 
-            last_text = _error_text(resp)
+            last_failure = _failure_for_status(
+                last_status, provider_code=_provider_error_code(resp)
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # pragma: no cover - defensive network handling
-            last_text = f"Gemini request error: {exc}"
+            last_failure = _failure_for_exception(exc)
             last_status = 0
+            log = (
+                _LOGGER.debug
+                if last_failure.retryable and attempt < max_retries
+                else _LOGGER.error
+            )
+            log(
+                "Gemini request attempt failed attempt=%d/%d exception_type=%s",
+                attempts,
+                max_retries + 1,
+                type(exc).__name__,
+                exc_info=True,
+            )
         t_complete = time.time()
 
-        if attempt < max_retries and _should_retry(last_status):
+        if attempt < max_retries and last_failure.retryable:
             await asyncio.sleep(base_delay * (2**attempt))
             continue
 
-        return last_text, last_status, t_submit, t_complete, http2_flag
+        return TranscriptionResult.failure(
+            last_failure,
+            TranscriptionTiming(time_start, t_submit, t_complete),
+            transport=_transport_metadata(last_status, http2_flag, attempts),
+        )
 
-    now = time.time()
-    return last_text, last_status, now, now, http2_flag
+    completed = time.time()
+    return TranscriptionResult.failure(
+        last_failure
+        or TranscriptionFailure.create(
+            FailureCategory.INTERNAL,
+            FailureCode.INTERNAL_ERROR,
+            "Gemini 转录处理失败",
+            retryable=False,
+        ),
+        TranscriptionTiming(time_start, last_submitted, completed),
+        transport=_transport_metadata(last_status, http2_flag, attempts),
+    )
 
 
 def http2_enabled() -> bool:
