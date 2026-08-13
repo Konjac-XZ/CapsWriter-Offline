@@ -9,6 +9,9 @@ namespace CapsWriter_WinUI.Pages;
 public sealed partial class DiagnosticsPage : Page
 {
     private readonly PythonServiceClient _client;
+    private bool _synchronizingLogLevel;
+    private bool _logLevelRequestInFlight;
+    private string _currentLogLevel = "INFO";
 
     public DiagnosticsPage()
     {
@@ -16,16 +19,16 @@ public sealed partial class DiagnosticsPage : Page
         _client = ((App)Application.Current).ServiceClient;
     }
 
-    private void Page_Loaded(object sender, RoutedEventArgs e)
+    private async void Page_Loaded(object sender, RoutedEventArgs e)
     {
         _client.SnapshotReceived += Client_SnapshotReceived;
         _client.ConnectionStateChanged += Client_ConnectionStateChanged;
-        ApplyConnection(_client.ConnectionState);
         if (_client.LastSnapshot is { } snapshot)
         {
             ApplySnapshot(snapshot);
         }
         RootText.Text = RepositoryLocator.FindRoot() ?? "找不到仓库根目录";
+        await RefreshLogLevelAsync(showError: false);
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
@@ -38,32 +41,135 @@ public sealed partial class DiagnosticsPage : Page
         DispatcherQueue.TryEnqueue(() => ApplySnapshot(snapshot));
 
     private void Client_ConnectionStateChanged(object? sender, string state) =>
-        DispatcherQueue.TryEnqueue(() => ApplyConnection(state));
-
-    private void ApplyConnection(string state)
-    {
-        ConnectionText.Text = state;
-        LogCountText.Text = $"{_client.RecentLogs.Count} / 500";
-    }
+        DispatcherQueue.TryEnqueue(async () =>
+        {
+            if (_client.IsRunning)
+            {
+                await RefreshLogLevelAsync(showError: false);
+            }
+            else
+            {
+                LogLevelComboBox.IsEnabled = false;
+            }
+        });
 
     private void ApplySnapshot(ServiceSnapshot snapshot)
     {
-        ProtocolText.Text = $"v{snapshot.ProtocolVersion}";
         ProcessText.Text = $"Python PID {snapshot.Service.ProcessId} · "
             + (snapshot.Service.Recording ? "正在录音" : snapshot.Service.Transcribing ? "正在处理" : "空闲");
-        LogCountText.Text = $"{_client.RecentLogs.Count} / 500";
     }
 
     private async void Refresh_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            await _client.RequestSnapshotAsync();
+            await Task.WhenAll(
+                _client.RequestSnapshotAsync(),
+                RefreshLogLevelAsync(showError: true));
         }
         catch (Exception exception)
         {
-            ConnectionText.Text = $"刷新失败：{exception.Message}";
+            ShowStatus($"刷新失败：{exception.Message}", InfoBarSeverity.Error);
         }
+    }
+
+    private async Task RefreshLogLevelAsync(bool showError)
+    {
+        if (_logLevelRequestInFlight)
+        {
+            return;
+        }
+        if (!_client.IsRunning)
+        {
+            LogLevelComboBox.IsEnabled = false;
+            SelectLogLevel(_client.PreferredLogLevel);
+            return;
+        }
+
+        SetLogLevelBusy(true);
+        try
+        {
+            string level = await _client.GetLogLevelAsync();
+            ApplyLogLevel(level);
+        }
+        catch (Exception exception)
+        {
+            SelectLogLevel(_client.PreferredLogLevel);
+            if (showError)
+            {
+                ShowStatus($"读取日志等级失败：{exception.Message}", InfoBarSeverity.Error);
+            }
+        }
+        finally
+        {
+            SetLogLevelBusy(false);
+        }
+    }
+
+    private async void LogLevelComboBox_SelectionChanged(
+        object sender,
+        SelectionChangedEventArgs e)
+    {
+        if (_synchronizingLogLevel
+            || _logLevelRequestInFlight
+            || LogLevelComboBox.SelectedItem is not ComboBoxItem item
+            || item.Tag is not string requested
+            || string.Equals(requested, _currentLogLevel, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        string previous = _currentLogLevel;
+        SetLogLevelBusy(true);
+        try
+        {
+            string confirmed = await _client.SetLogLevelAsync(requested);
+            ApplyLogLevel(confirmed);
+            ShowStatus(
+                $"Python 后端日志等级已切换为 {confirmed}。",
+                InfoBarSeverity.Success);
+        }
+        catch (Exception exception)
+        {
+            SelectLogLevel(previous);
+            ShowStatus($"切换日志等级失败：{exception.Message}", InfoBarSeverity.Error);
+        }
+        finally
+        {
+            SetLogLevelBusy(false);
+        }
+    }
+
+    private void ApplyLogLevel(string level)
+    {
+        _currentLogLevel = level;
+        SelectLogLevel(level);
+    }
+
+    private void SelectLogLevel(string level)
+    {
+        _synchronizingLogLevel = true;
+        try
+        {
+            LogLevelComboBox.SelectedItem = LogLevelComboBox.Items
+                .OfType<ComboBoxItem>()
+                .FirstOrDefault(item => string.Equals(
+                    item.Tag as string,
+                    level,
+                    StringComparison.Ordinal));
+        }
+        finally
+        {
+            _synchronizingLogLevel = false;
+        }
+    }
+
+    private void SetLogLevelBusy(bool busy)
+    {
+        _logLevelRequestInFlight = busy;
+        LogLevelProgress.IsActive = busy;
+        LogLevelProgress.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        LogLevelComboBox.IsEnabled = !busy && _client.IsRunning;
     }
 
     private void OpenRepositoryInVsCode_Click(object sender, RoutedEventArgs e)
@@ -97,14 +203,7 @@ public sealed partial class DiagnosticsPage : Page
 
     private void OpenRuntimeLogInNotepadPlusPlus_Click(object sender, RoutedEventArgs e)
     {
-        string? logDirectory = Environment.GetEnvironmentVariable("CAPSWRITER_LOG_DIR");
-        if (string.IsNullOrWhiteSpace(logDirectory))
-        {
-            string localAppData = Environment.GetFolderPath(
-                Environment.SpecialFolder.LocalApplicationData);
-            logDirectory = Path.Combine(localAppData, "CapsWriter-Offline", "Logs");
-        }
-
+        string logDirectory = GetRuntimeLogDirectory();
         string logPath = Path.Combine(logDirectory, "capswriter.log");
         if (!File.Exists(logPath))
         {
@@ -112,6 +211,29 @@ public sealed partial class DiagnosticsPage : Page
             return;
         }
         LaunchExternalTool("notepad++.exe", logPath, logDirectory, "Notepad++");
+    }
+
+    private void OpenRuntimeLogDirectoryInVsCode_Click(object sender, RoutedEventArgs e)
+    {
+        string logDirectory = GetRuntimeLogDirectory();
+        if (!Directory.Exists(logDirectory))
+        {
+            ShowStatus($"找不到日志目录：{logDirectory}", InfoBarSeverity.Error);
+            return;
+        }
+        LaunchExternalTool("Code.exe", logDirectory, logDirectory, "VS Code");
+    }
+
+    private static string GetRuntimeLogDirectory()
+    {
+        string? configured = Environment.GetEnvironmentVariable("CAPSWRITER_LOG_DIR");
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return Path.GetFullPath(Environment.ExpandEnvironmentVariables(configured));
+        }
+        string localAppData = Environment.GetFolderPath(
+            Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(localAppData, "CapsWriter-Offline", "Logs");
     }
 
     private void LaunchExternalTool(

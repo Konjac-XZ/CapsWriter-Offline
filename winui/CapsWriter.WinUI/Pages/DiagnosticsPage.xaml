@@ -28,27 +28,32 @@
                         </Grid.RowDefinitions>
                         <Button HorizontalAlignment="Stretch" Click="OpenRepositoryInVsCode_Click" Content="使用 VS Code 打开源目录" />
                         <Button Grid.Column="1" HorizontalAlignment="Stretch" Click="OpenPolishConfigInNotepadPlusPlus_Click" Content="使用 Notepad++ 打开 polish.yaml" />
-                        <Button Grid.Row="1" Grid.ColumnSpan="2" HorizontalAlignment="Stretch" Click="OpenRuntimeLogInNotepadPlusPlus_Click" Content="使用 Notepad++ 打开当前日志" />
+                        <Button Grid.Row="1" HorizontalAlignment="Stretch" Click="OpenRuntimeLogDirectoryInVsCode_Click" Content="使用 VS Code 打开日志目录" />
+                        <Button Grid.Row="1" Grid.Column="1" HorizontalAlignment="Stretch" Click="OpenRuntimeLogInNotepadPlusPlus_Click" Content="使用 Notepad++ 打开当前日志" />
                     </Grid>
                 </StackPanel>
             </Border>
 
-            <Grid ColumnSpacing="12">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
-                    <StackPanel Spacing="5"><TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="连接" /><TextBlock x:Name="ConnectionText" Style="{StaticResource SubtitleTextBlockStyle}" Text="等待状态" /></StackPanel>
-                </Border>
-                <Border Grid.Column="1" Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
-                    <StackPanel Spacing="5"><TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="协议" /><TextBlock x:Name="ProtocolText" Style="{StaticResource SubtitleTextBlockStyle}" Text="v1" /></StackPanel>
-                </Border>
-                <Border Grid.Column="2" Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
-                    <StackPanel Spacing="5"><TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="内存日志" /><TextBlock x:Name="LogCountText" Style="{StaticResource SubtitleTextBlockStyle}" Text="0 / 500" /></StackPanel>
-                </Border>
-            </Grid>
+            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <Grid ColumnSpacing="18">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock VerticalAlignment="Center" Style="{StaticResource SubtitleTextBlockStyle}" Text="日志输出等级" />
+                    <StackPanel Grid.Column="1" HorizontalAlignment="Right" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                        <ProgressRing x:Name="LogLevelProgress" Width="20" Height="20" IsActive="False" Visibility="Collapsed" />
+                        <ComboBox x:Name="LogLevelComboBox" Width="150" IsEnabled="False" SelectionChanged="LogLevelComboBox_SelectionChanged">
+                            <ComboBoxItem Content="TRACE" Tag="TRACE" />
+                            <ComboBoxItem Content="DEBUG" Tag="DEBUG" />
+                            <ComboBoxItem Content="INFO" Tag="INFO" />
+                            <ComboBoxItem Content="WARNING" Tag="WARNING" />
+                            <ComboBoxItem Content="ERROR" Tag="ERROR" />
+                            <ComboBoxItem Content="CRITICAL" Tag="CRITICAL" />
+                        </ComboBox>
+                    </StackPanel>
+                </Grid>
+            </Border>
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                 <StackPanel Spacing="8">
                     <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="进程与路径" />

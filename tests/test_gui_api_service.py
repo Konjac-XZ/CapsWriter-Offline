@@ -94,6 +94,27 @@ def test_set_session_constraint_returns_persisted_value(monkeypatch):
     assert result == {"session_constraint": "只输出一句"}
 
 
+def test_log_level_commands_return_confirmed_runtime_value(monkeypatch):
+    current = {"level": "INFO"}
+    monkeypatch.setattr(service, "get_runtime_log_level", lambda: current["level"])
+
+    def set_level(level: str) -> str:
+        current["level"] = level.strip().upper()
+        return current["level"]
+
+    monkeypatch.setattr(service, "set_runtime_log_level", set_level)
+
+    assert asyncio.run(service._dispatch_command("get_log_level", {})) == {
+        "level": "INFO"
+    }
+    assert asyncio.run(
+        service._dispatch_command("set_log_level", {"level": "trace"})
+    ) == {"level": "TRACE"}
+    assert asyncio.run(service._dispatch_command("get_log_level", {})) == {
+        "level": "TRACE"
+    }
+
+
 def test_get_learned_preferences_is_loaded_on_demand(monkeypatch):
     expected = {
         "total": 1,

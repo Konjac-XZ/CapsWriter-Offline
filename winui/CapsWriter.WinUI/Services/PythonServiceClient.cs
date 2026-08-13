@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using CapsWriter_WinUI.Models;
+using Windows.Storage;
 
 namespace CapsWriter_WinUI.Services;
 
@@ -11,11 +12,15 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     private const string EventMarker = "CW_GUI:";
     private const string CommandMarker = "CW_COMMAND:";
     private const int MaxBufferedLogs = 500;
+    private const string LogLevelSettingKey = "PythonLogLevel";
+    private static readonly HashSet<string> SupportedLogLevels =
+        new(StringComparer.Ordinal) { "TRACE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL" };
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pending = new();
     private readonly ConcurrentQueue<LogEntry> _logs = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private Process? _process;
     private CancellationTokenSource? _lifetime;
+    private string _preferredLogLevel = LoadPreferredLogLevel();
 
     public event EventHandler<LogEntry>? LogReceived;
     public event EventHandler<ServiceSnapshot>? SnapshotReceived;
@@ -28,6 +33,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public ServiceSnapshot? LastSnapshot { get; private set; }
     public string ConnectionState { get; private set; } = "尚未启动";
     public bool IsRunning => _process is { HasExited: false };
+    public string PreferredLogLevel => _preferredLogLevel;
 
     public IReadOnlyList<LogEntry> RecentLogs => _logs.ToArray();
 
@@ -71,6 +77,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         startInfo.ArgumentList.Add(Path.Combine(root, "core_client.py"));
         startInfo.Environment["CAPSWRITER_GUI_PROTOCOL"] = "1";
         startInfo.Environment["CAPSWRITER_ROOT"] = root;
+        startInfo.Environment["CAPSWRITER_LOG_LEVEL"] = _preferredLogLevel;
 
         Process process = new() { StartInfo = startInfo, EnableRaisingEvents = true };
         process.Exited += (_, _) =>
@@ -98,6 +105,27 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public Task<JsonElement> RequestSnapshotAsync(CancellationToken cancellationToken = default) =>
         SendCommandAsync("get_snapshot", null, cancellationToken);
+
+    public async Task<string> GetLogLevelAsync(CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync("get_log_level", null, cancellationToken);
+        return ReadLogLevel(result);
+    }
+
+    public async Task<string> SetLogLevelAsync(
+        string level,
+        CancellationToken cancellationToken = default)
+    {
+        string requested = NormalizeLogLevel(level);
+        JsonElement result = await SendCommandAsync(
+            "set_log_level",
+            new { level = requested },
+            cancellationToken);
+        string confirmed = ReadLogLevel(result);
+        _preferredLogLevel = confirmed;
+        SavePreferredLogLevel(confirmed);
+        return confirmed;
+    }
 
     public Task<JsonElement> SetSessionConstraintAsync(string text, CancellationToken cancellationToken = default) =>
         SendCommandAsync("set_session_constraint", new { text }, cancellationToken);
@@ -495,6 +523,53 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             {
                 completion.TrySetException(exception);
             }
+        }
+    }
+
+    private static string ReadLogLevel(JsonElement result)
+    {
+        if (!result.TryGetProperty("level", out JsonElement levelElement)
+            || levelElement.ValueKind != JsonValueKind.String)
+        {
+            throw new InvalidDataException("Python 后端返回了无效日志等级。");
+        }
+        return NormalizeLogLevel(levelElement.GetString());
+    }
+
+    private static string NormalizeLogLevel(string? level)
+    {
+        string normalized = (level ?? string.Empty).Trim().ToUpperInvariant();
+        if (!SupportedLogLevels.Contains(normalized))
+        {
+            throw new ArgumentOutOfRangeException(nameof(level), level, "不支持的日志等级。");
+        }
+        return normalized;
+    }
+
+    private static string LoadPreferredLogLevel()
+    {
+        try
+        {
+            object? value = ApplicationData.Current.LocalSettings.Values[LogLevelSettingKey];
+            return value is string level && SupportedLogLevels.Contains(level)
+                ? level
+                : "INFO";
+        }
+        catch
+        {
+            return "INFO";
+        }
+    }
+
+    private static void SavePreferredLogLevel(string level)
+    {
+        try
+        {
+            ApplicationData.Current.LocalSettings.Values[LogLevelSettingKey] = level;
+        }
+        catch
+        {
+            // The runtime level already changed; persistence is best effort.
         }
     }
 

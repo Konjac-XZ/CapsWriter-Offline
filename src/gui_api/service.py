@@ -11,6 +11,11 @@ from typing import Any
 from src.infra.cosmic import Cosmic
 from src.infra.daily_input_stats import get_today_input_count
 from src.infra.gui_output import gui_event
+from src.infra.runtime_logging import (
+    get_runtime_log_level,
+    set_runtime_log_level,
+    trace,
+)
 from src.gui_api.configuration import (
     get_configuration_snapshot,
     update_asr_prompt,
@@ -104,6 +109,11 @@ def build_service_snapshot() -> dict[str, object]:
 async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
     if command == "get_snapshot":
         return await asyncio.to_thread(build_service_snapshot)
+    if command == "get_log_level":
+        return {"level": get_runtime_log_level()}
+    if command == "set_log_level":
+        level = set_runtime_log_level(str(payload.get("level", "")))
+        return {"level": level}
     if command == "set_session_constraint":
         text = str(payload.get("text", ""))
         await asyncio.to_thread(write_session_constraint, text)
@@ -176,7 +186,8 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
     if command == "set_context_setting":
         name = str(payload.get("name", ""))
         enabled = bool(payload.get("enabled", False))
-        _LOGGER.info(
+        trace(
+            _LOGGER,
             "GUI context setting command received name=%s enabled=%s",
             name,
             enabled,
