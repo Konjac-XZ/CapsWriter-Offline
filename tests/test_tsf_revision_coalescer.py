@@ -1,5 +1,7 @@
 import asyncio
+import logging
 
+from src.infra.runtime_logging import TRACE_LEVEL
 from src.tsf_ipc.revision_coalescer import LatestTextRevisionCoalescer
 
 
@@ -102,3 +104,45 @@ def test_dispatch_failure_does_not_leak_worker_or_drop_latest():
         await stream.close()
 
     asyncio.run(exercise())
+
+
+def test_successful_close_summary_is_trace(caplog):
+    async def exercise() -> None:
+        async def dispatch(_text: str) -> None:
+            return
+
+        stream = LatestTextRevisionCoalescer(dispatch, min_interval_s=0)
+        stream.submit("最终版本")
+        await stream.close()
+
+    with caplog.at_level(TRACE_LEVEL, logger="capswriter.tsf.revisions"):
+        asyncio.run(exercise())
+
+    summaries = [
+        record
+        for record in caplog.records
+        if record.message.startswith("TSF revision stream closed")
+    ]
+    assert len(summaries) == 1
+    assert summaries[0].levelno == TRACE_LEVEL
+
+
+def test_failed_close_summary_remains_warning(caplog):
+    async def exercise() -> None:
+        async def dispatch(_text: str) -> None:
+            raise RuntimeError("simulated ACK failure")
+
+        stream = LatestTextRevisionCoalescer(dispatch, min_interval_s=0)
+        stream.submit("失败版本")
+        await stream.close()
+
+    with caplog.at_level("WARNING", logger="capswriter.tsf.revisions"):
+        asyncio.run(exercise())
+
+    summaries = [
+        record
+        for record in caplog.records
+        if record.message.startswith("TSF revision stream closed")
+    ]
+    assert len(summaries) == 1
+    assert summaries[0].levelno == logging.WARNING

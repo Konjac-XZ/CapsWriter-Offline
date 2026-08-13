@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from src.infra.cosmic import console
+from src.infra.runtime_logging import trace
 from src.tsf_ipc import get_tsf_speech_tip_bridge
 
 from .textbox_context import (
@@ -47,7 +48,8 @@ class TsfContextProvider:
             snapshot.process_name,
             options.excluded_process_names,
         ):
-            _LOGGER.info(
+            trace(
+                _LOGGER,
                 "TSF context skipped excluded process=%s pid=%d",
                 snapshot.process_name or "unknown",
                 snapshot.process_id,
@@ -101,7 +103,8 @@ class ContextProviderRegistry:
                 )
                 continue
             if captured is not None:
-                _LOGGER.info(
+                trace(
+                    _LOGGER,
                     "Context captured provider=%s source=%s process=%s pid=%s chars=%d",
                     provider.name,
                     captured.source,

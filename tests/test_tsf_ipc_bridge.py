@@ -1,8 +1,10 @@
 import asyncio
+import logging
 import uuid
 
 import pytest
 
+from src.infra.runtime_logging import TRACE_LEVEL
 from src.tsf_ipc.bridge import TsfSpeechTipBridge
 from src.tsf_ipc.protocol import (
     CompositionStyle,
@@ -125,17 +127,37 @@ def test_bridge_sends_full_text_revisions_then_commits(enable_bridge):
     ]
 
 
-def test_applied_request_info_log_omits_full_text_and_hash(enable_bridge, caplog):
+def test_applied_request_is_hidden_from_info_and_available_at_trace(
+    enable_bridge, caplog
+):
     broker = FakeBroker()
     bridge = TsfSpeechTipBridge(broker)
     secret_text = "不应出现在默认日志中的正文"
 
-    caplog.set_level("INFO", logger="capswriter.tsf.bridge")
-    assert asyncio.run(bridge.begin_or_revise("task-log", secret_text)) is True
+    with caplog.at_level(logging.INFO, logger="capswriter.tsf.bridge"):
+        assert asyncio.run(bridge.begin_or_revise("task-log", secret_text)) is True
 
-    assert secret_text not in caplog.text
-    assert "text_hash=" not in caplog.text
-    assert f"chars={len(secret_text)}" in caplog.text
+    assert not any(
+        record.message.startswith("TSF request op=") for record in caplog.records
+    )
+
+    caplog.clear()
+    with caplog.at_level(TRACE_LEVEL, logger="capswriter.tsf.bridge"):
+        assert asyncio.run(bridge.begin_or_revise("task-log", secret_text)) is True
+
+    request_records = [
+        record
+        for record in caplog.records
+        if record.message.startswith("TSF request op=")
+    ]
+    assert len(request_records) == 1
+    assert request_records[0].levelno == TRACE_LEVEL
+    assert f"chars={len(secret_text)}" in request_records[0].message
+    assert any(
+        record.levelno == TRACE_LEVEL
+        and record.message.startswith("TSF request payload op=revise")
+        for record in caplog.records
+    )
 
 
 def test_live_range_event_is_diagnostic_only(enable_bridge, monkeypatch):
@@ -252,12 +274,12 @@ def test_consecutive_stable_snapshots_advance_incremental_range(
     ]
 
 
-def test_tracking_diagnostic_is_logged(enable_bridge, caplog):
+def test_tracking_diagnostic_is_logged_at_trace(enable_bridge, caplog):
     broker = FakeBroker()
     TsfSpeechTipBridge(broker)
     session_id = uuid.uuid4()
 
-    with caplog.at_level("INFO", logger="capswriter.tsf.bridge"):
+    with caplog.at_level(TRACE_LEVEL, logger="capswriter.tsf.bridge"):
         broker.emit_event(
             Frame(
                 Operation.TRACKING_DIAGNOSTIC,
@@ -270,6 +292,10 @@ def test_tracking_diagnostic_is_logged(enable_bridge, caplog):
 
     assert "end_edit unchanged chars=4" in caplog.text
     assert session_id.hex[:8] in caplog.text
+    assert any(
+        record.levelno == TRACE_LEVEL and "end_edit unchanged chars=4" in record.message
+        for record in caplog.records
+    )
 
 
 def test_new_task_rejects_late_event_from_previous_session(enable_bridge, monkeypatch):

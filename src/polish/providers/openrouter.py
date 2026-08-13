@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 from openrouter import OpenRouter
 
+from src.infra.runtime_logging import trace
 from src.polish.providers.base import (
     PolishCompletionRequest,
     PolishCompletionResult,
@@ -69,6 +70,10 @@ def _emit_warning(message: str) -> None:
 
 def _emit_info(message: str) -> None:
     _LOGGER.info(message)
+
+
+def _emit_trace(message: str) -> None:
+    trace(_LOGGER, message)
 
 
 def _value(value: Any, name: str, default: Any = None) -> Any:
@@ -207,7 +212,7 @@ class OpenRouterPolishProvider:
                 await invoke_callback(on_text, current_text)
                 guard.observe_text(current_text)
             if current_text.strip():
-                _emit_info(
+                _emit_trace(
                     "[LLM 润色][OpenRouter] 流式请求成功"
                     f"（request_id={request_id}, model={request.model}, "
                     f"elapsed={time.perf_counter() - stream_started_at:.2f}s, "
@@ -233,7 +238,7 @@ class OpenRouterPolishProvider:
                 await close_async_stream(stream)
 
         fallback_started_at = time.perf_counter()
-        _emit_info(
+        _emit_trace(
             "[LLM 润色][OpenRouter] 开始非流式回退请求"
             f"（request_id={request_id}, model={request.model}）"
         )
@@ -256,7 +261,7 @@ class OpenRouterPolishProvider:
                 f"elapsed={time.perf_counter() - fallback_started_at:.2f}s）"
             )
         else:
-            _emit_info(
+            _emit_trace(
                 "[LLM 润色][OpenRouter] 非流式回退请求成功"
                 f"（request_id={request_id}, model={request.model}, "
                 f"elapsed={time.perf_counter() - fallback_started_at:.2f}s, "

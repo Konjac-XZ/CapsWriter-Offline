@@ -9,6 +9,8 @@ import platform
 import time
 from typing import Any
 
+from src.infra.runtime_logging import trace
+
 
 _LOGGER = logging.getLogger("capswriter.polish.active_textbox_state")
 _GA_ROOT = 2
@@ -64,7 +66,7 @@ def get_active_textbox_state(
     """Capture focused-control metadata, with Win32 focus/foreground fallbacks."""
     started = time.perf_counter()
     if platform.system() != "Windows":
-        _LOGGER.info("Active textbox state skipped reason=non_windows")
+        trace(_LOGGER, "Active textbox state skipped reason=non_windows")
         return None
 
     fallback_reason: str | None = None
@@ -78,7 +80,8 @@ def get_active_textbox_state(
     if state is None or not _has_useful_state(state):
         if fallback_reason is None:
             fallback_reason = "uia_empty"
-        _LOGGER.info(
+        trace(
+            _LOGGER,
             "Active textbox state fallback from=uia to=win32 reason=%s",
             fallback_reason,
         )
@@ -86,14 +89,16 @@ def get_active_textbox_state(
             state = _capture_via_win32()
         except Exception as exc:  # noqa: BLE001 - metadata capture is best effort
             _debug_log(debug, "win32", exc)
-            _LOGGER.info(
+            trace(
+                _LOGGER,
                 "Active textbox state unavailable outcome=error elapsed_ms=%.1f",
                 (time.perf_counter() - started) * 1000.0,
             )
             return None
 
     if state is None:
-        _LOGGER.info(
+        trace(
+            _LOGGER,
             "Active textbox state unavailable outcome=empty elapsed_ms=%.1f",
             (time.perf_counter() - started) * 1000.0,
         )
@@ -102,14 +107,16 @@ def get_active_textbox_state(
         state.process_name,
         excluded_process_names,
     ):
-        _LOGGER.info(
+        trace(
+            _LOGGER,
             "Active textbox state skipped reason=excluded_process process=%s source=%s elapsed_ms=%.1f",
             state.process_name or "unknown",
             state.source,
             (time.perf_counter() - started) * 1000.0,
         )
         return None
-    _LOGGER.info(
+    trace(
+        _LOGGER,
         "Active textbox state captured source=%s process=%s fields=%s elapsed_ms=%.1f",
         state.source,
         state.process_name or "unknown",

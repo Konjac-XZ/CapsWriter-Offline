@@ -1,7 +1,7 @@
 import asyncio
-import logging
 import time
 
+from src.infra.runtime_logging import TRACE_LEVEL
 from src.polish import active_textbox_state
 from src.polish.active_textbox_state import ActiveTextBoxState
 from src.polish import llm_polish
@@ -25,7 +25,7 @@ def test_capture_prefers_uia_state(monkeypatch, caplog):
         lambda: fallback_calls.append(True),
     )
     caplog.set_level(
-        logging.INFO,
+        TRACE_LEVEL,
         logger="capswriter.polish.active_textbox_state",
     )
 
@@ -55,7 +55,7 @@ def test_capture_falls_back_to_win32_when_uia_fails(monkeypatch, caplog):
         lambda: fallback,
     )
     caplog.set_level(
-        logging.INFO,
+        TRACE_LEVEL,
         logger="capswriter.polish.active_textbox_state",
     )
 
@@ -182,7 +182,7 @@ def test_polish_request_attaches_state_message_and_logs_outcome(monkeypatch, cap
         "src.personalization.retrieval.retrieve_preference_message",
         no_preference,
     )
-    caplog.set_level(logging.INFO, logger="capswriter.polish.llm")
+    caplog.set_level(TRACE_LEVEL, logger="capswriter.polish.llm")
 
     result = asyncio.run(llm_polish.polish_text("ASR 原文", prepared_context=context))
 

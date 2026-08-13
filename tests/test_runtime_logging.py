@@ -1,7 +1,79 @@
 import logging
+import os
 from pathlib import Path
 
+import pytest
+
 from src.infra import runtime_logging
+
+
+def test_trace_level_is_registered_and_configurable() -> None:
+    assert logging.getLevelName(runtime_logging.TRACE_LEVEL) == "TRACE"
+    assert runtime_logging.configured_log_level({}) == logging.INFO
+    assert (
+        runtime_logging.configured_log_level({"CAPSWRITER_LOG_LEVEL": "trace"})
+        == runtime_logging.TRACE_LEVEL
+    )
+    assert (
+        runtime_logging.configured_log_level({"CAPSWRITER_LOG_LEVEL": "invalid"})
+        == logging.INFO
+    )
+
+
+def test_runtime_log_level_can_be_switched_immediately() -> None:
+    logger = logging.getLogger("capswriter")
+    previous_level = logger.level
+    previous_environment_level = os.environ.get(runtime_logging.LOG_LEVEL_ENV)
+    try:
+        assert runtime_logging.set_runtime_log_level("trace") == "TRACE"
+        assert logger.level == runtime_logging.TRACE_LEVEL
+        assert runtime_logging.get_runtime_log_level() == "TRACE"
+        assert runtime_logging.set_runtime_log_level("WARNING") == "WARNING"
+        assert logger.level == logging.WARNING
+        assert runtime_logging.get_runtime_log_level() == "WARNING"
+        assert os.environ[runtime_logging.LOG_LEVEL_ENV] == "WARNING"
+        with pytest.raises(ValueError, match="unsupported log level"):
+            runtime_logging.set_runtime_log_level("verbose")
+        assert logger.level == logging.WARNING
+    finally:
+        logger.setLevel(previous_level)
+        if previous_environment_level is None:
+            os.environ.pop(runtime_logging.LOG_LEVEL_ENV, None)
+        else:
+            os.environ[runtime_logging.LOG_LEVEL_ENV] = previous_environment_level
+
+
+def test_debug_like_console_messages_are_persisted_as_trace() -> None:
+    assert (
+        runtime_logging.console_message_log_level(
+            "[timing][stream] reopen fast path",
+            "dim",
+        )
+        == runtime_logging.TRACE_LEVEL
+    )
+    assert (
+        runtime_logging.console_message_log_level("上下文已获取", "#888888")
+        == runtime_logging.TRACE_LEVEL
+    )
+    assert (
+        runtime_logging.console_message_log_level("[transcript-delta] +新文本")
+        == runtime_logging.TRACE_LEVEL
+    )
+    assert (
+        runtime_logging.console_message_log_level("录音时长：7.85s")
+        == runtime_logging.TRACE_LEVEL
+    )
+    assert (
+        runtime_logging.console_message_log_level("总时延：1.20s = 0.70s + 0.50s")
+        == runtime_logging.TRACE_LEVEL
+    )
+    assert (
+        runtime_logging.console_message_log_level("识别结果：最终文本") == logging.INFO
+    )
+    assert (
+        runtime_logging.console_message_log_level("音频流重开失败", "bright_yellow")
+        == logging.INFO
+    )
 
 
 def test_log_directory_uses_local_app_data() -> None:

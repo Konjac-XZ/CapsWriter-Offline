@@ -5,6 +5,8 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from src.infra.runtime_logging import trace
+
 
 _LOGGER = logging.getLogger("capswriter.tsf.revisions")
 
@@ -160,15 +162,21 @@ class LatestTextRevisionCoalescer:
         self._worker = None
         stats = self.stats
         if stats.submitted:
-            _LOGGER.info(
+            message = (
                 "TSF revision stream closed stream=%s submitted=%d "
-                "dispatched=%d coalesced=%d failures=%d",
+                "dispatched=%d coalesced=%d failures=%d"
+            )
+            args = (
                 self._label,
                 stats.submitted,
                 stats.dispatched,
                 stats.coalesced,
                 stats.failures,
             )
+            if stats.failures:
+                _LOGGER.warning(message, *args)
+            else:
+                trace(_LOGGER, message, *args)
 
     async def cancel(self) -> None:
         """Discard pending work and stop an in-flight dispatch."""

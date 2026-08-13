@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Callable, Protocol
 
 from src.infra.config import config as Config
+from src.infra.runtime_logging import TRACE_LEVEL, trace
 
 from .host_processor import (
     DEFAULT_HOST_PROCESSOR_REGISTRY,
@@ -96,7 +97,8 @@ class TsfSpeechTipBridge:
 
     def _handle_event(self, frame: Frame) -> None:
         if frame.operation == int(Operation.TRACKING_DIAGNOSTIC):
-            _LOGGER.info(
+            trace(
+                _LOGGER,
                 "TSF tracking diagnostic session=%s revision=%d status=%s detail=%s",
                 frame.session_id.hex[:8],
                 frame.revision,
@@ -109,7 +111,8 @@ class TsfSpeechTipBridge:
             return
         if frame.operation == int(Operation.TRACKED_TEXT_CHANGED):
             session_id = str(frame.session_id)
-            _LOGGER.info(
+            trace(
+                _LOGGER,
                 "TSF live-range observation session=%s revision=%d chars=%d "
                 "text_hash=%s active=%s text=%r",
                 frame.session_id.hex[:8],
@@ -159,7 +162,8 @@ class TsfSpeechTipBridge:
                 frame.revision,
             )
             return
-        _LOGGER.info(
+        trace(
+            _LOGGER,
             "TSF tracking snapshot session=%s revision=%d kind=%s "
             "target_start=%d target_end=%d text=%r",
             frame.session_id.hex[:8],
@@ -268,7 +272,8 @@ class TsfSpeechTipBridge:
             and session_id not in self._tracking_tail_replacement_open
         ):
             self._tracking_tail_replacement_open.add(session_id)
-            _LOGGER.info(
+            trace(
+                _LOGGER,
                 "TSF tracking tail replacement opened session=%s",
                 session_id[:8],
             )
@@ -287,7 +292,8 @@ class TsfSpeechTipBridge:
             else result.text
         )
         if normalized_text != result.text:
-            _LOGGER.info(
+            trace(
+                _LOGGER,
                 "TSF tracking host normalization session=%s processor=%s "
                 "observed_chars=%d normalized_chars=%d",
                 session_id[:8],
@@ -297,7 +303,8 @@ class TsfSpeechTipBridge:
             )
         representation_only = previous is not None and normalized_text == previous
         if representation_only:
-            _LOGGER.info(
+            trace(
+                _LOGGER,
                 "TSF tracking reconciliation session=%s mode=%s "
                 "alignment_score=%.3f history_matched=False "
                 "representation_normalized=True",
@@ -324,7 +331,8 @@ class TsfSpeechTipBridge:
             )
         if matched:
             self._tracked_text[session_id] = normalized_text
-        _LOGGER.info(
+        trace(
+            _LOGGER,
             "TSF tracking reconciliation session=%s mode=%s alignment_score=%.3f "
             "history_matched=%s text=%r",
             session_id[:8],
@@ -349,8 +357,8 @@ class TsfSpeechTipBridge:
         self._tracking_baselines.clear()
         self._tracking_incremental.clear()
         self._tracking_current.clear()
-        _LOGGER.info(
-            "TSF tracking stopped session=%s reason=%s", session_id[:8], reason
+        trace(
+            _LOGGER, "TSF tracking stopped session=%s reason=%s", session_id[:8], reason
         )
 
     def take_confirmed_termination_rollback(self, task_id: str | None) -> bool:
@@ -429,7 +437,8 @@ class TsfSpeechTipBridge:
         if task_id is None:
             return None
         session_id = self._committed_sessions.pop(task_id, None)
-        _LOGGER.info(
+        trace(
+            _LOGGER,
             "TSF tracking history binding task=%s session=%s found=%s",
             task_id,
             session_id[:8] if session_id else "-",
@@ -557,10 +566,11 @@ class TsfSpeechTipBridge:
         *,
         error: str | None = None,
     ) -> None:
-        log = _LOGGER.info if result == Status.APPLIED.name.lower() else _LOGGER.warning
-        log(
+        message = (
             "TSF request op=%s session=%s revision=%d style=%d chars=%d "
-            "clients=%s result=%s elapsed_ms=%.1f%s",
+            "clients=%s result=%s elapsed_ms=%.1f%s"
+        )
+        args = (
             self._operation_name(int(frame.operation)),
             frame.session_id.hex[:8],
             frame.revision,
@@ -571,8 +581,13 @@ class TsfSpeechTipBridge:
             (time.monotonic() - started) * 1000.0,
             f" error={error}" if error else "",
         )
-        if frame.text and _LOGGER.isEnabledFor(logging.DEBUG):
-            _LOGGER.debug(
+        if result == Status.APPLIED.name.lower():
+            trace(_LOGGER, message, *args)
+        else:
+            _LOGGER.warning(message, *args)
+        if frame.text and _LOGGER.isEnabledFor(TRACE_LEVEL):
+            trace(
+                _LOGGER,
                 "TSF request payload op=%s session=%s revision=%d text_hash=%s text=%r",
                 self._operation_name(int(frame.operation)),
                 frame.session_id.hex[:8],
@@ -663,7 +678,8 @@ class TsfSpeechTipBridge:
             if reply is not None:
                 state.host = HostApplication(reply.process_id, reply.process_name)
                 state.processor = self._processor_registry.resolve(state.host)
-                _LOGGER.info(
+                trace(
+                    _LOGGER,
                     "TSF host selected session=%s pid=%d process=%s processor=%s",
                     state.session_id.hex[:8],
                     state.host.process_id,
@@ -687,7 +703,8 @@ class TsfSpeechTipBridge:
 
     async def _defer_to_final(self, state: _CompositionState) -> bool:
         state.defer_final = True
-        _LOGGER.info(
+        trace(
+            _LOGGER,
             "TSF host processor deferred revision session=%s process=%s "
             "processor=%s decision=%s",
             state.session_id.hex[:8],
@@ -716,7 +733,8 @@ class TsfSpeechTipBridge:
                     is RevisionDecision.DEFER_FINAL
                 ):
                     state.defer_final = True
-                    _LOGGER.info(
+                    trace(
+                        _LOGGER,
                         "TSF host processor deferred final commit session=%s "
                         "process=%s processor=%s decision=%s",
                         state.session_id.hex[:8],

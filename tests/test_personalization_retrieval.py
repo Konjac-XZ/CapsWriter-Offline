@@ -1,6 +1,7 @@
 import asyncio
 import time
 
+from src.infra.runtime_logging import TRACE_LEVEL
 from src.personalization import retrieval
 from src.personalization.retrieval import (
     get_retrieval_settings,
@@ -173,7 +174,7 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
     monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(retrieval, "retrieve_preference_message", fake_retrieve)
     monkeypatch.setattr(llm_polish, "is_smart_quotes_enabled", lambda: False)
-    caplog.set_level("INFO", logger="capswriter.polish.llm")
+    caplog.set_level(TRACE_LEVEL, logger="capswriter.polish.llm")
 
     result = asyncio.run(
         llm_polish.polish_text("Type Script", prepared_context=context)

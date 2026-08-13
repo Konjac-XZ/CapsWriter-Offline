@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 
+from src.infra.runtime_logging import trace
 from src.polish.context_settings import (
     get_active_textbox_state_enabled,
     get_history_context_enabled,
@@ -83,7 +84,12 @@ def update_context_setting(name: str, enabled: bool) -> dict[str, object]:
         _LOGGER.warning("Context setting rejected name=%s reason=unsupported", name)
         raise ValueError(f"unsupported context setting: {name}")
     setter, getter = setting
-    _LOGGER.info("Context setting update requested name=%s enabled=%s", name, enabled)
+    trace(
+        _LOGGER,
+        "Context setting update requested name=%s enabled=%s",
+        name,
+        enabled,
+    )
     if not setter(enabled):
         _LOGGER.error(
             "Context setting update failed name=%s enabled=%s stage=write",

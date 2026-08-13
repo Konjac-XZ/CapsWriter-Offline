@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from src.infra.runtime_logging import TRACE_LEVEL
 from src.polish.providers import normalize_provider_name
 from src.polish.providers.base import (
     PolishCompletionRequest,
@@ -411,7 +411,7 @@ def test_openrouter_provider_falls_back_to_nonstream(
     _FallbackOpenRouter.instances = []
     monkeypatch.setattr(openrouter_provider, "OpenRouter", _FallbackOpenRouter)
     monkeypatch.setattr(openrouter_provider.httpx, "AsyncClient", _FakeAsyncClient)
-    caplog.set_level(logging.INFO, logger="capswriter.polish.openrouter")
+    caplog.set_level(TRACE_LEVEL, logger="capswriter.polish.openrouter")
 
     async def run_case() -> str | None:
         provider = OpenRouterPolishProvider(
@@ -468,7 +468,7 @@ def test_openrouter_provider_logs_empty_stream_fallback(
     _EmptyStreamOpenRouter.instances = []
     monkeypatch.setattr(openrouter_provider, "OpenRouter", _EmptyStreamOpenRouter)
     monkeypatch.setattr(openrouter_provider.httpx, "AsyncClient", _FakeAsyncClient)
-    caplog.set_level(logging.INFO, logger="capswriter.polish.openrouter")
+    caplog.set_level(TRACE_LEVEL, logger="capswriter.polish.openrouter")
 
     async def run_case() -> str | None:
         provider = OpenRouterPolishProvider(

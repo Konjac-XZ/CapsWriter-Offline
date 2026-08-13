@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import yaml
 
+from src.infra.runtime_logging import trace
 from src.polish.active_textbox_state import (
     ActiveTextBoxState,
     get_active_textbox_state,
@@ -1296,7 +1297,8 @@ async def polish_text(
     state_attached = (
         _format_active_textbox_state_message(context.active_textbox_state) is not None
     )
-    _LOGGER.info(
+    trace(
+        _LOGGER,
         "Polish request active textbox state enabled=%s captured=%s attached=%s source=%s process=%s",
         state_enabled,
         context.active_textbox_state is not None,
@@ -1363,7 +1365,8 @@ async def polish_text(
                 and prompt_tokens > 0
                 else None
             )
-            _LOGGER.info(
+            trace(
+                _LOGGER,
                 "Polish token usage provider=%s model=%s prompt_tokens=%s "
                 "cached_tokens=%s cache_write_tokens=%s completion_tokens=%s "
                 "cache_hit_ratio=%s usage_is_final=%s termination_reason=%s",

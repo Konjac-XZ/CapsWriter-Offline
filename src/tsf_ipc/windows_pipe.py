@@ -11,6 +11,8 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from typing import Callable
 
+from src.infra.runtime_logging import trace
+
 from .protocol import (
     HEADER,
     Frame,
@@ -563,7 +565,8 @@ class WindowsNamedPipeBroker:
                 if frame.operation == int(Operation.HELLO):
                     client.process_id = int(frame.status)
                     client.process_name = self._safe_process_name(client.process_id)
-                    _LOGGER.info(
+                    trace(
+                        _LOGGER,
                         "TIP connected pid=%d process=%s handle=%d clients=%d",
                         client.process_id,
                         client.process_name or "unknown",
@@ -684,7 +687,8 @@ class WindowsNamedPipeBroker:
             client = self._clients.pop(handle, None)
         if client is not None:
             self._notify_client_change()
-            _LOGGER.info(
+            trace(
+                _LOGGER,
                 "TIP disconnected pid=%d handle=%d",
                 client.process_id,
                 client.handle,
