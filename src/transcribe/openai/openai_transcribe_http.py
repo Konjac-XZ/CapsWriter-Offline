@@ -21,6 +21,7 @@ from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_float as ps_get_float,
 )
+from src.transcribe.openai.compatibility import adjust_transcription_form
 from src.transcribe.openai.request_headers import get_openai_gateway_headers
 
 
@@ -95,12 +96,11 @@ def apply_request_extensions(
 ) -> dict[str, object]:
     """Overlay the typed OpenAI projection on a multipart request form."""
     prepared = dict(data_form)
-    if extensions is None:
-        return prepared
-    for projection in extensions.backend_projections:
-        if projection.target.profile_id.strip().lower() == "openai":
-            prepared.update(projection.payload)
-    return prepared
+    if extensions is not None:
+        for projection in extensions.backend_projections:
+            if projection.target.profile_id.strip().lower() == "openai":
+                prepared.update(projection.payload)
+    return adjust_transcription_form(prepared)
 
 
 def is_incremental_results_enabled() -> bool:

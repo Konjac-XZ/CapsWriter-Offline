@@ -130,12 +130,7 @@ public sealed partial class HomePage : Page
             }
             SelectModel(_requestedModelKey ?? activeModelKey);
             ModelState? active = snapshot.ActiveModel;
-            RealtimeToggle.Visibility = active is not null
-                && active.InputModes.Contains("live_audio")
-                && active.InputModes.Contains("file_upload")
-                ? Visibility.Visible
-                : Visibility.Collapsed;
-            RealtimeToggle.IsOn = active?.InputMode == "live_audio";
+            ApplyRealtimeToggleState(active);
             SetDailyInputCount(snapshot.DailyInputCount);
 
             if (!_constraintDirty && SessionConstraintBox.FocusState == FocusState.Unfocused)
@@ -221,6 +216,29 @@ public sealed partial class HomePage : Page
         ModelComboBox.SelectedItem = ModelOptions.FirstOrDefault(model => model.Key == key);
     }
 
+    private void ApplyRealtimeToggleState(ModelState? model)
+    {
+        bool supportsRealtime = model?.InputModes.Contains("live_audio") == true;
+        bool supportsFile = model?.InputModes.Contains("file_upload") == true;
+        bool canChangeMode = supportsRealtime && supportsFile;
+
+        RealtimeToggle.Visibility = Visibility.Visible;
+        RealtimeToggle.IsEnabled = canChangeMode;
+        RealtimeToggle.IsOn = supportsRealtime
+            && (!supportsFile || model?.InputMode == "live_audio");
+
+        string toolTip = model is null
+            ? "当前没有可用的转录模型"
+            : canChangeMode
+                ? "切换实时音频或录音结束后上传文件"
+                : supportsRealtime
+                    ? "当前模型仅支持实时音频，无法切换为文件上传"
+                    : supportsFile
+                        ? "当前模型仅支持文件上传，无法切换为实时音频"
+                        : "当前模型没有可用的音频输入模式";
+        ToolTipService.SetToolTip(RealtimeToggle, toolTip);
+    }
+
     private void ClearLog_Click(object sender, RoutedEventArgs e) => LogEntries.Clear();
 
     private void ClearLogAccelerator_Invoked(
@@ -267,7 +285,9 @@ public sealed partial class HomePage : Page
 
     private async void RealtimeToggle_Toggled(object sender, RoutedEventArgs e)
     {
-        if (_applyingSnapshot || ModelComboBox.SelectedItem is not ModelState model)
+        if (_applyingSnapshot
+            || !RealtimeToggle.IsEnabled
+            || ModelComboBox.SelectedItem is not ModelState model)
         {
             return;
         }

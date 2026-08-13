@@ -18,9 +18,17 @@ from src.provider.domain import (
     TranscriptionRequest,
 )
 from src.provider.provider_config import ProviderManager
-from src.transcribe.contracts import HotwordHint, RecognitionContext
+from src.provider.provider_settings import use_resolved_model
+from src.transcribe.contracts import (
+    BackendProjection,
+    BackendTarget,
+    HotwordHint,
+    PreparedRequestExtensions,
+    RecognitionContext,
+)
 from src.transcribe.openai import openai_transcribe_http as openai_http
 from src.transcribe.openai import openai_transcribe_ws as openai_ws
+from src.transcribe.openai.compatibility import OAIPRO_GPT_TRANSCRIBE_BRIDGE_V1
 from src.transcribe.providers import OpenAIProvider
 
 
@@ -29,7 +37,21 @@ def _resolved_model(
     mode: InputMode,
     *,
     input_modes: frozenset[InputMode] | None = None,
+    settings_extra: dict[str, Any] | None = None,
 ) -> ResolvedModel:
+    settings = {
+        "api_key": "test-key",
+        "base_url": "https://api.openai.com",
+        "delay": "low",
+        "languages": ["zh-cn", "en"],
+        "model": upstream_model,
+        "openai_omit_response_format": True,
+        "realtime_chunk_ms": 100,
+        "realtime_emit_deltas": True,
+        "realtime_timeout_seconds": 5,
+        "stream": True,
+    }
+    settings.update(settings_extra or {})
     return ResolvedModel(
         ref=ModelRef("openai", upstream_model),
         provider_name="OpenAI",
@@ -39,20 +61,7 @@ def _resolved_model(
         input_mode=mode,
         input_modes=input_modes or frozenset({mode}),
         incremental_output=True,
-        settings=MappingProxyType(
-            {
-                "api_key": "test-key",
-                "base_url": "https://api.openai.com",
-                "delay": "low",
-                "languages": ["zh-cn", "en"],
-                "model": upstream_model,
-                "openai_omit_response_format": True,
-                "realtime_chunk_ms": 100,
-                "realtime_emit_deltas": True,
-                "realtime_timeout_seconds": 5,
-                "stream": True,
-            }
-        ),
+        settings=MappingProxyType(settings),
     )
 
 
@@ -68,6 +77,37 @@ def test_realtime_url_derives_from_openai_compatible_http_base() -> None:
         openai_http.build_transcriptions_url("https://gateway.example/openai/v1")
         == "https://gateway.example/openai/v1/audio/transcriptions"
     )
+
+
+def test_oaipro_compatibility_bridges_gpt_transcribe_realtime_route() -> None:
+    model = _resolved_model(
+        "gpt-transcribe",
+        InputMode.LIVE_AUDIO,
+        settings_extra={
+            "openai_compatibility_behavior": OAIPRO_GPT_TRANSCRIBE_BRIDGE_V1
+        },
+    )
+
+    with use_resolved_model(model):
+        assert openai_ws.get_realtime_url() == (
+            "wss://api.openai.com/v1/realtime?model=gpt-live-transcribe"
+        )
+        assert openai_ws.get_model() == "gpt-transcribe"
+        assert openai_ws.get_delay() is None
+        assert openai_ws.build_session_update(
+            openai_ws.get_model(),
+            delay=openai_ws.get_delay(),
+        )["session"]["audio"]["input"]["transcription"] == {"model": "gpt-transcribe"}
+
+
+def test_normal_gpt_transcribe_realtime_path_has_no_oaipro_adjustments() -> None:
+    model = _resolved_model("gpt-transcribe", InputMode.LIVE_AUDIO)
+
+    with use_resolved_model(model):
+        assert openai_ws.get_realtime_url() == (
+            "wss://api.openai.com/v1/realtime?model=gpt-transcribe"
+        )
+        assert openai_ws.get_delay() == "low"
 
 
 def test_gpt_transcribe_file_request_uses_current_context_fields(
@@ -109,7 +149,13 @@ def test_gpt_transcribe_file_request_uses_current_context_fields(
         "transcribe_with_retries",
         fake_transcribe_with_retries,
     )
-    model = _resolved_model("gpt-transcribe", InputMode.FILE_UPLOAD)
+    model = _resolved_model(
+        "gpt-transcribe",
+        InputMode.FILE_UPLOAD,
+        settings_extra={
+            "openai_compatibility_behavior": OAIPRO_GPT_TRANSCRIBE_BRIDGE_V1
+        },
+    )
     request = TranscriptionRequest(
         payload_buf=io.BytesIO(b"audio"),
         payload_mime="audio/wav",
@@ -135,8 +181,65 @@ def test_gpt_transcribe_file_request_uses_current_context_fields(
         "prompt": "A CapsWriter dictation.",
         "keywords": ["CapsWriter"],
         "languages": ["zh-cn", "en"],
+        "response_format": "json",
     }
     assert "language" not in captured["form"]
+
+
+def test_oaipro_compatibility_replaces_verbose_json_at_request_boundary() -> None:
+    extensions = PreparedRequestExtensions(
+        backend_projections=(
+            BackendProjection(
+                target=BackendTarget(
+                    gateway="direct",
+                    endpoint="file_upload",
+                    provider_slug="openai",
+                    profile_id="openai",
+                ),
+                payload={"response_format": "verbose_json"},
+            ),
+        )
+    )
+    model = _resolved_model(
+        "gpt-transcribe",
+        InputMode.FILE_UPLOAD,
+        settings_extra={
+            "openai_compatibility_behavior": OAIPRO_GPT_TRANSCRIBE_BRIDGE_V1
+        },
+    )
+    with use_resolved_model(model):
+        assert openai_http.apply_request_extensions(
+            {"model": "gpt-transcribe"},
+            extensions,
+        ) == {
+            "model": "gpt-transcribe",
+            "response_format": "json",
+        }
+
+
+def test_normal_gpt_transcribe_request_preserves_projected_response_format() -> None:
+    extensions = PreparedRequestExtensions(
+        backend_projections=(
+            BackendProjection(
+                target=BackendTarget(
+                    gateway="direct",
+                    endpoint="file_upload",
+                    provider_slug="openai",
+                    profile_id="openai",
+                ),
+                payload={"response_format": "verbose_json"},
+            ),
+        )
+    )
+    model = _resolved_model("gpt-transcribe", InputMode.FILE_UPLOAD)
+    with use_resolved_model(model):
+        assert openai_http.apply_request_extensions(
+            {"model": "gpt-transcribe"},
+            extensions,
+        ) == {
+            "model": "gpt-transcribe",
+            "response_format": "verbose_json",
+        }
 
 
 class _FakeWebSocket:
@@ -178,6 +281,25 @@ class _FakeWebSocket:
 
     async def close(self) -> None:
         self.closed = True
+
+
+class _TransientErrorWebSocket(_FakeWebSocket):
+    async def send(self, raw: str) -> None:
+        payload = json.loads(raw)
+        self.sent.append(payload)
+        if payload.get("type") == "input_audio_buffer.append":
+            await self.events.put(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": "上游渠道暂时不可用，请稍后再试",
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+            )
 
 
 def test_gpt_live_transcribe_uses_realtime_transcription_session(
@@ -256,6 +378,52 @@ def test_gpt_live_transcribe_uses_realtime_transcription_session(
     assert emitted[0]["text"] == "Hello"
     assert emitted[0]["is_transcript_delta"] is True
     assert fake_websocket.closed is True
+
+
+def test_gpt_live_transcribe_reconnects_and_replays_transient_failure(
+    monkeypatch,
+) -> None:
+    first_websocket = _TransientErrorWebSocket()
+    second_websocket = _FakeWebSocket()
+    web_socket_sequence = iter((first_websocket, second_websocket))
+
+    async def fake_connect(url: str, **kwargs):
+        del url, kwargs
+        return next(web_socket_sequence)
+
+    monkeypatch.setattr(openai_ws.websockets, "connect", fake_connect)
+
+    async def run_session():
+        model = _resolved_model(
+            "gpt-live-transcribe",
+            InputMode.LIVE_AUDIO,
+            settings_extra={"realtime_emit_deltas": False},
+        )
+        session = OpenAIProvider().create_bound_streaming_session(
+            model,
+            "task-live-retry",
+            1.0,
+        )
+        await session.start()
+        chunk = np.full((4_800, 2), 0.25, dtype=np.float32)
+        await session.send_audio(chunk)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        await session.send_audio(chunk)
+        return await session.finish()
+
+    text, status, _, _, metadata = asyncio.run(run_session())
+
+    assert first_websocket.closed is True
+    assert [item["type"] for item in second_websocket.sent] == [
+        "session.update",
+        "input_audio_buffer.append",
+        "input_audio_buffer.append",
+        "input_audio_buffer.commit",
+    ]
+    assert text == "Hello, world!"
+    assert status == 200
+    assert metadata["reconnect_attempted"] is True
 
 
 def test_current_and_legacy_provider_groups_are_distinct(tmp_path) -> None:

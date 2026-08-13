@@ -954,12 +954,13 @@ class GUI(QMainWindow):
         self.sync_asr_realtime_control()
 
     def sync_asr_realtime_control(self):
-        """Show and sync the realtime/file mode switch for supported ASR providers."""
+        """Keep the realtime/file switch visible and sync it to model capabilities."""
         if not hasattr(self, "asr_realtime_checkbox"):
             return
 
-        visible = False
         checked = False
+        enabled = False
+        tooltip = "当前没有可用的转录模型"
         if self.provider_manager and hasattr(self, "model_combo"):
             from src.provider.domain import InputMode, ModelRef
 
@@ -967,19 +968,29 @@ class GUI(QMainWindow):
             if isinstance(ref, ModelRef):
                 model = self.provider_manager.get_model(ref)
                 if model is not None:
-                    visible = {
-                        InputMode.FILE_UPLOAD,
-                        InputMode.LIVE_AUDIO,
-                    }.issubset(model.input_modes)
-                    checked = (
-                        self.provider_manager.get_model_mode(ref)
+                    supports_file = InputMode.FILE_UPLOAD in model.input_modes
+                    supports_realtime = InputMode.LIVE_AUDIO in model.input_modes
+                    enabled = supports_file and supports_realtime
+                    checked = supports_realtime and (
+                        not supports_file
+                        or self.provider_manager.get_model_mode(ref)
                         is InputMode.LIVE_AUDIO
                     )
+                    if enabled:
+                        tooltip = "切换实时音频或录音结束后上传文件"
+                    elif supports_realtime:
+                        tooltip = "当前模型仅支持实时音频，无法切换为文件上传"
+                    elif supports_file:
+                        tooltip = "当前模型仅支持文件上传，无法切换为实时音频"
+                    else:
+                        tooltip = "当前模型没有可用的音频输入模式"
 
         self.asr_realtime_checkbox.blockSignals(True)
         try:
             self.asr_realtime_checkbox.setChecked(checked)
-            self.asr_realtime_checkbox.setVisible(visible)
+            self.asr_realtime_checkbox.setVisible(True)
+            self.asr_realtime_checkbox.setEnabled(enabled)
+            self.asr_realtime_checkbox.setToolTip(tooltip)
         finally:
             self.asr_realtime_checkbox.blockSignals(False)
 

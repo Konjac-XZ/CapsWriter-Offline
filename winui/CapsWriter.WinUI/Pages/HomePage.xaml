@@ -196,8 +196,9 @@
 
         <Grid Grid.Row="2" ColumnSpacing="8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
@@ -214,12 +215,13 @@
                 Grid.Column="1"
                 VerticalAlignment="Bottom"
                 Header="流式音频"
+                IsEnabled="False"
                 OffContent="文件"
                 OnContent="实时"
                 Toggled="RealtimeToggle_Toggled" />
             <Button
                 x:Name="RetryLatestButton"
-                Grid.Column="2"
+                Grid.Column="3"
                 VerticalAlignment="Bottom"
                 Click="RetryLatest_Click"
                 Style="{StaticResource CompactIconButtonStyle}"
@@ -231,7 +233,7 @@
             </Button>
             <Button
                 x:Name="PlaybackButton"
-                Grid.Column="3"
+                Grid.Column="4"
                 VerticalAlignment="Bottom"
                 Click="Playback_Click"
                 Style="{StaticResource CompactIconButtonStyle}"
@@ -244,7 +246,7 @@
             </Button>
             <Button
                 x:Name="AbandonCurrentButton"
-                Grid.Column="4"
+                Grid.Column="5"
                 VerticalAlignment="Bottom"
                 Click="AbandonCurrent_Click"
                 Style="{StaticResource CompactIconButtonStyle}"

@@ -18,6 +18,10 @@ from src.provider.provider_settings import (
     get_str as ps_get_str,
 )
 from src.transcribe.openai.openai_transcribe_http import get_api_base, get_api_key
+from src.transcribe.openai.compatibility import (
+    realtime_delay,
+    realtime_route_model,
+)
 from src.transcribe.openai.request_headers import get_openai_gateway_headers
 from src.transcribe.streaming import StreamingTranscriptionSession
 
@@ -35,10 +39,21 @@ _COMPLETED_EVENT_TYPES = {
     "conversation.item.input_audio_transcription.completed",
     "transcript.text.done",
 }
+_TRANSIENT_ERROR_MARKERS = (
+    "temporarily unavailable",
+    "upstream unavailable",
+    "上游渠道暂时不可用",
+    "请稍后再试",
+)
 
 
 class OpenAIRealtimeProtocolError(RuntimeError):
     pass
+
+
+def _is_transient_realtime_error(error: BaseException | str | None) -> bool:
+    detail = str(error or "").lower()
+    return any(marker in detail for marker in _TRANSIENT_ERROR_MARKERS)
 
 
 def get_model() -> str:
@@ -50,6 +65,11 @@ def get_model() -> str:
         )
         or "gpt-live-transcribe"
     )
+
+
+def get_realtime_route_model() -> str:
+    """Return the route model after any explicit compatibility behavior."""
+    return realtime_route_model(get_model())
 
 
 def _websocket_scheme(value: str) -> str:
@@ -92,7 +112,10 @@ def get_realtime_url() -> str:
     )
     if explicit:
         return explicit
-    return build_realtime_url(get_api_base() or "https://api.openai.com", get_model())
+    return build_realtime_url(
+        get_api_base() or "https://api.openai.com",
+        get_realtime_route_model(),
+    )
 
 
 def get_timeout_seconds() -> float:
@@ -123,7 +146,7 @@ def get_delay() -> str | None:
         default="low",
     )
     normalized = str(value or "").strip().lower()
-    return normalized or None
+    return realtime_delay(get_model(), normalized or None)
 
 
 def should_emit_deltas() -> bool:
@@ -231,6 +254,7 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         self._websocket: Any = None
         self._receiver: asyncio.Task[str] | None = None
         self._audio_buffer = bytearray()
+        self._audio_history = bytearray()
         self._chunk_bytes = _SAMPLE_RATE * 2 * get_chunk_ms() // 1000
         self._audio_bytes_sent = 0
         self._current_text = ""
@@ -238,6 +262,7 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         self._emitted_deltas = False
         self._event_types: list[str] = []
         self._error: str | None = None
+        self._reconnect_attempted = False
         self._closed = False
 
     @classmethod
@@ -278,13 +303,17 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         )
 
     async def send_audio(self, audio_chunk: np.ndarray) -> None:
-        if self._error:
-            raise OpenAIRealtimeProtocolError(self._error)
-        if self._websocket is None:
-            await self.start()
         pcm = downmix_resample_to_pcm16(audio_chunk)
         if not pcm:
             return
+        self._audio_history.extend(pcm)
+        if self._error:
+            if _is_transient_realtime_error(self._error):
+                await self._restart_and_replay()
+                return
+            raise OpenAIRealtimeProtocolError(self._error)
+        if self._websocket is None:
+            await self.start()
         self._audio_buffer.extend(pcm)
         while len(self._audio_buffer) >= self._chunk_bytes:
             frame = bytes(self._audio_buffer[: self._chunk_bytes])
@@ -388,10 +417,23 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
             await self._websocket.send(
                 _json_message({"type": "input_audio_buffer.commit"})
             )
-            self._final_text = await asyncio.wait_for(
-                self._receiver,
-                timeout=get_timeout_seconds(),
-            )
+            try:
+                self._final_text = await asyncio.wait_for(
+                    self._receiver,
+                    timeout=get_timeout_seconds(),
+                )
+            except Exception as exc:
+                if not _is_transient_realtime_error(self._error or exc):
+                    raise
+                await self._restart_and_replay(commit=True)
+                if self._receiver is None:
+                    raise OpenAIRealtimeProtocolError(
+                        "OpenAI Realtime reconnect did not start a receiver"
+                    )
+                self._final_text = await asyncio.wait_for(
+                    self._receiver,
+                    timeout=get_timeout_seconds(),
+                )
             if not self._final_text:
                 status = 204
         except asyncio.CancelledError:
@@ -412,18 +454,47 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
     async def cancel(self) -> None:
         await self._close()
 
+    async def _restart_and_replay(self, *, commit: bool = False) -> None:
+        if self._reconnect_attempted:
+            raise OpenAIRealtimeProtocolError(
+                self._error or "OpenAI Realtime retry already attempted"
+            )
+        self._reconnect_attempted = True
+        await self._discard_transport()
+        self._error = None
+        self._current_text = ""
+        self._final_text = ""
+        self._audio_buffer.clear()
+        await self.start()
+        history = bytes(self._audio_history)
+        for offset in range(0, len(history), self._chunk_bytes):
+            await self._send_frame(history[offset : offset + self._chunk_bytes])
+        if commit and self._websocket is not None:
+            await self._websocket.send(
+                _json_message({"type": "input_audio_buffer.commit"})
+            )
+
+    async def _discard_transport(self) -> None:
+        receiver = self._receiver
+        self._receiver = None
+        if receiver is not None:
+            if not receiver.done():
+                receiver.cancel()
+            await asyncio.gather(receiver, return_exceptions=True)
+        websocket = self._websocket
+        self._websocket = None
+        self._connection = None
+        if websocket is not None:
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
     async def _close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        if self._receiver is not None and not self._receiver.done():
-            self._receiver.cancel()
-            await asyncio.gather(self._receiver, return_exceptions=True)
-        if self._websocket is not None:
-            try:
-                await self._websocket.close()
-            except Exception:
-                pass
+        await self._discard_transport()
 
     def _metadata(self) -> Dict[str, Any]:
         return {
@@ -436,6 +507,7 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
             "emitted_deltas": self._emitted_deltas,
             "event_types": list(self._event_types),
             "error": self._error,
+            "reconnect_attempted": self._reconnect_attempted,
         }
 
 

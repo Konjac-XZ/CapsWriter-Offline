@@ -197,7 +197,15 @@ def launch_task():
     action_start = time.perf_counter()
     with _timed_step("launch:abandon_unfinished_check"):
         if _has_unfinished_nonrecording_task():
-            abandon_current_task()
+            # The previous recording has already stopped, but its single
+            # queue consumer is still committing realtime audio or polishing
+            # the result. Starting another consumer here lets the two tasks
+            # split begin/data/finish messages and leaves one task without a
+            # bound model. Keep the current task intact until it publishes its
+            # final result.
+            _emit_status_overlay("show", "transcribing")
+            console.print("上一条录音仍在处理中，请稍候。", style="bright_yellow")
+            return
 
     Cosmic.abandon_requested = False
     Cosmic.active_task_id = None
@@ -352,9 +360,12 @@ def finish_task():
     if Cosmic.loop is None:
         _emit_status_overlay("hide")
         return
-    if not _active_provider_uses_streaming_input():
-        with _timed_step("finish:overlay_show_transcribing"):
-            _emit_status_overlay("show", "transcribing")
+    # Realtime providers can still need a final buffer commit and server-side
+    # completion after key-up. Showing the transition also prevents users from
+    # interpreting the stop press as ignored and immediately starting a second
+    # queue consumer.
+    with _timed_step("finish:overlay_show_transcribing"):
+        _emit_status_overlay("show", "transcribing")
     with _timed_step("finish:queue_finish"):
         asyncio.run_coroutine_threadsafe(
             Cosmic.queue_in.put(

@@ -71,6 +71,21 @@ def _realtime_debug_log(message: str) -> None:
     console.print(f"[timing][realtime-send] {message}", style="bright_black")
 
 
+def _format_realtime_failure(
+    status_code: int,
+    transport_info: dict[str, Any] | None,
+) -> str:
+    info = transport_info or {}
+    return (
+        "实时转写返回为空，回退到录完上传。"
+        f" status={status_code}"
+        f" error={info.get('error')!r}"
+        f" reconnect_attempted={bool(info.get('reconnect_attempted'))}"
+        f" audio_bytes_sent={int(info.get('audio_bytes_sent') or 0)}"
+        f" events={info.get('event_types')}"
+    )
+
+
 @contextmanager
 def _timed_realtime_step(name: str):
     start = time.perf_counter()
@@ -700,8 +715,7 @@ async def send_audio():
                     await wav_cache_task
                     return
                 console.print(
-                    "实时转写返回为空，回退到录完上传。"
-                    f" events={(transport_info or {}).get('event_types')}",
+                    _format_realtime_failure(status_code, transport_info),
                     style="bright_yellow",
                 )
 

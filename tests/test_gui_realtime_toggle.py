@@ -21,6 +21,8 @@ class _CheckBox:
     def __init__(self) -> None:
         self._checked = False
         self._visible = False
+        self._enabled = True
+        self._tooltip = ""
 
     def blockSignals(self, _blocked: bool) -> None:
         pass
@@ -31,11 +33,23 @@ class _CheckBox:
     def setVisible(self, visible: bool) -> None:
         self._visible = visible
 
+    def setEnabled(self, enabled: bool) -> None:
+        self._enabled = enabled
+
+    def setToolTip(self, tooltip: str) -> None:
+        self._tooltip = tooltip
+
     def isChecked(self) -> bool:
         return self._checked
 
     def isHidden(self) -> bool:
         return not self._visible
+
+    def isEnabled(self) -> bool:
+        return self._enabled
+
+    def toolTip(self) -> str:
+        return self._tooltip
 
 
 class _ProviderManager:
@@ -72,9 +86,10 @@ def test_realtime_checkbox_visibility_is_driven_by_model_capabilities():
 
     assert owner.asr_realtime_checkbox.isHidden() is False
     assert owner.asr_realtime_checkbox.isChecked() is True
+    assert owner.asr_realtime_checkbox.isEnabled() is True
 
 
-def test_single_mode_model_hides_realtime_checkbox():
+def test_file_only_model_shows_disabled_file_mode():
     ref = ModelRef("provider", "model")
     owner = SimpleNamespace(
         provider_manager=_ProviderManager({InputMode.FILE_UPLOAD}),
@@ -84,7 +99,29 @@ def test_single_mode_model_hides_realtime_checkbox():
 
     GUI.sync_asr_realtime_control(cast(GUI, owner))
 
-    assert owner.asr_realtime_checkbox.isHidden() is True
+    assert owner.asr_realtime_checkbox.isHidden() is False
+    assert owner.asr_realtime_checkbox.isChecked() is False
+    assert owner.asr_realtime_checkbox.isEnabled() is False
+    assert "仅支持文件上传" in owner.asr_realtime_checkbox.toolTip()
+
+
+def test_realtime_only_model_shows_disabled_realtime_mode():
+    ref = ModelRef("provider", "model")
+    owner = SimpleNamespace(
+        provider_manager=_ProviderManager(
+            {InputMode.LIVE_AUDIO},
+            selected=InputMode.LIVE_AUDIO,
+        ),
+        model_combo=_ModelCombo(ref),
+        asr_realtime_checkbox=_CheckBox(),
+    )
+
+    GUI.sync_asr_realtime_control(cast(GUI, owner))
+
+    assert owner.asr_realtime_checkbox.isHidden() is False
+    assert owner.asr_realtime_checkbox.isChecked() is True
+    assert owner.asr_realtime_checkbox.isEnabled() is False
+    assert "仅支持实时音频" in owner.asr_realtime_checkbox.toolTip()
 
 
 def test_realtime_toggle_persists_mode_for_selected_model():
