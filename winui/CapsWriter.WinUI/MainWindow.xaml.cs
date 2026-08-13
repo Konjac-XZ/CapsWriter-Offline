@@ -106,11 +106,17 @@ public sealed partial class MainWindow : Window
         try
         {
             await ((App)Application.Current).ServiceClient.ReloadProvidersAsync();
-            ((App)Application.Current).ServiceClient.ReportLocalLog("已重新加载转录服务配置。", "#107C10");
+            ((App)Application.Current).ServiceClient.ReportLocalLog(
+                "已重新加载转录服务配置。",
+                "INFO",
+                "provider.reload_completed");
         }
         catch (Exception exception)
         {
-            ((App)Application.Current).ServiceClient.ReportLocalLog($"重新加载转录服务失败：{exception.Message}", "#C42B1C");
+            ((App)Application.Current).ServiceClient.ReportLocalException(
+                "provider.reload_failed",
+                "重新加载转录服务失败",
+                exception);
         }
     }
 
@@ -122,7 +128,10 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception exception)
         {
-            ((App)Application.Current).ServiceClient.ReportLocalLog($"重启 Python 后端失败：{exception.Message}", "#C42B1C");
+            ((App)Application.Current).ServiceClient.ReportLocalException(
+                "backend.manual_restart_failed",
+                "重启 Python 后端失败",
+                exception);
         }
     }
 
@@ -131,7 +140,8 @@ public sealed partial class MainWindow : Window
         var reason = AppInstance.Restart(string.Empty);
         ((App)Application.Current).ServiceClient.ReportLocalLog(
             $"重启 CapsWriter 失败：{reason}",
-            "#C42B1C");
+            "ERROR",
+            "winui.app_restart_failed");
     }
 
     private void QuitFromTray()

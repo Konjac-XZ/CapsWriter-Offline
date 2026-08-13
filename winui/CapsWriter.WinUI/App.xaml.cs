@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Microsoft.UI.Dispatching;
 using CapsWriter_WinUI.Services;
+using CapsWriter.Diagnostics;
 
 // To learn more about WinUI, the WinUI project structure,
 // and more about our project templates, see: http://aka.ms/winui-project-info.
@@ -55,7 +56,7 @@ public partial class App : Application
                 "1",
                 StringComparison.Ordinal))
         {
-            _ = ServiceClient.StartAsync();
+            _ = StartBackendAsync();
         }
         if (_showRequestedBeforeLaunch)
         {
@@ -104,7 +105,28 @@ public partial class App : Application
         {
             ServiceClient.ReportLocalLog(
                 $"无法播放原生提示音：{audioCueEvent.Cue}",
-                "#C42B1C");
+                "ERROR",
+                "audio.native_cue_failed");
+        }
+    }
+
+    private async Task StartBackendAsync()
+    {
+        try
+        {
+            await ServiceClient.StartAsync();
+        }
+        catch (Exception exception)
+        {
+            DiagnosticRecord record = WinUiDiagnostics.Log(
+                DiagnosticLevel.Error,
+                "backend.initial_start_failed",
+                "Unable to start Python backend",
+                exception: exception);
+            ServiceClient.ReportLocalLog(
+                $"无法启动 Python 后端（事件 {record.EventId}）",
+                "ERROR",
+                "backend.initial_start_failed");
         }
     }
 

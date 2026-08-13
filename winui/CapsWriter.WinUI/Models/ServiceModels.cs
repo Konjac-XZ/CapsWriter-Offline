@@ -1,4 +1,6 @@
 using System.Text.Json.Serialization;
+using System.Text.Json;
+using CapsWriter.Diagnostics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI.ViewManagement;
@@ -403,57 +405,76 @@ public sealed class ConfigurationState
 
 public sealed class LogEntry
 {
-    private static readonly Windows.UI.Color DefaultForegroundColor = GetDefaultForegroundColor();
-
-    public LogEntry(DateTimeOffset timestamp, string text, string? color = null)
+    public LogEntry(
+        DateTimeOffset timestamp,
+        string level,
+        string eventName,
+        string eventId,
+        string text,
+        IReadOnlyDictionary<string, JsonElement>? fields = null)
     {
         Timestamp = timestamp;
+        Level = NormalizeLevel(level);
+        Event = eventName;
+        EventId = eventId;
         Text = text;
-        Color = color;
-        Foreground = ParseBrush(color);
+        Fields = fields ?? new Dictionary<string, JsonElement>();
     }
 
     public DateTimeOffset Timestamp { get; set; }
+    public string Level { get; }
+    public string Event { get; }
+    public string EventId { get; }
     public string Text { get; set; }
-    public string? Color { get; set; }
-    public Brush? Foreground { get; }
+    public IReadOnlyDictionary<string, JsonElement> Fields { get; }
+    // The protocol reader constructs LogEntry on a background thread. Do not
+    // create a WinUI DependencyObject there; x:Bind evaluates this getter on
+    // the UI thread when the item enters the ListView.
+    public Brush Foreground => BrushForLevel(Level);
     public string DisplayTime => Timestamp.ToString("HH:mm:ss");
 
-    private static Brush? ParseBrush(string? value)
+    public static LogEntry Local(
+        string level,
+        string eventName,
+        string text,
+        string? eventId = null) => new(
+            DateTimeOffset.Now,
+            level,
+            eventName,
+            eventId ?? Guid.NewGuid().ToString(),
+            text);
+
+    private static string NormalizeLevel(string? value)
     {
-        if (string.IsNullOrWhiteSpace(value))
+        string level = (value ?? string.Empty).Trim().ToUpperInvariant();
+        return level switch
         {
-            return new SolidColorBrush(DefaultForegroundColor);
-        }
-        string hex = value.Trim().TrimStart('#');
-        try
+            "TRACE" or "DEBUG" or "INFO" or "WARNING" or "ERROR" or "CRITICAL" => level,
+            _ => "INFO",
+        };
+    }
+
+    private static Brush BrushForLevel(string level)
+    {
+        Windows.UI.Color color = level switch
         {
-            byte alpha = 255;
-            int offset = 0;
-            if (hex.Length == 8)
-            {
-                alpha = Convert.ToByte(hex[..2], 16);
-                offset = 2;
-            }
-            else if (hex.Length != 6)
-            {
-                return new SolidColorBrush(DefaultForegroundColor);
-            }
-            byte red = Convert.ToByte(hex.Substring(offset, 2), 16);
-            byte green = Convert.ToByte(hex.Substring(offset + 2, 2), 16);
-            byte blue = Convert.ToByte(hex.Substring(offset + 4, 2), 16);
-            return new SolidColorBrush(Windows.UI.Color.FromArgb(alpha, red, green, blue));
-        }
-        catch (FormatException)
-        {
-            return new SolidColorBrush(DefaultForegroundColor);
-        }
+            "TRACE" => Windows.UI.Color.FromArgb(255, 128, 128, 128),
+            "DEBUG" => Windows.UI.Color.FromArgb(255, 102, 102, 102),
+            "WARNING" => Windows.UI.Color.FromArgb(255, 157, 93, 0),
+            "ERROR" => Windows.UI.Color.FromArgb(255, 196, 43, 28),
+            "CRITICAL" => Windows.UI.Color.FromArgb(255, 164, 38, 44),
+            _ => GetDefaultForegroundColor(),
+        };
+        return new SolidColorBrush(color);
     }
 
     private static Windows.UI.Color GetDefaultForegroundColor()
     {
         try
         {
+            // Foreground is evaluated by XAML on the UI thread, so the theme
+            // query remains thread-affine without creating UI objects in the
+            // background protocol reader.
             return new UISettings().GetColorValue(UIColorType.Foreground);
         }
         catch
@@ -461,6 +482,63 @@ public sealed class LogEntry
             return Windows.UI.Color.FromArgb(255, 32, 32, 32);
         }
     }
+}
+
+public sealed class LoggingSessionEvent
+{
+    [JsonPropertyName("protocol_version")]
+    public int ProtocolVersion { get; init; }
+
+    [JsonPropertyName("run_id")]
+    public string RunId { get; init; } = string.Empty;
+
+    [JsonPropertyName("session_directory")]
+    public string SessionDirectory { get; init; } = string.Empty;
+
+    [JsonPropertyName("text_segment")]
+    public string TextSegment { get; init; } = string.Empty;
+
+    [JsonPropertyName("jsonl_segment")]
+    public string JsonlSegment { get; init; } = string.Empty;
+}
+
+public sealed class LoggingHealthEvent
+{
+    [JsonPropertyName("channel")]
+    public string Channel { get; init; } = string.Empty;
+
+    [JsonPropertyName("state")]
+    public string State { get; init; } = string.Empty;
+
+    [JsonPropertyName("dropped_count")]
+    public long DroppedCount { get; init; }
+}
+
+public sealed class ServiceHealthEvent
+{
+    [JsonPropertyName("task")]
+    public string Task { get; init; } = string.Empty;
+
+    [JsonPropertyName("state")]
+    public string State { get; init; } = string.Empty;
+
+    [JsonPropertyName("failure_count")]
+    public int FailureCount { get; init; }
+
+    [JsonPropertyName("next_delay_seconds")]
+    public double? NextDelaySeconds { get; init; }
+}
+
+public sealed class TranscriptionFailureEvent
+{
+    [JsonPropertyName("safe_message")]
+    public string SafeMessage { get; init; } = "转录失败";
+
+    [JsonPropertyName("code")]
+    public string Code { get; init; } = "internal_error";
+
+    [JsonPropertyName("event_id")]
+    public string EventId { get; init; } = string.Empty;
 }
 
 public sealed class ContextSettingChangedEvent

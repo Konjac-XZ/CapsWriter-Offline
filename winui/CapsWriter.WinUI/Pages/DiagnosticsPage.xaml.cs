@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using CapsWriter.Diagnostics;
 using CapsWriter_WinUI.Models;
 using CapsWriter_WinUI.Services;
 using Microsoft.UI.Xaml;
@@ -69,7 +70,11 @@ public sealed partial class DiagnosticsPage : Page
         }
         catch (Exception exception)
         {
-            ShowStatus($"刷新失败：{exception.Message}", InfoBarSeverity.Error);
+            string eventId = _client.ReportLocalException(
+                "diagnostics.refresh_failed",
+                "刷新诊断信息失败",
+                exception);
+            ShowStatus($"刷新失败（事件 {eventId}）", InfoBarSeverity.Error);
         }
     }
 
@@ -97,7 +102,11 @@ public sealed partial class DiagnosticsPage : Page
             SelectLogLevel(_client.PreferredLogLevel);
             if (showError)
             {
-                ShowStatus($"读取日志等级失败：{exception.Message}", InfoBarSeverity.Error);
+                string eventId = _client.ReportLocalException(
+                    "diagnostics.log_level_read_failed",
+                    "读取日志等级失败",
+                    exception);
+                ShowStatus($"读取日志等级失败（事件 {eventId}）", InfoBarSeverity.Error);
             }
         }
         finally
@@ -132,7 +141,11 @@ public sealed partial class DiagnosticsPage : Page
         catch (Exception exception)
         {
             SelectLogLevel(previous);
-            ShowStatus($"切换日志等级失败：{exception.Message}", InfoBarSeverity.Error);
+            string eventId = _client.ReportLocalException(
+                "diagnostics.log_level_change_failed",
+                "切换日志等级失败",
+                exception);
+            ShowStatus($"切换日志等级失败（事件 {eventId}）", InfoBarSeverity.Error);
         }
         finally
         {
@@ -201,16 +214,61 @@ public sealed partial class DiagnosticsPage : Page
         LaunchExternalTool("notepad++.exe", polishConfigPath, root, "Notepad++");
     }
 
-    private void OpenRuntimeLogInNotepadPlusPlus_Click(object sender, RoutedEventArgs e)
+    private void OpenCoreTextLog_Click(object sender, RoutedEventArgs e)
     {
-        string logDirectory = GetRuntimeLogDirectory();
-        string logPath = Path.Combine(logDirectory, "capswriter.log");
-        if (!File.Exists(logPath))
+        string? sessionDirectory = _client.CurrentCoreSessionDirectory;
+        if (sessionDirectory is null)
         {
-            ShowStatus($"找不到当前日志：{logPath}", InfoBarSeverity.Error);
+            ShowStatus("当前 core 日志 session 未知。", InfoBarSeverity.Error);
             return;
         }
-        LaunchExternalTool("notepad++.exe", logPath, logDirectory, "Notepad++");
+        OpenHighestSegment(sessionDirectory, "log");
+    }
+
+    private void OpenCoreJsonLog_Click(object sender, RoutedEventArgs e)
+    {
+        string? sessionDirectory = _client.CurrentCoreSessionDirectory;
+        if (sessionDirectory is null)
+        {
+            ShowStatus("当前 core 日志 session 未知。", InfoBarSeverity.Error);
+            return;
+        }
+        OpenHighestSegment(sessionDirectory, "jsonl");
+    }
+
+    private void OpenWinUiTextLog_Click(object sender, RoutedEventArgs e)
+    {
+        if (WinUiDiagnostics.Session is not { } session)
+        {
+            ShowStatus("当前 WinUI 日志 session 未知。", InfoBarSeverity.Error);
+            return;
+        }
+        OpenHighestSegment(session.SessionDirectory, "log");
+    }
+
+    private void OpenWinUiJsonLog_Click(object sender, RoutedEventArgs e)
+    {
+        if (WinUiDiagnostics.Session is not { } session)
+        {
+            ShowStatus("当前 WinUI 日志 session 未知。", InfoBarSeverity.Error);
+            return;
+        }
+        OpenHighestSegment(session.SessionDirectory, "jsonl");
+    }
+
+    private void OpenHighestSegment(string sessionDirectory, string extension)
+    {
+        string? segment = Directory.Exists(sessionDirectory)
+            ? Directory.EnumerateFiles(sessionDirectory, $"events.s*.{extension}", SearchOption.TopDirectoryOnly)
+                .OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
+                .FirstOrDefault()
+            : null;
+        if (segment is null)
+        {
+            ShowStatus($"当前 session 中找不到 {extension} 日志。", InfoBarSeverity.Error);
+            return;
+        }
+        LaunchExternalTool("notepad++.exe", segment, sessionDirectory, "Notepad++");
     }
 
     private void OpenRuntimeLogDirectoryInVsCode_Click(object sender, RoutedEventArgs e)
@@ -256,8 +314,13 @@ public sealed partial class DiagnosticsPage : Page
         }
         catch (Exception exception)
         {
+            string eventId = _client.ReportLocalException(
+                "diagnostics.external_tool_launch_failed",
+                $"启动 {displayName} 失败",
+                exception,
+                new Dictionary<string, object?> { ["tool"] = displayName });
             ShowStatus(
-                $"启动 {displayName} 失败：{exception.Message}",
+                $"启动 {displayName} 失败（事件 {eventId}）",
                 InfoBarSeverity.Error);
         }
     }

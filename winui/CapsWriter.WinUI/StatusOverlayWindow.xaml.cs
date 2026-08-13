@@ -322,7 +322,10 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
         catch (Exception exception)
         {
-            _client.ReportLocalLog($"放弃当前任务失败：{exception.Message}", "#C42B1C");
+            _client.ReportLocalException(
+                "transcription.overlay_abandon_failed",
+                "放弃当前任务失败",
+                exception);
         }
     }
 

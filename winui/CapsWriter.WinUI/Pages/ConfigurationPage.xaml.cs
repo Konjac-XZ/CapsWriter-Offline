@@ -119,7 +119,11 @@ public sealed partial class ConfigurationPage : Page
         }
         catch (Exception exception)
         {
-            ShowStatus($"读取配置失败：{exception.Message}", InfoBarSeverity.Error);
+            string eventId = _client.ReportLocalException(
+                "configuration.read_failed",
+                "读取配置失败",
+                exception);
+            ShowStatus($"读取配置失败（事件 {eventId}）", InfoBarSeverity.Error);
         }
         finally
         {
@@ -197,7 +201,8 @@ public sealed partial class ConfigurationPage : Page
         int selectionLength = textBox.SelectionLength;
         _client.ReportLocalLog(
             $"剪贴板命令触发：operation={operation} editor={editor} selection_length={selectionLength}",
-            "#666666");
+            "DEBUG",
+            "clipboard.command_triggered");
         if (selectionLength <= 0)
         {
             return;
@@ -218,10 +223,11 @@ public sealed partial class ConfigurationPage : Page
                 // SetContent already completed. Flush only detaches the data from
                 // this process so it survives application shutdown; a Flush
                 // failure must not turn a usable copy into a failed cut.
-                _client.ReportLocalLog(
-                    "剪贴板持久化警告："
-                        + DescribeClipboardException("flush", exception),
-                    "#CA5010");
+                _client.ReportLocalException(
+                    "clipboard.flush_failed",
+                    "剪贴板持久化失败，但本次复制内容仍可使用",
+                    exception,
+                    level: "WARNING");
             }
             if (cut)
             {
@@ -229,27 +235,19 @@ public sealed partial class ConfigurationPage : Page
             }
             _client.ReportLocalLog(
                 $"剪贴板写入成功：operation={operation} editor={editor} text_length={selectedText.Length}",
-                "#107C10");
+                "INFO",
+                "clipboard.write_completed");
         }
         catch (Exception exception)
         {
-            string diagnostic = DescribeClipboardException("set_content", exception);
-            _client.ReportLocalLog(
-                $"剪贴板写入失败：operation={operation} editor={editor} {diagnostic}",
-                "#C42B1C");
+            string eventId = _client.ReportLocalException(
+                "clipboard.write_failed",
+                $"剪贴板写入失败：operation={operation} editor={editor}",
+                exception);
             ShowStatus(
-                $"{(cut ? "剪切" : "复制")}失败：{diagnostic}",
+                $"{(cut ? "剪切" : "复制")}失败（事件 {eventId}）",
                 InfoBarSeverity.Error);
         }
-    }
-
-    private static string DescribeClipboardException(string stage, Exception exception)
-    {
-        string message = string.IsNullOrWhiteSpace(exception.Message)
-            ? "（异常未提供消息）"
-            : exception.Message;
-        return $"stage={stage} exception={exception.GetType().Name} "
-            + $"hresult=0x{exception.HResult:X8} message={message}";
     }
 
     private string GetEditorLogName(TextBox textBox) =>
@@ -365,7 +363,11 @@ public sealed partial class ConfigurationPage : Page
         }
         catch (Exception exception)
         {
-            ShowStatus($"保存 ASR Prompt 失败：{exception.Message}", InfoBarSeverity.Error);
+            string eventId = _client.ReportLocalException(
+                "configuration.asr_prompt_save_failed",
+                "保存 ASR Prompt 失败",
+                exception);
+            ShowStatus($"保存 ASR Prompt 失败（事件 {eventId}）", InfoBarSeverity.Error);
         }
         finally
         {
@@ -397,7 +399,11 @@ public sealed partial class ConfigurationPage : Page
         }
         catch (Exception exception)
         {
-            ShowStatus($"保存 LLM Prompt 失败：{exception.Message}", InfoBarSeverity.Error);
+            string eventId = _client.ReportLocalException(
+                "configuration.llm_prompt_save_failed",
+                "保存 LLM Prompt 失败",
+                exception);
+            ShowStatus($"保存 LLM Prompt 失败（事件 {eventId}）", InfoBarSeverity.Error);
         }
         finally
         {
@@ -423,7 +429,10 @@ public sealed partial class ConfigurationPage : Page
                     ? "textbox_state"
                     : "vision";
         bool requested = toggle.IsOn;
-        _client.ReportLocalLog($"上下文设置请求：{name}={requested}", "#666666");
+        _client.ReportLocalLog(
+            $"上下文设置请求：{name}={requested}",
+            "DEBUG",
+            "configuration.context_requested");
         try
         {
             System.Text.Json.JsonElement result = await _client.SetContextSettingAsync(
@@ -444,7 +453,10 @@ public sealed partial class ConfigurationPage : Page
                 throw new InvalidDataException(
                     $"配置读回不一致：请求 {requested}，实际 {persisted}。");
             }
-            _client.ReportLocalLog($"上下文设置已确认：{name}={persisted}", "#107C10");
+            _client.ReportLocalLog(
+                $"上下文设置已确认：{name}={persisted}",
+                "INFO",
+                "configuration.context_applied");
             ShowStatus("上下文设置已保存并立即生效。", InfoBarSeverity.Success);
             if (ReferenceEquals(toggle, HistoryToggle))
             {
@@ -454,10 +466,11 @@ public sealed partial class ConfigurationPage : Page
         catch (Exception exception)
         {
             _loading = false;
-            _client.ReportLocalLog(
-                $"上下文设置失败：{name}={requested}，{exception.Message}",
-                "#C42B1C");
-            ShowStatus($"保存上下文设置失败：{exception.Message}", InfoBarSeverity.Error);
+            string eventId = _client.ReportLocalException(
+                "configuration.context_apply_failed",
+                $"上下文设置失败：{name}={requested}",
+                exception);
+            ShowStatus($"保存上下文设置失败（事件 {eventId}）", InfoBarSeverity.Error);
             await LoadConfigurationAsync();
         }
     }
@@ -485,7 +498,11 @@ public sealed partial class ConfigurationPage : Page
         }
         catch (Exception exception)
         {
-            ShowStatus($"保存用户词库失败：{exception.Message}", InfoBarSeverity.Error);
+            string eventId = _client.ReportLocalException(
+                "configuration.lexicon_save_failed",
+                "保存用户词库失败",
+                exception);
+            ShowStatus($"保存用户词库失败（事件 {eventId}）", InfoBarSeverity.Error);
         }
         finally
         {
@@ -510,7 +527,11 @@ public sealed partial class ConfigurationPage : Page
         }
         catch (Exception exception)
         {
-            ShowStatus($"清空最近上屏历史失败：{exception.Message}", InfoBarSeverity.Error);
+            string eventId = _client.ReportLocalException(
+                "history.clear_failed",
+                "清空最近上屏历史失败",
+                exception);
+            ShowStatus($"清空最近上屏历史失败（事件 {eventId}）", InfoBarSeverity.Error);
         }
     }
 

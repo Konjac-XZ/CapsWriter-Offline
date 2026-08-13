@@ -18,6 +18,7 @@ public sealed partial class HomePage : Page
     private bool _subscribed;
     private bool _applyingSnapshot;
     private bool _constraintDirty;
+    private string? _lastSnapshotConstraint;
     private string? _requestedModelKey;
 
     public ObservableCollection<LogEntry> LogEntries { get; } = [];
@@ -94,7 +95,7 @@ public sealed partial class HomePage : Page
 
     private void AudioPlayer_PlaybackFailed(object? sender, string message) =>
         DispatcherQueue.TryEnqueue(() =>
-            AddLogEntry(new LogEntry(DateTimeOffset.Now, $"播放失败：{message}", "#C42B1C")));
+            _client.ReportLocalLog($"播放失败：{message}", "ERROR", "audio.playback_failed"));
 
     private void AddLogEntry(LogEntry entry)
     {
@@ -135,7 +136,14 @@ public sealed partial class HomePage : Page
 
             if (!_constraintDirty && SessionConstraintBox.FocusState == FocusState.Unfocused)
             {
-                SessionConstraintBox.Text = snapshot.SessionConstraint;
+                _lastSnapshotConstraint = snapshot.SessionConstraint;
+                if (!string.Equals(
+                        SessionConstraintBox.Text,
+                        snapshot.SessionConstraint,
+                        StringComparison.Ordinal))
+                {
+                    SessionConstraintBox.Text = snapshot.SessionConstraint;
+                }
                 bool hasConstraint = !string.IsNullOrWhiteSpace(snapshot.SessionConstraint);
                 SetConstraintState(hasConstraint ? "已生效" : "未设置", hasConstraint);
             }
@@ -149,6 +157,18 @@ public sealed partial class HomePage : Page
     private void SessionConstraintBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (_applyingSnapshot)
+        {
+            return;
+        }
+        // Snapshot hydration is display-only. This equality guard also protects
+        // against a deferred TextChanged notification after _applyingSnapshot
+        // has been cleared: a snapshot value must never be written back merely
+        // because the page displayed it.
+        if (!_constraintDirty
+            && string.Equals(
+                SessionConstraintBox.Text,
+                _lastSnapshotConstraint,
+                StringComparison.Ordinal))
         {
             return;
         }
@@ -170,7 +190,11 @@ public sealed partial class HomePage : Page
         }
         catch (Exception exception)
         {
-            SetConstraintState($"应用失败：{exception.Message}");
+            string eventId = _client.ReportLocalException(
+                "configuration.session_constraint_failed",
+                "应用会话约束失败",
+                exception);
+            SetConstraintState($"应用失败（事件 {eventId}）");
         }
     }
 
@@ -279,7 +303,10 @@ public sealed partial class HomePage : Page
             {
                 _applyingSnapshot = false;
             }
-            AddLogEntry(new LogEntry(DateTimeOffset.Now, $"切换模型失败：{exception.Message}"));
+            _client.ReportLocalException(
+                "configuration.model_switch_failed",
+                "切换模型失败",
+                exception);
         }
     }
 
@@ -297,7 +324,10 @@ public sealed partial class HomePage : Page
         }
         catch (Exception exception)
         {
-            AddLogEntry(new LogEntry(DateTimeOffset.Now, $"切换音频模式失败：{exception.Message}"));
+            _client.ReportLocalException(
+                "configuration.mode_switch_failed",
+                "切换音频模式失败",
+                exception);
         }
     }
 
@@ -306,11 +336,11 @@ public sealed partial class HomePage : Page
         try
         {
             await _client.RetryLatestAsync();
-            AddLogEntry(new LogEntry(DateTimeOffset.Now, "已提交最近录音重试。"));
+            AddLogEntry(LogEntry.Local("INFO", "transcription.retry_submitted", "已提交最近录音重试。"));
         }
         catch (Exception exception)
         {
-            AddLogEntry(new LogEntry(DateTimeOffset.Now, $"重试失败：{exception.Message}"));
+            _client.ReportLocalException("transcription.retry_failed", "重试失败", exception);
         }
     }
 
@@ -319,11 +349,11 @@ public sealed partial class HomePage : Page
         try
         {
             await _client.AbandonCurrentAsync();
-            AddLogEntry(new LogEntry(DateTimeOffset.Now, "已请求放弃当前任务。"));
+            AddLogEntry(LogEntry.Local("INFO", "transcription.abandon_requested", "已请求放弃当前任务。"));
         }
         catch (Exception exception)
         {
-            AddLogEntry(new LogEntry(DateTimeOffset.Now, $"放弃任务失败：{exception.Message}"));
+            _client.ReportLocalException("transcription.abandon_failed", "放弃任务失败", exception);
         }
     }
 
@@ -335,7 +365,10 @@ public sealed partial class HomePage : Page
         }
         catch (Exception exception)
         {
-            AddLogEntry(new LogEntry(DateTimeOffset.Now, $"播放最近录音失败：{exception.Message}", "#C42B1C"));
+            _client.ReportLocalException(
+                "audio.latest_playback_failed",
+                "播放最近录音失败",
+                exception);
         }
     }
 }

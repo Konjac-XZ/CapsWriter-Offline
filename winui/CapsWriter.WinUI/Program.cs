@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using CapsWriter.Diagnostics;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
@@ -16,26 +18,99 @@ public static class Program
     [STAThread]
     public static void Main(string[] args)
     {
-        WinRT.ComWrappersSupport.InitializeComWrappers();
-
-        AppInstance current = AppInstance.GetCurrent();
-        AppActivationArguments activationArgs = current.GetActivatedEventArgs();
-        _mainInstance = AppInstance.FindOrRegisterForKey(MainInstanceKey);
-        if (!_mainInstance.IsCurrent)
+        ConfigureDiagnostics();
+        try
         {
-            _mainInstance.RedirectActivationToAsync(activationArgs).GetAwaiter().GetResult();
-            return;
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Info,
+                "winui.starting",
+                "CapsWriter WinUI is starting");
+            WinRT.ComWrappersSupport.InitializeComWrappers();
+
+            AppInstance current = AppInstance.GetCurrent();
+            AppActivationArguments activationArgs = current.GetActivatedEventArgs();
+            _mainInstance = AppInstance.FindOrRegisterForKey(MainInstanceKey);
+            if (!_mainInstance.IsCurrent)
+            {
+                try
+                {
+                    _mainInstance.RedirectActivationToAsync(activationArgs).GetAwaiter().GetResult();
+                }
+                catch (Exception exception)
+                {
+                    WinUiDiagnostics.Log(
+                        DiagnosticLevel.Error,
+                        "winui.secondary_activation_failed",
+                        "Failed to redirect secondary activation",
+                        exception: exception);
+                    throw;
+                }
+                return;
+            }
+
+            _mainInstance.Activated += MainInstance_Activated;
+            Application.Start(initializationParams =>
+            {
+                DispatcherQueueSynchronizationContext context = new(
+                    DispatcherQueue.GetForCurrentThread());
+                SynchronizationContext.SetSynchronizationContext(context);
+                _ = initializationParams;
+                _application = new App();
+            });
         }
-
-        _mainInstance.Activated += MainInstance_Activated;
-        Application.Start(initializationParams =>
+        catch (Exception exception)
         {
-            DispatcherQueueSynchronizationContext context = new(
-                DispatcherQueue.GetForCurrentThread());
-            SynchronizationContext.SetSynchronizationContext(context);
-            _ = initializationParams;
-            _application = new App();
-        });
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Critical,
+                "winui.unhandled_main_exception",
+                "CapsWriter WinUI terminated unexpectedly",
+                exception: exception);
+            throw;
+        }
+        finally
+        {
+            WinUiDiagnostics.Shutdown();
+        }
+    }
+
+    private static void ConfigureDiagnostics()
+    {
+        try
+        {
+            WinUiDiagnostics.Configure();
+        }
+        catch (Exception exception)
+        {
+            Debug.WriteLine($"Unable to configure CapsWriter diagnostics: {exception}");
+        }
+        AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
+        {
+            if (eventArgs.ExceptionObject is Exception exception)
+            {
+                TryLogUnhandled("winui.appdomain_unhandled", exception);
+            }
+        };
+        TaskScheduler.UnobservedTaskException += (_, eventArgs) =>
+        {
+            TryLogUnhandled("winui.unobserved_task_exception", eventArgs.Exception);
+            eventArgs.SetObserved();
+        };
+    }
+
+    private static void TryLogUnhandled(string eventName, Exception exception)
+    {
+        try
+        {
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Critical,
+                eventName,
+                "Unhandled WinUI exception",
+                exception: exception);
+        }
+        catch
+        {
+            Debug.WriteLine(exception);
+        }
     }
 
     private static void MainInstance_Activated(object? sender, AppActivationArguments args)
@@ -44,9 +119,13 @@ public static class Program
         {
             _application?.ShowMainWindow();
         }
-        catch
+        catch (Exception exception)
         {
-            // Activation must never tear down the resident primary instance.
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Error,
+                "winui.activation_failed",
+                "Failed to activate main window",
+                exception: exception);
         }
     }
 }

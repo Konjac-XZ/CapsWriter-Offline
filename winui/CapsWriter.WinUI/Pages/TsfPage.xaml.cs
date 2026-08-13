@@ -64,13 +64,17 @@ public sealed partial class TsfPage : Page
         }
         catch (Exception exception)
         {
+            string eventId = _client.ReportLocalException(
+                "tsf.dll_inspection_failed",
+                "检查 TSF DLL 失败",
+                exception);
             Hosts.Clear();
             LatestVersionText.Text = "检查失败";
             LatestCountText.Text = "—";
             OldCountText.Text = "—";
             UnknownCountText.Text = "—";
             HostCountText.Text = string.Empty;
-            EmptyHostText.Text = $"检查失败：{exception.Message}";
+            EmptyHostText.Text = $"检查失败（事件 {eventId}）";
             EmptyHostText.Visibility = Visibility.Visible;
         }
         finally

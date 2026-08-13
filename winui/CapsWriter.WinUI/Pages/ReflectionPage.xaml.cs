@@ -251,11 +251,15 @@ public sealed partial class ReflectionPage : Page
         }
         catch (Exception exception)
         {
+            string eventId = _client.ReportLocalException(
+                "personalization.mutation_failed",
+                errorTitle,
+                exception);
             ContentDialog error = new()
             {
                 XamlRoot = XamlRoot,
                 Title = errorTitle,
-                Content = exception.Message,
+                Content = $"操作失败（事件 {eventId}）",
                 CloseButtonText = "关闭",
             };
             await error.ShowAsync();
@@ -335,11 +339,15 @@ public sealed partial class ReflectionPage : Page
         }
         catch (Exception exception)
         {
+            string eventId = _client.ReportLocalException(
+                "personalization.preferences_read_failed",
+                "读取偏好失败",
+                exception);
             _allPreferences = [];
             _filteredPreferenceTotal = 0;
             Preferences.Clear();
             DisplayedPreferenceCountText.Text = string.Empty;
-            EmptyPreferencesText.Text = $"读取偏好失败：{exception.Message}";
+            EmptyPreferencesText.Text = $"读取偏好失败（事件 {eventId}）";
             EmptyPreferencesText.Visibility = Visibility.Visible;
         }
         finally
@@ -395,7 +403,11 @@ public sealed partial class ReflectionPage : Page
         }
         catch (Exception exception)
         {
-            EmptyPreferencesText.Text = $"继续读取偏好失败：{exception.Message}";
+            string eventId = _client.ReportLocalException(
+                "personalization.preferences_page_failed",
+                "继续读取偏好失败",
+                exception);
+            EmptyPreferencesText.Text = $"继续读取偏好失败（事件 {eventId}）";
             EmptyPreferencesText.Visibility = Visibility.Visible;
         }
         finally
