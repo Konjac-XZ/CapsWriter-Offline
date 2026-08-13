@@ -15,6 +15,7 @@
 ## Coding Style & Naming Conventions
 - Follow PEP 8 with 4-space indentation and snake_case for Python functions/modules; use standard .NET naming conventions for WinUI code.
 - Prefer explicit type hints and structured logging via `rich` and `typer`; reserve bare `print` calls for bootstrap diagnostics.
+- Choose logging levels according to operational significance: use `TRACE` for high-frequency execution details, `DEBUG` for development diagnostics, `INFO` for meaningful business milestones, `WARNING` for recoverable problems, and `ERROR`/`CRITICAL` for actionable failures. Do not bulk-promote or overuse `INFO` and higher levels.
 - Keep configuration keys lowercase_with_underscores to align with `config.Config` parsing.
 
 ## Testing Guidelines
@@ -24,19 +25,9 @@
 - Place new automated checks in `tests/` and target async flows with `pytest` plus `pytest-asyncio`; mirror filenames from `src/` for traceability.
 - Verify GUI edits by deploying the native WinUI application, then capture before/after screenshots of modified dialogs.
 - Unless the user gives different instructions or an exceptional obstacle prevents it (for example, a required resource is in use), always rebuild, deploy, and launch the new version before reporting that the work is complete.
-- Computer Use is optional and should be used only when GUI interaction is
-  necessary for the requested task and the user has not asked to keep control
-  of the desktop. A build or deployment alone does not require Computer Use.
-- Whenever a compiled Windows GUI is rebuilt or redeployed and will be opened
-  with Computer Use for testing, reset the Node REPL with `node_repl.js_reset`
-  before interacting with the rebuilt application. Treat every build/deploy as
-  invalidating the previous Node REPL state, exec context, window handles,
-  screenshots, and accessibility element indices.
-- After that reset, import `@oai/sky`, rediscover the target window, and perform
-  the current state/action sequence in the same fresh `node_repl.js` exec. Do
-  not reuse a cached `globalThis.sky` client or other Computer Use bindings from
-  an earlier exec; cross-exec reuse can fail with
-  `node_repl exec context not found`.
+- Computer Use is optional and should be used only when GUI interaction is necessary for the requested task and the user has not asked to keep control of the desktop. A build or deployment alone does not require Computer Use.
+- Whenever a compiled Windows GUI is rebuilt or redeployed and will be opened with Computer Use for testing, reset the Node REPL with `node_repl.js_reset` before interacting with the rebuilt application. Treat every build/deploy as invalidating the previous Node REPL state, exec context, window handles, screenshots, and accessibility element indices.
+- After that reset, import `@oai/sky`, rediscover the target window, and perform the current state/action sequence in the same fresh `node_repl.js` exec. Do not reuse a cached `globalThis.sky` client or other Computer Use bindings from an earlier exec; cross-exec reuse can fail with `node_repl exec context not found`.
 
 ## Commit & Pull Request Guidelines
 - Follow the existing Conventional Commit pattern (`feat:`, `refactor:`, `chore:`) and keep subject lines within 72 characters.
@@ -51,7 +42,4 @@
 - Use `rg`/`rg --files` for searches; fall back only if unavailable.
 - Use the `apply_patch` to edit files
 - Avoid PowerShell-specific commands.
-- When working inside WSL2, always use the Windows host toolchain for this
-  repository (for example, `.venv/Scripts/python.exe`, `ruff.exe`, and
-  `ty.exe`). Never run the Linux `uv` against the repository's Windows virtual
-  environment.
+- When working inside WSL2, always use the Windows host toolchain for this repository (for example, `.venv/Scripts/python.exe`, `ruff.exe`, and `ty.exe`). Never run the Linux `uv` against the repository's Windows virtual environment.
