@@ -18,12 +18,27 @@ def test_trace_level_is_registered_and_configurable() -> None:
         runtime_logging.configured_log_level({"CAPSWRITER_LOG_LEVEL": "invalid"})
         == logging.INFO
     )
+    assert (
+        runtime_logging.configured_gui_log_level({"CAPSWRITER_LOG_LEVEL": "warning"})
+        == logging.WARNING
+    )
+    assert (
+        runtime_logging.configured_file_log_level(
+            {
+                "CAPSWRITER_LOG_LEVEL": "warning",
+                "CAPSWRITER_FILE_LOG_LEVEL": "debug",
+            }
+        )
+        == logging.DEBUG
+    )
 
 
 def test_runtime_log_level_can_be_switched_immediately() -> None:
     logger = logging.getLogger("capswriter")
     previous_level = logger.level
     previous_environment_level = os.environ.get(runtime_logging.LOG_LEVEL_ENV)
+    previous_gui_level = os.environ.get(runtime_logging.GUI_LOG_LEVEL_ENV)
+    previous_file_level = os.environ.get(runtime_logging.FILE_LOG_LEVEL_ENV)
     try:
         assert runtime_logging.set_runtime_log_level("trace") == "TRACE"
         assert logger.level == runtime_logging.TRACE_LEVEL
@@ -41,6 +56,14 @@ def test_runtime_log_level_can_be_switched_immediately() -> None:
             os.environ.pop(runtime_logging.LOG_LEVEL_ENV, None)
         else:
             os.environ[runtime_logging.LOG_LEVEL_ENV] = previous_environment_level
+        if previous_gui_level is None:
+            os.environ.pop(runtime_logging.GUI_LOG_LEVEL_ENV, None)
+        else:
+            os.environ[runtime_logging.GUI_LOG_LEVEL_ENV] = previous_gui_level
+        if previous_file_level is None:
+            os.environ.pop(runtime_logging.FILE_LOG_LEVEL_ENV, None)
+        else:
+            os.environ[runtime_logging.FILE_LOG_LEVEL_ENV] = previous_file_level
 
 
 def test_log_directory_uses_local_app_data() -> None:
@@ -95,7 +118,8 @@ def test_configure_runtime_logging_creates_structured_session(
 
     assert session.handler in session.logger.handlers
     assert session.session_directory.parent == tmp_path / "Logs"
-    assert session.current_jsonl_path.is_file()
+    assert not session.current_jsonl_path.exists()
+    assert session.health["jsonl"].state == "disabled"
     assert session.current_text_path.is_file()
     assert "test entry" in session.current_text_path.read_text(encoding="utf-8")
     assert not (tmp_path / "Logs" / "capswriter.log").exists()

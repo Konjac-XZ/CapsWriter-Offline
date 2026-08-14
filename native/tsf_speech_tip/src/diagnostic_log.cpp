@@ -16,6 +16,7 @@ namespace {
 
 constexpr std::uint64_t kRetentionMaximumBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kRetentionLowWaterBytes = 56ULL * 1024ULL * 1024ULL;
+constexpr bool kJsonlLoggingEnabled = false;
 constexpr auto kRetentionMaximumAge = std::chrono::hours(24 * 7);
 constexpr std::size_t kMaximumFallbackBytes = 4 * 1024;
 constexpr std::size_t kMaximumExceptionChain = 8;
@@ -943,16 +944,23 @@ bool DiagnosticSink::InitializeLocked() noexcept {
 }
 
 bool DiagnosticSink::OpenSegmentLocked(std::uint32_t index) {
-    json_handle_ = OpenAppendFile(SegmentPath(session_directory_, index, L"jsonl"));
+    if constexpr (kJsonlLoggingEnabled) {
+        json_handle_ = OpenAppendFile(SegmentPath(session_directory_, index, L"jsonl"));
+    } else {
+        json_handle_ = INVALID_HANDLE_VALUE;
+    }
     text_handle_ = OpenAppendFile(SegmentPath(session_directory_, index, L"log"));
-    json_health_ = json_handle_ == INVALID_HANDLE_VALUE
-        ? ChannelHealth::Degraded : ChannelHealth::Healthy;
+    json_health_ = !kJsonlLoggingEnabled
+        ? ChannelHealth::Disabled
+        : (json_handle_ == INVALID_HANDLE_VALUE
+            ? ChannelHealth::Degraded : ChannelHealth::Healthy);
     text_health_ = text_handle_ == INVALID_HANDLE_VALUE
         ? ChannelHealth::Degraded : ChannelHealth::Healthy;
     json_bytes_ = FileSize(json_handle_);
     text_bytes_ = FileSize(text_handle_);
     segment_index_ = index;
-    return json_handle_ != INVALID_HANDLE_VALUE || text_handle_ != INVALID_HANDLE_VALUE;
+    return text_handle_ != INVALID_HANDLE_VALUE
+        || (kJsonlLoggingEnabled && json_handle_ != INVALID_HANDLE_VALUE);
 }
 
 bool DiagnosticSink::RolloverLocked(
@@ -1146,13 +1154,15 @@ std::string DiagnosticSink::WriteRecord(DiagnosticRecord record) {
             text = SerializeTextLine(record);
         }
     }
-    if (!RolloverLocked(json.size(), text.size())) {
+    if (!RolloverLocked(kJsonlLoggingEnabled ? json.size() : 0, text.size())) {
         Fallback("native diagnostic rollover failed");
     }
-    const bool json_written = WriteChannelLocked(
-        json_handle_, json_health_, json, L"json");
-    if (json_written) {
-        json_bytes_ += json.size();
+    if constexpr (kJsonlLoggingEnabled) {
+        const bool json_written = WriteChannelLocked(
+            json_handle_, json_health_, json, L"json");
+        if (json_written) {
+            json_bytes_ += json.size();
+        }
     }
     const bool text_written = WriteChannelLocked(
         text_handle_, text_health_, text, L"text");

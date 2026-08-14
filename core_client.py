@@ -197,13 +197,9 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                     handled_request = True
                     last_request_ids["retry"] = retry_request_id
                     if Cosmic.on or getattr(Cosmic, "transcribe_busy", False):
-                        console.print(
-                            "当前正在识别，稍后再重试", style="bright_yellow"
-                        )
+                        console.print("当前正在识别，稍后再重试", style="bright_yellow")
                     elif retry_task is not None and not retry_task.done():
-                        console.print(
-                            "当前已有重试请求正在进行", style="bright_yellow"
-                        )
+                        console.print("当前已有重试请求正在进行", style="bright_yellow")
                     elif _request_claimed(
                         claim_retry_request(retry_request_id), RetryClaimState.CLAIMED
                     ):
@@ -366,7 +362,7 @@ async def main_mic():
             run_id=_logging_session.run_id,
             session_directory=str(_logging_session.session_directory.resolve()),
             current_text_segment=str(_logging_session.current_text_path.resolve()),
-            current_jsonl_segment=str(_logging_session.current_jsonl_path.resolve()),
+            current_jsonl_segment="",
         )
         gui_event(
             "logging_health",

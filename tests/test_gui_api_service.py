@@ -97,14 +97,41 @@ def test_set_session_constraint_returns_persisted_value(monkeypatch):
 
 
 def test_log_level_commands_return_confirmed_runtime_value(monkeypatch):
-    current = {"level": "INFO"}
+    current = {"gui_level": "DEBUG", "file_level": "INFO"}
+    monkeypatch.setattr(
+        service, "get_runtime_gui_log_level", lambda: current["gui_level"]
+    )
+    monkeypatch.setattr(
+        service, "get_runtime_file_log_level", lambda: current["file_level"]
+    )
     monkeypatch.setattr(service, "get_runtime_log_level", lambda: current["level"])
 
     def set_level(level: str) -> str:
-        current["level"] = level.strip().upper()
-        return current["level"]
+        normalized = level.strip().upper()
+        current["level"] = normalized
+        current["gui_level"] = normalized
+        current["file_level"] = normalized
+        return normalized
 
     monkeypatch.setattr(service, "set_runtime_log_level", set_level)
+    monkeypatch.setattr(
+        service,
+        "set_runtime_gui_log_level",
+        lambda level: (
+            current.__setitem__("gui_level", level.strip().upper())
+            or current["gui_level"]
+        ),
+    )
+    monkeypatch.setattr(
+        service,
+        "set_runtime_file_log_level",
+        lambda level: (
+            current.__setitem__("file_level", level.strip().upper())
+            or current["file_level"]
+        ),
+    )
+
+    current["level"] = current["file_level"]
 
     assert asyncio.run(service._dispatch_command("get_log_level", {})) == {
         "level": "INFO"
@@ -114,6 +141,20 @@ def test_log_level_commands_return_confirmed_runtime_value(monkeypatch):
     ) == {"level": "TRACE"}
     assert asyncio.run(service._dispatch_command("get_log_level", {})) == {
         "level": "TRACE"
+    }
+    assert asyncio.run(service._dispatch_command("get_log_levels", {})) == {
+        "gui_level": "TRACE",
+        "file_level": "TRACE",
+    }
+    assert asyncio.run(
+        service._dispatch_command("set_gui_log_level", {"level": "debug"})
+    ) == {"level": "DEBUG"}
+    assert asyncio.run(
+        service._dispatch_command("set_file_log_level", {"level": "warning"})
+    ) == {"level": "WARNING"}
+    assert asyncio.run(service._dispatch_command("get_log_levels", {})) == {
+        "gui_level": "DEBUG",
+        "file_level": "WARNING",
     }
 
 

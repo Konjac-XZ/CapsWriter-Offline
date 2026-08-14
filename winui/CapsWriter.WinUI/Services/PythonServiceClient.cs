@@ -13,7 +13,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     private const string EventMarker = "CW_GUI:";
     private const string CommandMarker = "CW_COMMAND:";
     private const int MaxBufferedLogs = 500;
-    private const string LogLevelSettingKey = "PythonLogLevel";
+    private const string LegacyLogLevelSettingKey = "PythonLogLevel";
+    private const string GuiLogLevelSettingKey = "PythonGuiLogLevel";
+    private const string FileLogLevelSettingKey = "PythonFileLogLevel";
     private static readonly HashSet<string> SupportedLogLevels =
         new(StringComparer.Ordinal) { "TRACE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL" };
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pending = new();
@@ -27,7 +29,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     private int _restartFailureCount;
     private bool _manualStop;
     private bool _disposed;
-    private string _preferredLogLevel = LoadPreferredLogLevel();
+    private string _preferredGuiLogLevel = LoadPreferredLogLevel(GuiLogLevelSettingKey);
+    private string _preferredFileLogLevel = LoadPreferredLogLevel(FileLogLevelSettingKey);
 
     public PythonServiceClient()
     {
@@ -55,7 +58,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public ServiceSnapshot? LastSnapshot { get; private set; }
     public string ConnectionState { get; private set; } = "尚未启动";
     public bool IsRunning => _generation is { Process.HasExited: false };
-    public string PreferredLogLevel => _preferredLogLevel;
+    public string PreferredGuiLogLevel => _preferredGuiLogLevel;
+    public string PreferredFileLogLevel => _preferredFileLogLevel;
+    public string PreferredLogLevel => _preferredFileLogLevel;
     public LoggingSessionEvent? CurrentCoreLoggingSession { get; private set; }
     public string? CurrentCoreSessionDirectory => CurrentCoreLoggingSession?.SessionDirectory;
 
@@ -153,7 +158,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             startInfo.ArgumentList.Add(Path.Combine(root, "core_client.py"));
             startInfo.Environment["CAPSWRITER_GUI_PROTOCOL"] = "2";
             startInfo.Environment["CAPSWRITER_ROOT"] = root;
-            startInfo.Environment["CAPSWRITER_LOG_LEVEL"] = _preferredLogLevel;
+            startInfo.Environment["CAPSWRITER_GUI_LOG_LEVEL"] = _preferredGuiLogLevel;
+            startInfo.Environment["CAPSWRITER_FILE_LOG_LEVEL"] = _preferredFileLogLevel;
             // Reader-side UTF-8 decoding does not change Python's writer-side
             // locale. On zh-CN Windows a redirected Python stdout otherwise
             // remains GBK and can fail before a protocol frame reaches us.
@@ -211,6 +217,54 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         return ReadLogLevel(result);
     }
 
+    public async Task<(string GuiLevel, string FileLevel)> GetLogLevelsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync("get_log_levels", null, cancellationToken);
+        return (
+            ReadNamedLogLevel(result, "gui_level"),
+            ReadNamedLogLevel(result, "file_level"));
+    }
+
+    public async Task<string> SetGuiLogLevelAsync(
+        string level,
+        CancellationToken cancellationToken = default)
+    {
+        string confirmed = await SetOutputLogLevelAsync(
+            "set_gui_log_level",
+            level,
+            cancellationToken);
+        _preferredGuiLogLevel = confirmed;
+        SavePreferredLogLevel(GuiLogLevelSettingKey, confirmed);
+        return confirmed;
+    }
+
+    public async Task<string> SetFileLogLevelAsync(
+        string level,
+        CancellationToken cancellationToken = default)
+    {
+        string confirmed = await SetOutputLogLevelAsync(
+            "set_file_log_level",
+            level,
+            cancellationToken);
+        _preferredFileLogLevel = confirmed;
+        SavePreferredLogLevel(FileLogLevelSettingKey, confirmed);
+        return confirmed;
+    }
+
+    private async Task<string> SetOutputLogLevelAsync(
+        string command,
+        string level,
+        CancellationToken cancellationToken)
+    {
+        string requested = NormalizeLogLevel(level);
+        JsonElement result = await SendCommandAsync(
+            command,
+            new { level = requested },
+            cancellationToken);
+        return ReadLogLevel(result);
+    }
+
     public async Task<string> SetLogLevelAsync(
         string level,
         CancellationToken cancellationToken = default)
@@ -221,8 +275,10 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             new { level = requested },
             cancellationToken);
         string confirmed = ReadLogLevel(result);
-        _preferredLogLevel = confirmed;
-        SavePreferredLogLevel(confirmed);
+        _preferredGuiLogLevel = confirmed;
+        _preferredFileLogLevel = confirmed;
+        SavePreferredLogLevel(GuiLogLevelSettingKey, confirmed);
+        SavePreferredLogLevel(FileLogLevelSettingKey, confirmed);
         return confirmed;
     }
 
@@ -823,6 +879,16 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         return NormalizeLogLevel(levelElement.GetString());
     }
 
+    private static string ReadNamedLogLevel(JsonElement result, string propertyName)
+    {
+        if (!result.TryGetProperty(propertyName, out JsonElement levelElement)
+            || levelElement.ValueKind != JsonValueKind.String)
+        {
+            throw new InvalidDataException($"Python 后端返回了无效日志等级字段：{propertyName}。");
+        }
+        return NormalizeLogLevel(levelElement.GetString());
+    }
+
     private static string NormalizeLogLevel(string? level)
     {
         string normalized = (level ?? string.Empty).Trim().ToUpperInvariant();
@@ -833,11 +899,12 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         return normalized;
     }
 
-    private static string LoadPreferredLogLevel()
+    private static string LoadPreferredLogLevel(string settingKey)
     {
         try
         {
-            object? value = ApplicationData.Current.LocalSettings.Values[LogLevelSettingKey];
+            object? value = ApplicationData.Current.LocalSettings.Values[settingKey]
+                ?? ApplicationData.Current.LocalSettings.Values[LegacyLogLevelSettingKey];
             return value is string level && SupportedLogLevels.Contains(level)
                 ? level
                 : "INFO";
@@ -848,11 +915,11 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         }
     }
 
-    private static void SavePreferredLogLevel(string level)
+    private static void SavePreferredLogLevel(string settingKey, string level)
     {
         try
         {
-            ApplicationData.Current.LocalSettings.Values[LogLevelSettingKey] = level;
+            ApplicationData.Current.LocalSettings.Values[settingKey] = level;
         }
         catch
         {

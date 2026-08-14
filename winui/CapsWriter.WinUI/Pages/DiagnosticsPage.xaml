@@ -52,15 +52,22 @@
             </Border>
 
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
-                <Grid ColumnSpacing="18">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <TextBlock VerticalAlignment="Center" Style="{StaticResource SubtitleTextBlockStyle}" Text="日志输出等级" />
-                    <StackPanel Grid.Column="1" HorizontalAlignment="Right" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                        <ProgressRing x:Name="LogLevelProgress" Width="20" Height="20" IsActive="False" Visibility="Collapsed" />
-                        <ComboBox x:Name="LogLevelComboBox" Width="150" IsEnabled="False" SelectionChanged="LogLevelComboBox_SelectionChanged">
+                <StackPanel Spacing="12">
+                    <Grid>
+                        <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="日志输出等级" />
+                        <ProgressRing x:Name="LogLevelProgress" Width="20" Height="20" HorizontalAlignment="Right" IsActive="False" Visibility="Collapsed" />
+                    </Grid>
+                    <Grid ColumnSpacing="18" RowSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock VerticalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}" Text="输出到 GUI" />
+                        <ComboBox x:Name="GuiLogLevelComboBox" Grid.Column="1" Width="150" IsEnabled="False" SelectionChanged="GuiLogLevelComboBox_SelectionChanged">
                             <ComboBoxItem Content="TRACE" Tag="TRACE" />
                             <ComboBoxItem Content="DEBUG" Tag="DEBUG" />
                             <ComboBoxItem Content="INFO" Tag="INFO" />
@@ -68,8 +75,17 @@
                             <ComboBoxItem Content="ERROR" Tag="ERROR" />
                             <ComboBoxItem Content="CRITICAL" Tag="CRITICAL" />
                         </ComboBox>
-                    </StackPanel>
-                </Grid>
+                        <TextBlock Grid.Row="1" VerticalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}" Text="输出到文件" />
+                        <ComboBox x:Name="FileLogLevelComboBox" Grid.Row="1" Grid.Column="1" Width="150" IsEnabled="False" SelectionChanged="FileLogLevelComboBox_SelectionChanged">
+                            <ComboBoxItem Content="TRACE" Tag="TRACE" />
+                            <ComboBoxItem Content="DEBUG" Tag="DEBUG" />
+                            <ComboBoxItem Content="INFO" Tag="INFO" />
+                            <ComboBoxItem Content="WARNING" Tag="WARNING" />
+                            <ComboBoxItem Content="ERROR" Tag="ERROR" />
+                            <ComboBoxItem Content="CRITICAL" Tag="CRITICAL" />
+                        </ComboBox>
+                    </Grid>
+                </StackPanel>
             </Border>
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                 <StackPanel Spacing="8">

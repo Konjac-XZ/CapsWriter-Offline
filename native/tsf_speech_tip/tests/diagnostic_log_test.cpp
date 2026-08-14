@@ -124,7 +124,6 @@ void TestLazySessionRolloverAndIsolation() {
         assert(first.initialized());
         assert(std::filesystem::exists(first.session_directory() / L"session.lock"));
         const auto first_session = first.session_directory();
-        const auto first_run = first.run_id();
 
         for (int index = 0; index < 12; ++index) {
             first.Log(
@@ -140,7 +139,7 @@ void TestLazySessionRolloverAndIsolation() {
             wchar_t text_name[64]{};
             std::swprintf(json_name, std::size(json_name), L"events.s%04u.jsonl", index);
             std::swprintf(text_name, std::size(text_name), L"events.s%04u.log", index);
-            assert(std::filesystem::exists(first_session / json_name));
+            assert(!std::filesystem::exists(first_session / json_name));
             assert(std::filesystem::exists(first_session / text_name));
         }
 
@@ -150,7 +149,7 @@ void TestLazySessionRolloverAndIsolation() {
             .retention_enabled = false,
         });
         assert(second.EnsureInitialized());
-        assert(second.run_id() != first_run);
+        assert(second.run_id() != first.run_id());
         assert(second.session_directory() != first_session);
         second.Log(Level::Debug, "capswriter.tsf.test", "test.second", "second");
         const auto second_session = second.session_directory();
@@ -165,31 +164,21 @@ void TestLazySessionRolloverAndIsolation() {
         const std::uint32_t final_segment = first.segment_index();
         first.Close();
         assert(std::filesystem::exists(first_session / L"session.closed.json"));
-        std::string json;
         std::string text;
         for (std::uint32_t index = 0; index <= final_segment; ++index) {
             wchar_t json_name[64]{};
             wchar_t text_name[64]{};
             std::swprintf(json_name, std::size(json_name), L"events.s%04u.jsonl", index);
             std::swprintf(text_name, std::size(text_name), L"events.s%04u.log", index);
-            json += ReadFile(first_session / json_name);
+            assert(!std::filesystem::exists(first_session / json_name));
             text += ReadFile(first_session / text_name);
         }
-        assert(json.find(first_run) != std::string::npos);
-        assert(text.find(first_run) != std::string::npos);
-        assert(json.find(first_event) != std::string::npos);
         assert(text.find(first_event) != std::string::npos);
         std::uint64_t expected_sequence = 1;
         std::size_t cursor = 0;
-        while ((cursor = json.find("\"sequence\":", cursor)) != std::string::npos) {
-            cursor += std::string("\"sequence\":").size();
-            assert(std::stoull(json.substr(cursor)) == expected_sequence++);
-            const std::size_t event_start = json.find("\"event_id\":\"", cursor);
-            assert(event_start != std::string::npos);
-            const std::size_t id_start =
-                event_start + std::string("\"event_id\":\"").size();
-            const std::string event_id = json.substr(id_start, 36);
-            assert(text.find("event_id=" + event_id) != std::string::npos);
+        while ((cursor = text.find("seq=", cursor)) != std::string::npos) {
+            cursor += std::string("seq=").size();
+            assert(std::stoull(text.substr(cursor)) == expected_sequence++);
         }
         assert(expected_sequence == 14);
         (void)expected_sequence;
@@ -213,10 +202,10 @@ void TestMaximumRecordRemainsParseable() {
         std::string(400 * 1024, '\x01'));
     const auto session = sink.session_directory();
     sink.Close();
-    const std::string json = ReadFile(session / L"events.s0000.jsonl");
-    assert(json.size() <= kMaximumRecordBytes);
-    assert(json.find("\"truncated\":true") != std::string::npos);
-    assert(json.front() == '{' && json.ends_with("}\n"));
+    assert(!std::filesystem::exists(session / L"events.s0000.jsonl"));
+    const std::string text = ReadFile(session / L"events.s0000.log");
+    assert(text.size() <= kMaximumRecordBytes);
+    assert(text.find("<truncated>") != std::string::npos);
     std::filesystem::remove_all(root, error);
 }
 

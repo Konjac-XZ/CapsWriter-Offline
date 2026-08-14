@@ -12,7 +12,11 @@ from src.infra.cosmic import Cosmic
 from src.infra.daily_input_stats import get_today_input_count
 from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import (
+    get_runtime_file_log_level,
+    get_runtime_gui_log_level,
     get_runtime_log_level,
+    set_runtime_file_log_level,
+    set_runtime_gui_log_level,
     set_runtime_log_level,
     trace,
 )
@@ -115,6 +119,17 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         return {"level": get_runtime_log_level()}
     if command == "set_log_level":
         level = set_runtime_log_level(str(payload.get("level", "")))
+        return {"level": level}
+    if command == "get_log_levels":
+        return {
+            "gui_level": get_runtime_gui_log_level(),
+            "file_level": get_runtime_file_log_level(),
+        }
+    if command == "set_gui_log_level":
+        level = set_runtime_gui_log_level(str(payload.get("level", "")))
+        return {"level": level}
+    if command == "set_file_log_level":
+        level = set_runtime_file_log_level(str(payload.get("level", "")))
         return {"level": level}
     if command == "set_session_constraint":
         text = str(payload.get("text", ""))

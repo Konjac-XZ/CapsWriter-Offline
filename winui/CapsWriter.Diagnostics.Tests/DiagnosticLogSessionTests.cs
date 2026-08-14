@@ -1,4 +1,3 @@
-using System.Text.Json;
 using CapsWriter.Diagnostics;
 using Xunit;
 
@@ -9,7 +8,7 @@ public sealed class DiagnosticLogSessionTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), $"capswriter-log-{Guid.NewGuid():N}");
 
     [Fact]
-    public void JsonAndTextShareIdentityAndEmptyExceptionMessageIsExplicit()
+    public void JsonlIsDisabledAndTextKeepsRecordIdentity()
     {
         using DiagnosticLogSession session = DiagnosticLogSession.Create("test", _root);
         InvalidOperationException exception = new(string.Empty, new IOException("inner"));
@@ -27,18 +26,12 @@ public sealed class DiagnosticLogSessionTests : IDisposable
             "test.completed",
             "completed");
 
-        string[] jsonLines = ReadSharedLines(session.CurrentJsonPath);
         string[] textLines = ReadSharedLines(session.CurrentTextPath);
-        Assert.Equal(2, jsonLines.Length);
         Assert.Equal(2, textLines.Length);
-        using JsonDocument json = JsonDocument.Parse(jsonLines[0]);
-        Assert.Equal(first.RunId, json.RootElement.GetProperty("run_id").GetString());
-        Assert.Equal(first.Sequence, json.RootElement.GetProperty("sequence").GetInt64());
-        Assert.Equal(first.EventId, json.RootElement.GetProperty("event_id").GetString());
-        Assert.Equal("<no message>", json.RootElement.GetProperty("exception").GetProperty("message").GetString());
-        Assert.Equal("System.IO.IOException", json.RootElement.GetProperty("exception").GetProperty("inner").GetProperty("type").GetString());
+        Assert.False(File.Exists(session.CurrentJsonPath));
         Assert.Contains($"seq={first.Sequence}", textLines[0]);
         Assert.Contains($"event_id={first.EventId}", textLines[0]);
+        Assert.Contains("exception=System.InvalidOperationException:<no message>", textLines[0]);
         Assert.Equal(first.Sequence + 1, second.Sequence);
     }
 
@@ -52,7 +45,7 @@ public sealed class DiagnosticLogSessionTests : IDisposable
             "test.multiline",
             "first\r\nsecond\u0001");
 
-        Assert.Single(ReadSharedLines(session.CurrentJsonPath));
+        Assert.False(File.Exists(session.CurrentJsonPath));
         string text = Assert.Single(ReadSharedLines(session.CurrentTextPath));
         Assert.Contains("\\r\\n", text);
         Assert.Contains("\\u0001", text);
@@ -68,13 +61,10 @@ public sealed class DiagnosticLogSessionTests : IDisposable
             "test.large",
             new string('x', 600_000));
 
-        byte[] jsonBytes = ReadSharedBytes(session.CurrentJsonPath);
         byte[] textBytes = ReadSharedBytes(session.CurrentTextPath);
-        Assert.True(jsonBytes.Length <= 256 * 1024 + 1);
         Assert.True(textBytes.Length <= 256 * 1024 + 1);
-        using JsonDocument json = JsonDocument.Parse(jsonBytes[..^1]);
-        Assert.True(json.RootElement.GetProperty("truncated").GetBoolean());
-        Assert.True(json.RootElement.GetProperty("original_utf8_bytes").GetInt32() > 256 * 1024);
+        Assert.False(File.Exists(session.CurrentJsonPath));
+        Assert.Contains("<truncated>", System.Text.Encoding.UTF8.GetString(textBytes));
     }
 
     public void Dispose()

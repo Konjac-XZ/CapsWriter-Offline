@@ -33,7 +33,10 @@ from typing import Callable, Mapping, TextIO, cast
 
 APP_DIRECTORY_NAME = "CapsWriter-Offline"
 LOG_DIRECTORY_NAME = "Logs"
+JSONL_LOGGING_ENABLED = False
 LOG_LEVEL_ENV = "CAPSWRITER_LOG_LEVEL"
+GUI_LOG_LEVEL_ENV = "CAPSWRITER_GUI_LOG_LEVEL"
+FILE_LOG_LEVEL_ENV = "CAPSWRITER_FILE_LOG_LEVEL"
 TRACE_LEVEL = 5
 LOG_LEVELS = {
     "TRACE": TRACE_LEVEL,
@@ -76,21 +79,38 @@ def trace(logger: logging.Logger, message: str, *args: object) -> None:
 
 
 def configured_log_level(environ: Mapping[str, str] | None = None) -> int:
-    """Resolve the runtime threshold, defaulting safely to INFO."""
+    """Resolve the legacy shared threshold, defaulting safely to INFO."""
     env = os.environ if environ is None else environ
     configured = env.get(LOG_LEVEL_ENV, "INFO").strip().upper()
     return LOG_LEVELS.get(configured, logging.INFO)
 
 
-def get_runtime_log_level() -> str:
-    """Return the effective CapsWriter threshold by stable name."""
-    level = logging.getLogger("capswriter").getEffectiveLevel()
+def _configured_output_log_level(
+    environment_name: str,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    env = os.environ if environ is None else environ
+    fallback = env.get(LOG_LEVEL_ENV, "INFO")
+    configured = env.get(environment_name, fallback).strip().upper()
+    return LOG_LEVELS.get(configured, logging.INFO)
+
+
+def configured_gui_log_level(environ: Mapping[str, str] | None = None) -> int:
+    """Resolve the GUI forwarding threshold with legacy-setting fallback."""
+    return _configured_output_log_level(GUI_LOG_LEVEL_ENV, environ)
+
+
+def configured_file_log_level(environ: Mapping[str, str] | None = None) -> int:
+    """Resolve the persistent text threshold with legacy-setting fallback."""
+    return _configured_output_log_level(FILE_LOG_LEVEL_ENV, environ)
+
+
+def _stable_level_name(level: int) -> str:
     name = logging.getLevelName(level)
     return name if isinstance(name, str) and name in LOG_LEVELS else str(level)
 
 
-def set_runtime_log_level(level: str) -> str:
-    """Apply and remember a validated threshold for the current process."""
+def _validated_log_level(level: str) -> tuple[str, int]:
     normalized = str(level).strip().upper()
     numeric_level = LOG_LEVELS.get(normalized)
     if numeric_level is None:
@@ -98,8 +118,80 @@ def set_runtime_log_level(level: str) -> str:
         raise ValueError(
             f"unsupported log level: {level!r}; expected one of {supported}"
         )
-    logging.getLogger("capswriter").setLevel(numeric_level)
+    return normalized, numeric_level
+
+
+def get_runtime_gui_log_level() -> str:
+    """Return the active GUI forwarding threshold."""
+    session = _active_session
+    level = (
+        session.handler.gui_level
+        if session is not None and not session._closed
+        else configured_gui_log_level()
+    )
+    return _stable_level_name(level)
+
+
+def get_runtime_file_log_level() -> str:
+    """Return the active persistent text threshold."""
+    session = _active_session
+    level = (
+        session.handler.file_level
+        if session is not None and not session._closed
+        else configured_file_log_level()
+    )
+    return _stable_level_name(level)
+
+
+def get_runtime_log_level() -> str:
+    """Return the legacy shared threshold (the file threshold when split)."""
+    return get_runtime_file_log_level()
+
+
+def _set_output_log_level(environment_name: str, level: str) -> str:
+    normalized, numeric_level = _validated_log_level(level)
+    with _configuration_lock:
+        os.environ[environment_name] = normalized
+        session = _active_session
+        if session is not None and not session._closed:
+            if environment_name == GUI_LOG_LEVEL_ENV:
+                session.handler.gui_level = numeric_level
+            else:
+                session.handler.file_level = numeric_level
+            session.logger.setLevel(
+                min(session.handler.gui_level, session.handler.file_level)
+            )
+        else:
+            gui_level = (
+                numeric_level
+                if environment_name == GUI_LOG_LEVEL_ENV
+                else configured_gui_log_level()
+            )
+            file_level = (
+                numeric_level
+                if environment_name == FILE_LOG_LEVEL_ENV
+                else configured_file_log_level()
+            )
+            logging.getLogger("capswriter").setLevel(min(gui_level, file_level))
+    return normalized
+
+
+def set_runtime_gui_log_level(level: str) -> str:
+    """Apply and remember the GUI forwarding threshold."""
+    return _set_output_log_level(GUI_LOG_LEVEL_ENV, level)
+
+
+def set_runtime_file_log_level(level: str) -> str:
+    """Apply and remember the persistent text threshold."""
+    return _set_output_log_level(FILE_LOG_LEVEL_ENV, level)
+
+
+def set_runtime_log_level(level: str) -> str:
+    """Apply the legacy shared threshold to both output destinations."""
+    normalized, _numeric_level = _validated_log_level(level)
     os.environ[LOG_LEVEL_ENV] = normalized
+    set_runtime_gui_log_level(normalized)
+    set_runtime_file_log_level(normalized)
     return normalized
 
 
@@ -567,7 +659,7 @@ def cleanup_log_retention(
             if total <= low_water_bytes:
                 return True
 
-        # Active sessions may relinquish completed pairs, but never their newest pair.
+        # Active sessions may relinquish completed segments, but never their newest one.
         for session in _safe_session_directories(root):
             if (session / "session.closed.json").exists():
                 continue
@@ -620,7 +712,7 @@ class LoggingSession:
         self,
         listener: Callable[[Mapping[str, object]], None] | None,
     ) -> None:
-        """Observe canonical records after both persistent sinks were attempted."""
+        """Observe canonical records after persistent text output was attempted."""
         self.handler.set_record_listener(listener)
 
     def close(self) -> None:
@@ -671,12 +763,16 @@ class StructuredSessionHandler(logging.Handler):
         run_id: str,
         root_directory: Path,
         session_directory: Path,
+        gui_level: int,
+        file_level: int,
     ) -> None:
         super().__init__()
         self.component = component
         self.run_id = run_id
         self.root_directory = root_directory
         self.session_directory = session_directory
+        self.gui_level = gui_level
+        self.file_level = file_level
         self.sequence = 0
         self.segment = 0
         self._jsonl_stream: TextIO | None = None
@@ -687,7 +783,7 @@ class StructuredSessionHandler(logging.Handler):
         self._accepting = True
         self._last_retention = time.monotonic()
         self.health = {
-            "jsonl": SinkHealth(),
+            "jsonl": SinkHealth(state="disabled"),
             "text": SinkHealth(),
             "retention": SinkHealth(),
         }
@@ -853,14 +949,25 @@ class StructuredSessionHandler(logging.Handler):
             with self._write_lock:
                 if not self._accepting:
                     return
-                canonical, jsonl_payload = _bounded_record(self._make_record(record))
-                text_payload = _text_bytes(canonical)
-                self._rollover_if_needed(len(jsonl_payload), len(text_payload))
-                now = time.monotonic()
-                self._write_channel("jsonl", jsonl_payload, now)
-                self._write_channel("text", text_payload, now)
-                self._maybe_retention()
                 listener = self._record_listener
+                write_to_file = record.levelno >= self.file_level
+                forward_to_gui = (
+                    listener is not None and record.levelno >= self.gui_level
+                )
+                if not write_to_file and not forward_to_gui:
+                    return
+                canonical, jsonl_payload = _bounded_record(self._make_record(record))
+                if write_to_file:
+                    text_payload = _text_bytes(canonical)
+                    jsonl_size = len(jsonl_payload) if JSONL_LOGGING_ENABLED else 0
+                    self._rollover_if_needed(jsonl_size, len(text_payload))
+                    now = time.monotonic()
+                    if JSONL_LOGGING_ENABLED:
+                        self._write_channel("jsonl", jsonl_payload, now)
+                    self._write_channel("text", text_payload, now)
+                    self._maybe_retention()
+                if not forward_to_gui:
+                    listener = None
         except Exception as exc:
             _fallback(
                 f"runtime logging emit failed error={_exception_type(exc)}:"
@@ -1014,7 +1121,9 @@ def configure_runtime_logging(component: str) -> LoggingSession:
     global _active_session
     with _configuration_lock:
         logger = logging.getLogger("capswriter")
-        logger.setLevel(configured_log_level())
+        gui_level = configured_gui_log_level()
+        file_level = configured_file_log_level()
+        logger.setLevel(min(gui_level, file_level))
         logger.propagate = False
         _install_exception_hooks()
 
@@ -1053,6 +1162,8 @@ def configure_runtime_logging(component: str) -> LoggingSession:
             run_id=run_id,
             root_directory=root,
             session_directory=session_directory,
+            gui_level=gui_level,
+            file_level=file_level,
         )
         if lock_file is None:
             for health in handler.health.values():

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import os
 import subprocess
@@ -14,6 +13,9 @@ import pytest
 from src.infra import runtime_logging
 
 
+_CAPTURED_RECORDS: dict[int, list[Mapping[str, object]]] = {}
+
+
 @pytest.fixture
 def logging_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     logger = logging.getLogger("capswriter")
@@ -25,19 +27,23 @@ def logging_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         active.close()
     monkeypatch.setattr(runtime_logging, "_active_session", None)
     monkeypatch.setenv("CAPSWRITER_LOG_DIR", str(tmp_path / "Logs"))
+    monkeypatch.delenv(runtime_logging.LOG_LEVEL_ENV, raising=False)
+    monkeypatch.delenv(runtime_logging.GUI_LOG_LEVEL_ENV, raising=False)
+    monkeypatch.delenv(runtime_logging.FILE_LOG_LEVEL_ENV, raising=False)
     session = runtime_logging.configure_runtime_logging("core")
+    captured: list[Mapping[str, object]] = []
+    _CAPTURED_RECORDS[id(session)] = captured
+    session.set_record_listener(captured.append)
     yield session
     session.close()
+    _CAPTURED_RECORDS.pop(id(session), None)
 
 
 def _records(session: runtime_logging.LoggingSession) -> list[dict[str, object]]:
-    return [
-        json.loads(line)
-        for line in session.current_jsonl_path.read_text(encoding="utf-8").splitlines()
-    ]
+    return [dict(record) for record in _CAPTURED_RECORDS[id(session)]]
 
 
-def test_jsonl_and_text_share_record_identity(logging_session) -> None:
+def test_jsonl_is_disabled_and_text_keeps_record_identity(logging_session) -> None:
     event_id = runtime_logging.log_event(
         logging_session.logger,
         "WARNING",
@@ -55,7 +61,9 @@ def test_jsonl_and_text_share_record_identity(logging_session) -> None:
     assert record["fields"] == {"attempt": 2}
     assert f"event_id={event_id}" in text
     assert "first\\nsecond" in text
-    assert len(text.splitlines()) == len(_records(logging_session))
+    assert len(text.splitlines()) == len(_records(logging_session)) + 1
+    assert not logging_session.current_jsonl_path.exists()
+    assert logging_session.health["jsonl"].state == "disabled"
 
 
 def test_record_listener_receives_persisted_canonical_record(logging_session) -> None:
@@ -70,9 +78,57 @@ def test_record_listener_receives_persisted_canonical_record(logging_session) ->
         provider_id="xiaomi",
     )
 
-    persisted = _records(logging_session)[-1]
-    assert observed[-1] == persisted
     assert observed[-1]["event_id"] == event_id
+    assert "event=test.forwarded" in logging_session.current_text_path.read_text(
+        encoding="utf-8"
+    )
+
+
+def test_gui_and_file_thresholds_filter_independently(logging_session) -> None:
+    observed: list[Mapping[str, object]] = []
+    logging_session.set_record_listener(observed.append)
+    runtime_logging.set_runtime_gui_log_level("DEBUG")
+    runtime_logging.set_runtime_file_log_level("WARNING")
+    persisted_before = len(
+        logging_session.current_text_path.read_text(encoding="utf-8").splitlines()
+    )
+
+    runtime_logging.log_event(
+        logging_session.logger,
+        "DEBUG",
+        "test.gui_only",
+        "forward only",
+    )
+    runtime_logging.log_event(
+        logging_session.logger,
+        "WARNING",
+        "test.both_outputs",
+        "forward and persist",
+    )
+
+    assert [record["event"] for record in observed[-2:]] == [
+        "test.gui_only",
+        "test.both_outputs",
+    ]
+    text = logging_session.current_text_path.read_text(encoding="utf-8")
+    assert len(text.splitlines()) == persisted_before + 1
+    assert "event=test.gui_only" not in text
+    assert "event=test.both_outputs" in text
+
+    observed.clear()
+    runtime_logging.set_runtime_gui_log_level("ERROR")
+    runtime_logging.set_runtime_file_log_level("DEBUG")
+    runtime_logging.log_event(
+        logging_session.logger,
+        "DEBUG",
+        "test.file_only",
+        "persist only",
+    )
+
+    assert observed == []
+    assert "event=test.file_only" in logging_session.current_text_path.read_text(
+        encoding="utf-8"
+    )
 
 
 def test_exception_preserves_empty_message_stack_and_cause(logging_session) -> None:
@@ -132,15 +188,14 @@ def test_oversized_event_remains_valid_and_marks_truncation(
         payload="y" * 20_000,
     )
 
-    payload = logging_session.current_jsonl_path.read_bytes().splitlines()[-1]
-    record = json.loads(payload)
-    assert len(payload) < 2048
+    record = _records(logging_session)[-1]
     assert record["truncated"] is True
-    assert record["original_utf8_bytes"] > 2048
+    assert cast(int, record["original_utf8_bytes"]) > 2048
     assert logging_session.current_text_path.read_text(encoding="utf-8")
+    assert not logging_session.current_jsonl_path.exists()
 
 
-def test_rollover_creates_next_pair_without_renaming(
+def test_rollover_creates_next_text_segment_without_jsonl(
     logging_session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(runtime_logging, "MAX_LOG_BYTES", 1200)
@@ -153,10 +208,9 @@ def test_rollover_creates_next_pair_without_renaming(
         )
 
     paths = {path.name for path in logging_session.session_directory.iterdir()}
-    assert "events.s0000.jsonl" in paths
     assert "events.s0000.log" in paths
-    assert "events.s0001.jsonl" in paths
     assert "events.s0001.log" in paths
+    assert not any(name.endswith(".jsonl") for name in paths)
     assert not any(name.endswith(".1") for name in paths)
 
 
@@ -220,8 +274,7 @@ def test_one_sink_failure_does_not_rollback_other_sink(
         logging_session.logger, "ERROR", "test.partial_sink", "still canonical"
     )
 
-    assert _records(logging_session)[-1]["event"] == "test.partial_sink"
-    assert logging_session.health["jsonl"].state == "healthy"
+    assert logging_session.health["jsonl"].state == "disabled"
     assert logging_session.health["text"].state == "degraded"
 
 
@@ -249,14 +302,11 @@ session.close()
     assert len(sessions) == 4
     run_ids: set[str] = set()
     for session in sessions:
-        records = [
-            json.loads(line)
-            for line in (session / "events.s0000.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
-        ]
-        assert [record["sequence"] for record in records] == [1, 2]
-        assert records[-1]["event"] == "worker.ready"
-        run_ids.add(records[-1]["run_id"])
+        text = (session / "events.s0000.log").read_text(encoding="utf-8")
+        assert "seq=1" in text
+        assert "seq=2" in text
+        assert "event=worker.ready" in text
+        assert not any(session.glob("*.jsonl"))
+        run_ids.add(session.name.rsplit("_r", maxsplit=1)[-1])
         assert (session / "session.closed.json").is_file()
     assert len(run_ids) == 4

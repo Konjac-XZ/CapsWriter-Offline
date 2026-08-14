@@ -12,7 +12,8 @@ public sealed partial class DiagnosticsPage : Page
     private readonly PythonServiceClient _client;
     private bool _synchronizingLogLevel;
     private bool _logLevelRequestInFlight;
-    private string _currentLogLevel = "INFO";
+    private string _currentGuiLogLevel = "INFO";
+    private string _currentFileLogLevel = "INFO";
 
     public DiagnosticsPage()
     {
@@ -50,7 +51,8 @@ public sealed partial class DiagnosticsPage : Page
             }
             else
             {
-                LogLevelComboBox.IsEnabled = false;
+                GuiLogLevelComboBox.IsEnabled = false;
+                FileLogLevelComboBox.IsEnabled = false;
             }
         });
 
@@ -86,20 +88,23 @@ public sealed partial class DiagnosticsPage : Page
         }
         if (!_client.IsRunning)
         {
-            LogLevelComboBox.IsEnabled = false;
-            SelectLogLevel(_client.PreferredLogLevel);
+            GuiLogLevelComboBox.IsEnabled = false;
+            FileLogLevelComboBox.IsEnabled = false;
+            SelectLogLevel(GuiLogLevelComboBox, _client.PreferredGuiLogLevel);
+            SelectLogLevel(FileLogLevelComboBox, _client.PreferredFileLogLevel);
             return;
         }
 
         SetLogLevelBusy(true);
         try
         {
-            string level = await _client.GetLogLevelAsync();
-            ApplyLogLevel(level);
+            (string guiLevel, string fileLevel) = await _client.GetLogLevelsAsync();
+            ApplyLogLevels(guiLevel, fileLevel);
         }
         catch (Exception exception)
         {
-            SelectLogLevel(_client.PreferredLogLevel);
+            SelectLogLevel(GuiLogLevelComboBox, _client.PreferredGuiLogLevel);
+            SelectLogLevel(FileLogLevelComboBox, _client.PreferredFileLogLevel);
             if (showError)
             {
                 string eventId = _client.ReportLocalException(
@@ -115,37 +120,38 @@ public sealed partial class DiagnosticsPage : Page
         }
     }
 
-    private async void LogLevelComboBox_SelectionChanged(
+    private async void GuiLogLevelComboBox_SelectionChanged(
         object sender,
         SelectionChangedEventArgs e)
     {
         if (_synchronizingLogLevel
             || _logLevelRequestInFlight
-            || LogLevelComboBox.SelectedItem is not ComboBoxItem item
+            || GuiLogLevelComboBox.SelectedItem is not ComboBoxItem item
             || item.Tag is not string requested
-            || string.Equals(requested, _currentLogLevel, StringComparison.Ordinal))
+            || string.Equals(requested, _currentGuiLogLevel, StringComparison.Ordinal))
         {
             return;
         }
 
-        string previous = _currentLogLevel;
+        string previous = _currentGuiLogLevel;
         SetLogLevelBusy(true);
         try
         {
-            string confirmed = await _client.SetLogLevelAsync(requested);
-            ApplyLogLevel(confirmed);
+            string confirmed = await _client.SetGuiLogLevelAsync(requested);
+            _currentGuiLogLevel = confirmed;
+            SelectLogLevel(GuiLogLevelComboBox, confirmed);
             ShowStatus(
-                $"Python 后端日志等级已切换为 {confirmed}。",
+                $"输出到 GUI 的日志等级已切换为 {confirmed}。",
                 InfoBarSeverity.Success);
         }
         catch (Exception exception)
         {
-            SelectLogLevel(previous);
+            SelectLogLevel(GuiLogLevelComboBox, previous);
             string eventId = _client.ReportLocalException(
-                "diagnostics.log_level_change_failed",
-                "切换日志等级失败",
+                "diagnostics.gui_log_level_change_failed",
+                "切换 GUI 日志等级失败",
                 exception);
-            ShowStatus($"切换日志等级失败（事件 {eventId}）", InfoBarSeverity.Error);
+            ShowStatus($"切换 GUI 日志等级失败（事件 {eventId}）", InfoBarSeverity.Error);
         }
         finally
         {
@@ -153,18 +159,59 @@ public sealed partial class DiagnosticsPage : Page
         }
     }
 
-    private void ApplyLogLevel(string level)
+    private async void FileLogLevelComboBox_SelectionChanged(
+        object sender,
+        SelectionChangedEventArgs e)
     {
-        _currentLogLevel = level;
-        SelectLogLevel(level);
+        if (_synchronizingLogLevel
+            || _logLevelRequestInFlight
+            || FileLogLevelComboBox.SelectedItem is not ComboBoxItem item
+            || item.Tag is not string requested
+            || string.Equals(requested, _currentFileLogLevel, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        string previous = _currentFileLogLevel;
+        SetLogLevelBusy(true);
+        try
+        {
+            string confirmed = await _client.SetFileLogLevelAsync(requested);
+            _currentFileLogLevel = confirmed;
+            SelectLogLevel(FileLogLevelComboBox, confirmed);
+            ShowStatus(
+                $"输出到文件的日志等级已切换为 {confirmed}。",
+                InfoBarSeverity.Success);
+        }
+        catch (Exception exception)
+        {
+            SelectLogLevel(FileLogLevelComboBox, previous);
+            string eventId = _client.ReportLocalException(
+                "diagnostics.file_log_level_change_failed",
+                "切换文件日志等级失败",
+                exception);
+            ShowStatus($"切换文件日志等级失败（事件 {eventId}）", InfoBarSeverity.Error);
+        }
+        finally
+        {
+            SetLogLevelBusy(false);
+        }
     }
 
-    private void SelectLogLevel(string level)
+    private void ApplyLogLevels(string guiLevel, string fileLevel)
+    {
+        _currentGuiLogLevel = guiLevel;
+        _currentFileLogLevel = fileLevel;
+        SelectLogLevel(GuiLogLevelComboBox, guiLevel);
+        SelectLogLevel(FileLogLevelComboBox, fileLevel);
+    }
+
+    private void SelectLogLevel(ComboBox comboBox, string level)
     {
         _synchronizingLogLevel = true;
         try
         {
-            LogLevelComboBox.SelectedItem = LogLevelComboBox.Items
+            comboBox.SelectedItem = comboBox.Items
                 .OfType<ComboBoxItem>()
                 .FirstOrDefault(item => string.Equals(
                     item.Tag as string,
@@ -182,7 +229,8 @@ public sealed partial class DiagnosticsPage : Page
         _logLevelRequestInFlight = busy;
         LogLevelProgress.IsActive = busy;
         LogLevelProgress.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
-        LogLevelComboBox.IsEnabled = !busy && _client.IsRunning;
+        GuiLogLevelComboBox.IsEnabled = !busy && _client.IsRunning;
+        FileLogLevelComboBox.IsEnabled = !busy && _client.IsRunning;
     }
 
     private void OpenRepositoryInVsCode_Click(object sender, RoutedEventArgs e)

@@ -13,6 +13,7 @@ public sealed record LoggingSinkHealth(
 
 public sealed class DiagnosticLogSession : IDisposable
 {
+    private static readonly bool JsonlLoggingEnabled = false;
     private const long SegmentLimitBytes = 4L * 1024 * 1024;
     private const int RecordLimitBytes = 256 * 1024;
     private const long HighWaterBytes = 64L * 1024 * 1024;
@@ -40,7 +41,7 @@ public sealed class DiagnosticLogSession : IDisposable
     private DateTimeOffset _lastDropSummaryAt;
     private long _jsonDropped;
     private long _textDropped;
-    private string _jsonHealth = "healthy";
+    private string _jsonHealth = "disabled";
     private string _textHealth = "healthy";
     private string _retentionHealth = "healthy";
 
@@ -215,7 +216,7 @@ public sealed class DiagnosticLogSession : IDisposable
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
         string text = FormatText(record);
         bool wrote = false;
-        if (_jsonStream is not null)
+        if (JsonlLoggingEnabled && _jsonStream is not null)
         {
             try
             {
@@ -234,7 +235,7 @@ public sealed class DiagnosticLogSession : IDisposable
                 TransitionHealth("jsonl", ref _jsonHealth, "degraded", _jsonDropped);
             }
         }
-        else
+        else if (JsonlLoggingEnabled)
         {
             _jsonDropped++;
         }
@@ -271,7 +272,7 @@ public sealed class DiagnosticLogSession : IDisposable
     private void TryRecoverSinks()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        if (_jsonStream is null && now >= _jsonRecoveryAt)
+        if (JsonlLoggingEnabled && _jsonStream is null && now >= _jsonRecoveryAt)
         {
             try
             {
@@ -304,7 +305,7 @@ public sealed class DiagnosticLogSession : IDisposable
     private void MaybeReportDroppedSummary()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        if ((_jsonDropped == 0 && _textDropped == 0)
+        if (((!JsonlLoggingEnabled || _jsonDropped == 0) && _textDropped == 0)
             || now - _lastDropSummaryAt < TimeSpan.FromMinutes(5))
         {
             return;
@@ -381,22 +382,25 @@ public sealed class DiagnosticLogSession : IDisposable
     }
 
     private bool NeedsRollover() =>
-        (_jsonStream?.Length ?? 0) >= SegmentLimitBytes
+        (JsonlLoggingEnabled && (_jsonStream?.Length ?? 0) >= SegmentLimitBytes)
         || (_textStream?.Length ?? 0) >= SegmentLimitBytes;
 
     private void OpenSegment()
     {
-        try
+        if (JsonlLoggingEnabled)
         {
-            _jsonStream = OpenWritable(SegmentPath(_segment, "jsonl"));
-            TransitionHealth("jsonl", ref _jsonHealth, "healthy", _jsonDropped);
-        }
-        catch (Exception exception)
-        {
-            _jsonStream = null;
-            _jsonRecoveryAt = DateTimeOffset.UtcNow.AddSeconds(30);
-            TransitionHealth("jsonl", ref _jsonHealth, "disabled", _jsonDropped);
-            Fallback("jsonl-open", exception);
+            try
+            {
+                _jsonStream = OpenWritable(SegmentPath(_segment, "jsonl"));
+                TransitionHealth("jsonl", ref _jsonHealth, "healthy", _jsonDropped);
+            }
+            catch (Exception exception)
+            {
+                _jsonStream = null;
+                _jsonRecoveryAt = DateTimeOffset.UtcNow.AddSeconds(30);
+                TransitionHealth("jsonl", ref _jsonHealth, "disabled", _jsonDropped);
+                Fallback("jsonl-open", exception);
+            }
         }
         try
         {
