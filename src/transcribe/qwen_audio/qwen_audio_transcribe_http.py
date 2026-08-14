@@ -11,7 +11,6 @@ from typing import Any, Mapping, Optional
 
 import httpx
 
-from src.infra.cosmic import console
 from src.infra.user_lexicon import load_words as load_user_lexicon_words
 from src.infra.runtime_logging import log_exception
 from src.polish.textbox_context import has_meaningful_textbox_text
@@ -489,13 +488,11 @@ def _report_vocabulary_issues(issues: list[str], vocabulary_count: int) -> None:
         return
     _LAST_VOCABULARY_WARNING = signature
     summary = _summarize_vocabulary_issues(issues)
-    try:
-        console.print(
-            f"Qwen Audio 3.0 热词已处理：发送 {vocabulary_count} 条；{summary}。",
-            style="bright_yellow",
-        )
-    except Exception:
-        pass
+    _LOGGER.warning(
+        "Qwen Audio 3.0 热词已处理 vocabulary_count=%s summary=%s",
+        vocabulary_count,
+        summary,
+    )
 
 
 def get_vocabulary() -> dict[str, int]:
@@ -679,10 +676,7 @@ def _log_request_payload(request_body: dict[str, Any]) -> None:
             ensure_ascii=False,
             indent=2,
         )
-        console.print(
-            f"[qwen-audio][request-payload; audio omitted]\n{payload_text}",
-            style="bright_black",
-        )
+        _LOGGER.debug("Qwen Audio request payload (audio omitted): %s", payload_text)
     except Exception:
         pass
 
@@ -761,10 +755,7 @@ def _should_retry(status_code: int) -> bool:
 
 
 def _report_error(message: str) -> None:
-    try:
-        console.print(message, style="bright_red")
-    except Exception:
-        pass
+    _LOGGER.error("%s", message)
 
 
 async def transcribe_with_retries(

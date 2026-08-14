@@ -2,7 +2,6 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Input;
 using Microsoft.Windows.AppLifecycle;
 using System.Runtime.InteropServices;
 using CapsWriter_WinUI.Pages;
@@ -93,21 +92,13 @@ public sealed partial class MainWindow : Window
         SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
     }
 
-    private void HideWindow_Invoked(
-        KeyboardAccelerator sender,
-        KeyboardAcceleratorInvokedEventArgs args)
-    {
-        AppWindow.Hide();
-        args.Handled = true;
-    }
-
     private async Task ReloadProvidersFromTrayAsync()
     {
         try
         {
             await ((App)Application.Current).ServiceClient.ReloadProvidersAsync();
             ((App)Application.Current).ServiceClient.ReportLocalLog(
-                "已重新加载转录服务配置。",
+                "已重新加载转录服务配置",
                 "INFO",
                 "provider.reload_completed");
         }

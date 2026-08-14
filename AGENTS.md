@@ -17,6 +17,7 @@
 - Prefer explicit type hints and structured logging via `rich` and `typer`; reserve bare `print` calls for bootstrap diagnostics.
 - Choose logging levels according to operational significance: use `TRACE` for high-frequency execution details, `DEBUG` for development diagnostics, `INFO` for meaningful business milestones, `WARNING` for recoverable problems, and `ERROR`/`CRITICAL` for actionable failures. Do not bulk-promote or overuse `INFO` and higher levels.
 - Keep configuration keys lowercase_with_underscores to align with `config.Config` parsing.
+- Unless the user explicitly requests it, keep settings controls to concise labels only; do not add explanatory, helper, subtitle, or descriptive text beneath or beside them.
 
 ## Testing Guidelines
 - Use `uv run ruff check .` frequently while editing Python, and run `uv run ruff format --check .` before committing; apply `uv run ruff format <paths>` when formatting is needed.

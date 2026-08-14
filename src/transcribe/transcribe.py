@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 import time
@@ -6,8 +7,11 @@ from pathlib import Path
 
 import httpx
 from src.infra.response_parse import extract_text_from_body
-from src.infra.cosmic import Cosmic, console
+from src.infra.cosmic import Cosmic
 from src.provider.provider_config import provider_manager
+
+
+_LOGGER = logging.getLogger("capswriter.transcribe.legacy")
 
 
 def _get_api_base() -> str:
@@ -45,13 +49,12 @@ def _get_mime_type(file: Path) -> str:
 async def transcribe_check(file: Path):
     # 仅检查文件是否存在；HTTP 端点无需预先握手
     if not file.exists():
-        console.print(f"文件不存在：{file}", style="bright_red")
+        _LOGGER.error("转录文件不存在: %s", file)
         return False
     # 简要提示 API 配置（未设置环境变量则使用内置示例）
     if not os.getenv("OPENAI_API_KEY"):
-        console.print(
-            "未检测到 OPENAI_API_KEY 环境变量，使用内置示例密钥进行个人测试。",
-            style="yellow",
+        _LOGGER.warning(
+            "未检测到 OPENAI_API_KEY 环境变量，使用内置示例密钥进行个人测试"
         )
 
 
@@ -88,16 +91,14 @@ async def transcribe_send(file: Path):
 
     mime = _get_mime_type(file)
     time_start = time.time()
-    console.print(f"\n任务开始：上传并转录 -> {file}")
+    _LOGGER.info("开始上传并转录文件 path=%s", file)
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
             with open(file, "rb") as f:
                 files = {"file": (file.name, f, mime)}
                 resp = await client.post(url, headers=headers, data=data, files=files)
         if resp.status_code >= 400:
-            console.print(
-                f"服务响应错误：{resp.status_code} {resp.text}", style="bright_red"
-            )
+            _LOGGER.error("转录服务响应错误 status=%s", resp.status_code)
             # 标记失败结果，便于 recv 侧退出
             Cosmic.audio_files[str(file)] = {
                 "ok": False,
@@ -138,14 +139,13 @@ async def transcribe_send(file: Path):
             "time_start": time_start,
             "time_complete": time.time(),
         }
-        console.print(f"上传或转录失败：{e}", style="bright_red")
+        _LOGGER.exception("上传或转录失败")
 
 
 async def transcribe_recv(file: Path):
     # 轮询等待发送侧填充结果（保持与 core_client.py 的并发结构兼容）
     key = str(file)
     while key not in Cosmic.audio_files:
-        console.print("    等待服务端结果...", end="\r")
         await asyncio.sleep(0.2)
 
     message = Cosmic.audio_files.pop(key)
@@ -153,10 +153,7 @@ async def transcribe_recv(file: Path):
         process_duration = message.get("time_complete", time.time()) - message.get(
             "time_start", time.time()
         )
-        console.print(
-            f"\033[K    处理失败（{process_duration:.2f}s）：{message.get('error')}",
-            style="bright_red",
-        )
+        _LOGGER.error("转录处理失败 duration_s=%.2f", process_duration)
         return
 
     # 解析结果（OpenAI 兼容端点使用纯文本返回）
@@ -173,5 +170,8 @@ async def transcribe_recv(file: Path):
         f.write(text_split)
 
     process_duration = message["time_complete"] - message["time_start"]
-    console.print(f"\033[K    处理耗时：{process_duration:.2f}s")
-    console.print(f"    识别结果：\n[green]{text_merge}")
+    _LOGGER.info(
+        "转录处理完成 duration_s=%.2f text_length=%s",
+        process_duration,
+        len(text_merge),
+    )

@@ -295,7 +295,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     {
         JsonElement result = await SendCommandAsync("get_configuration", null, cancellationToken);
         return result.Deserialize<ConfigurationState>()
-            ?? throw new InvalidDataException("Python 后端返回了无效配置。");
+            ?? throw new InvalidDataException("Python 后端返回了无效配置");
     }
 
     public async Task<IReadOnlyList<string>> GetPolishHistoryAsync(
@@ -305,7 +305,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         if (!result.TryGetProperty("items", out JsonElement items)
             || items.ValueKind != JsonValueKind.Array)
         {
-            throw new InvalidDataException("Python 后端返回了无效的最近上屏内容。");
+            throw new InvalidDataException("Python 后端返回了无效的最近上屏内容");
         }
         return items.EnumerateArray()
             .Where(item => item.ValueKind == JsonValueKind.String)
@@ -325,7 +325,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             new { limit, offset, status, sort },
             cancellationToken);
         return result.Deserialize<LearnedPreferencesResult>()
-            ?? throw new InvalidDataException("Python 后端返回了无效偏好列表。");
+            ?? throw new InvalidDataException("Python 后端返回了无效偏好列表");
     }
 
     public Task<JsonElement> CreateLearnedPreferenceAsync(
@@ -379,7 +379,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             null,
             cancellationToken);
         return result.Deserialize<TsfDllInspectionResult>()
-            ?? throw new InvalidDataException("Python 后端返回了无效 TSF DLL 检查结果。");
+            ?? throw new InvalidDataException("Python 后端返回了无效 TSF DLL 检查结果");
     }
 
     public Task<JsonElement> SetAsrPromptAsync(
@@ -448,14 +448,14 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         Process? process = generation?.Process;
         if (process is null || process.HasExited)
         {
-            throw new InvalidOperationException("Python 后端尚未运行。");
+            throw new InvalidOperationException("Python 后端尚未运行");
         }
 
         string requestId = Guid.NewGuid().ToString("N");
         TaskCompletionSource<JsonElement> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pending.TryAdd(requestId, completion))
         {
-            throw new InvalidOperationException("无法登记 GUI 请求。");
+            throw new InvalidOperationException("无法登记 GUI 请求");
         }
 
         using CancellationTokenRegistration registration = cancellationToken.Register(() =>
@@ -602,7 +602,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                     if (protocolVersion != 2)
                     {
                         throw new InvalidDataException(
-                            $"不支持的 Python 后端协议版本 {protocolVersion}；需要版本 2。");
+                            $"不支持的 Python 后端协议版本 {protocolVersion}；需要版本 2");
                     }
                     generation.HelloAt = DateTimeOffset.UtcNow;
                     SetConnectionState("已连接");
@@ -627,7 +627,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                             "ERROR",
                             "protocol.logging_session_invalid",
                             Guid.NewGuid().ToString(),
-                            "Python 后端报告了无效日志 session。");
+                            "Python 后端报告了无效日志 session");
                     }
                     break;
                 case "logging_health":
@@ -702,7 +702,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                 default:
                     throw new InvalidDataException(
                         string.IsNullOrWhiteSpace(eventName)
-                            ? "Python 后端协议 frame 缺少 type。"
+                            ? "Python 后端协议 frame 缺少 type"
                             : $"Python 后端发送了未知 frame type：{eventName}");
             }
         }
@@ -754,7 +754,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             return;
         }
 
-        string message = "Python 后端拒绝了请求。";
+        string message = "Python 后端拒绝了请求";
         if (root.TryGetProperty("error", out JsonElement errorElement)
             && errorElement.TryGetProperty("message", out JsonElement messageElement))
         {
@@ -874,7 +874,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         if (!result.TryGetProperty("level", out JsonElement levelElement)
             || levelElement.ValueKind != JsonValueKind.String)
         {
-            throw new InvalidDataException("Python 后端返回了无效日志等级。");
+            throw new InvalidDataException("Python 后端返回了无效日志等级");
         }
         return NormalizeLogLevel(levelElement.GetString());
     }
@@ -884,7 +884,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         if (!result.TryGetProperty(propertyName, out JsonElement levelElement)
             || levelElement.ValueKind != JsonValueKind.String)
         {
-            throw new InvalidDataException($"Python 后端返回了无效日志等级字段：{propertyName}。");
+            throw new InvalidDataException($"Python 后端返回了无效日志等级字段：{propertyName}");
         }
         return NormalizeLogLevel(levelElement.GetString());
     }
@@ -894,7 +894,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         string normalized = (level ?? string.Empty).Trim().ToUpperInvariant();
         if (!SupportedLogLevels.Contains(normalized))
         {
-            throw new ArgumentOutOfRangeException(nameof(level), level, "不支持的日志等级。");
+            throw new ArgumentOutOfRangeException(nameof(level), level, "不支持的日志等级");
         }
         return normalized;
     }

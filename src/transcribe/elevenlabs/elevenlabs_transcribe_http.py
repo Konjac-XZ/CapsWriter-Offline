@@ -8,7 +8,6 @@ import time
 
 import httpx
 
-from src.infra.cosmic import console
 from src.provider.domain import (
     CancellationReason,
     FailureCategory,
@@ -157,10 +156,7 @@ async def get_http_client() -> httpx.AsyncClient:
         http2=http2,
         limits=build_limits(),
     )
-    try:
-        console.print("持久连接已建立 (ElevenLabs)")
-    except Exception:
-        pass
+    logger.debug("ElevenLabs 持久连接已建立")
     return _HTTP_CLIENT
 
 
@@ -175,10 +171,7 @@ def _atexit_close_client():
             loop = asyncio.get_event_loop()
         except Exception:
             loop = None
-        try:
-            console.print("持久连接已关闭 (ElevenLabs)")
-        except Exception:
-            pass
+        logger.debug("ElevenLabs 持久连接已关闭")
         if loop and loop.is_running():
             try:
                 loop.create_task(client.aclose())

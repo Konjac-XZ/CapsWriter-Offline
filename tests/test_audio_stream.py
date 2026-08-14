@@ -25,7 +25,6 @@ def test_stream_reopen_uses_stream_only_fast_path(monkeypatch) -> None:
     old_stream = FakeStream()
     new_stream = FakeStream()
     Cosmic.stream = cast(Any, old_stream)
-
     monkeypatch.setattr(audio_stream, "stream_open", lambda: new_stream)
     reload_calls: list[None] = []
     monkeypatch.setattr(

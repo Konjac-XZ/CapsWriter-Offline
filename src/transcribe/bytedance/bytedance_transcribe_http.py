@@ -11,7 +11,6 @@ from typing import Any
 
 import httpx
 
-from src.infra.cosmic import console
 from src.infra.runtime_logging import log_exception
 from src.provider.domain import (
     FailureCategory,
@@ -320,8 +319,7 @@ async def transcribe_with_retries(
     now = time.time()
     try:
         build_headers(str(uuid.uuid4()))
-    except RuntimeError as exc:
-        console.print(str(exc), style="bright_red")
+    except RuntimeError:
         return TranscriptionResult.failure(
             TranscriptionFailure.create(
                 FailureCategory.CONFIGURATION,
@@ -403,8 +401,6 @@ async def transcribe_with_retries(
                     break
                 await asyncio.sleep(base_delay * (2**attempt))
 
-    error = f"{last_error.__class__.__name__}: {last_error}"
-    console.print(f"豆包非流式 ASR 转写失败：{error}", style="bright_red")
     event_id = log_exception(
         _LOGGER,
         "ERROR",

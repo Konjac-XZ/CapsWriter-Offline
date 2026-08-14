@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 from typing import Annotated, Mapping
 
+import logging
 import tomllib
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
@@ -70,35 +71,15 @@ if not isinstance(client_section, dict):
     raise TypeError("config.toml must contain a [client] table")
 
 config = _parse_client_config(client_section)
+_LOGGER = logging.getLogger("capswriter.config")
 
 
 def print_config():
-    """测试，打印所有配置信息"""
-
-    def clearly_type(obj):
-        import re
-
-        result = type(obj).__name__
-        match = re.search(r"'(.*?)'", result)
-        if match:
-            return match.group(1)
-        else:
-            return result
-
-    from rich.console import Console
-    from rich.table import Table
-
-    console = Console()
-    table = Table(title="ClientConfig 配置")
-    table.add_column("属性名", style="cyan")
-    table.add_column("类型", style="magenta")
-    table.add_column("值", style="green")
-
-    for name in ClientConfig.model_fields:
-        value = getattr(config, name)
-        table.add_row(name, clearly_type(value), str(value))
-
-    console.print(table)
+    """Record the effective client configuration for diagnostics."""
+    _LOGGER.info(
+        "Effective client configuration: %s",
+        {name: getattr(config, name) for name in ClientConfig.model_fields},
+    )
 
 
 if __name__ == "__main__":

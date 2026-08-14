@@ -11,7 +11,6 @@ from typing import Any, Dict, Mapping
 
 import httpx
 
-from src.infra.cosmic import console
 from src.infra.runtime_logging import log_exception
 from src.provider.domain import (
     FailureCategory,
@@ -122,18 +121,15 @@ def _log_request_event(
         parts.append(f"endpoint={endpoint}")
     if detail:
         parts.append(f"detail={detail}")
-    console.print(" ".join(parts), style="bright_black")
+    _LOGGER.debug("%s", " ".join(parts))
 
 
 async def close_http_client(reason: str = "manual") -> None:
     global _HTTP_CLIENT
     if _HTTP_CLIENT is None:
         return
-    try:
-        if should_show_debug_logs():
-            console.print(f"qwen-audio-legacy persistent session closed: {reason}")
-    except Exception:
-        pass
+    if should_show_debug_logs():
+        _LOGGER.debug("qwen-audio-legacy persistent session closed: %s", reason)
     try:
         await _HTTP_CLIENT.aclose()
     except Exception:
@@ -156,24 +152,11 @@ async def get_http_client() -> httpx.AsyncClient:
     )
     if reuse_client:
         _HTTP_CLIENT = client
-        try:
-            if should_show_debug_logs():
-                console.print(
-                    "qwen-audio-legacy persistent session ready; "
-                    f"HTTP/2={'ON' if http2 else 'OFF'}"
-                )
-        except Exception:
-            pass
+        if should_show_debug_logs():
+            _LOGGER.debug("qwen-audio-legacy persistent session ready http2=%s", http2)
     else:
-        try:
-            if should_show_debug_logs():
-                console.print(
-                    "qwen-audio-legacy one-shot session mode; "
-                    f"HTTP/2={'ON' if http2 else 'OFF'}",
-                    style="bright_yellow",
-                )
-        except Exception:
-            pass
+        if should_show_debug_logs():
+            _LOGGER.debug("qwen-audio-legacy one-shot session mode http2=%s", http2)
     return client
 
 
@@ -189,11 +172,8 @@ def _atexit_close_client() -> None:
             loop = asyncio.get_event_loop()
         except Exception:
             loop = None
-        try:
-            if should_show_debug_logs():
-                console.print("qwen-audio-legacy persistent session closed: atexit")
-        except Exception:
-            pass
+        if should_show_debug_logs():
+            _LOGGER.debug("qwen-audio-legacy persistent session closed at exit")
         if loop and loop.is_running():
             try:
                 loop.create_task(client.aclose())
@@ -488,14 +468,12 @@ async def transcribe_with_retries(
                 elapsed_ms=(t_complete - t_submit) * 1000,
                 detail=f"{exc.__class__.__name__}: {exc}",
             )
-            try:
-                console.print(
-                    "qwen-audio-legacy network issue "
-                    f"(attempt {attempt + 1}/{max_retries}): {exc}",
-                    style="bright_yellow",
-                )
-            except Exception:
-                pass
+            _LOGGER.warning(
+                "qwen-audio-legacy network issue attempt=%s max_retries=%s error=%s",
+                attempt + 1,
+                max_retries,
+                exc,
+            )
         finally:
             if not prefer_sdk and close_after_request and client is not None:
                 _log_request_event(
@@ -506,13 +484,7 @@ async def transcribe_with_retries(
                 except Exception:
                     pass
         if attempt + 1 >= max(1, max_retries):
-            try:
-                console.print(
-                    "qwen-audio-legacy reached max retry count",
-                    style="bright_red",
-                )
-            except Exception:
-                pass
+            _LOGGER.error("qwen-audio-legacy reached max retry count")
             break
         delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
         import asyncio
@@ -520,16 +492,9 @@ async def transcribe_with_retries(
         await asyncio.sleep(delay)
 
     if not text_result:
-        try:
-            level = (
-                "bright_yellow" if status_code and status_code < 500 else "bright_red"
-            )
-            console.print(
-                f"qwen-audio-legacy returned empty transcript (status={status_code}).",
-                style=level,
-            )
-        except Exception:
-            pass
+        _LOGGER.warning(
+            "qwen-audio-legacy returned empty transcript status=%s", status_code
+        )
     timing = TranscriptionTiming(time_start, t_submit, t_complete)
     if text_result:
         return TranscriptionResult.success(

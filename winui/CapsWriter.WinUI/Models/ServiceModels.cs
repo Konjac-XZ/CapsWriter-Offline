@@ -430,7 +430,7 @@ public sealed class LogEntry
     // The protocol reader constructs LogEntry on a background thread. Do not
     // create a WinUI DependencyObject there; x:Bind evaluates this getter on
     // the UI thread when the item enters the ListView.
-    public Brush Foreground => BrushForLevel(Level);
+    public Brush Foreground => BrushForEvent(Level, Event);
     public string DisplayTime => Timestamp.ToString("HH:mm:ss");
 
     public static LogEntry Local(
@@ -454,19 +454,29 @@ public sealed class LogEntry
         };
     }
 
-    private static Brush BrushForLevel(string level)
+    private static Brush BrushForEvent(string level, string eventName)
     {
-        Windows.UI.Color color = level switch
+        Windows.UI.Color color = eventName switch
         {
-            "TRACE" => Windows.UI.Color.FromArgb(255, 128, 128, 128),
-            "DEBUG" => Windows.UI.Color.FromArgb(255, 102, 102, 102),
-            "WARNING" => Windows.UI.Color.FromArgb(255, 157, 93, 0),
-            "ERROR" => Windows.UI.Color.FromArgb(255, 196, 43, 28),
-            "CRITICAL" => Windows.UI.Color.FromArgb(255, 164, 38, 44),
-            _ => GetDefaultForegroundColor(),
+            "recording.listening_started" => Windows.UI.Color.FromArgb(255, 16, 124, 16),
+            "transcription.abandon_requested" => Windows.UI.Color.FromArgb(255, 196, 43, 28),
+            "context.capture_succeeded" or
+            "context.capture_empty" or
+            "context.capture_failed" => Windows.UI.Color.FromArgb(255, 136, 136, 136),
+            _ => ColorForLevel(level),
         };
         return new SolidColorBrush(color);
     }
+
+    private static Windows.UI.Color ColorForLevel(string level) => level switch
+    {
+        "TRACE" => Windows.UI.Color.FromArgb(255, 128, 128, 128),
+        "DEBUG" => Windows.UI.Color.FromArgb(255, 102, 102, 102),
+        "WARNING" => Windows.UI.Color.FromArgb(255, 157, 93, 0),
+        "ERROR" => Windows.UI.Color.FromArgb(255, 196, 43, 28),
+        "CRITICAL" => Windows.UI.Color.FromArgb(255, 164, 38, 44),
+        _ => GetDefaultForegroundColor(),
+    };
 
     private static Windows.UI.Color GetDefaultForegroundColor()
     {

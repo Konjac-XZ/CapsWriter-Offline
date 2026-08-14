@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, cast
 
 import numpy as np
 
-from src.infra.cosmic import console
 from src.infra.runtime_logging import log_event, log_exception
 from src.provider.domain import (
     FailureCategory,
@@ -37,10 +36,10 @@ _LOGGER = logging.getLogger("capswriter.transcribe.qwen_audio_legacy.streaming")
 def _rt_log(message: str, style: str = "bright_black") -> None:
     if not settings.should_show_realtime_logs():
         return
-    try:
-        console.print(f"[qwen-audio-legacy][realtime] {message}", style=style)
-    except Exception:
-        pass
+    if "yellow" in style or "red" in style:
+        _LOGGER.warning("[qwen-audio-legacy][realtime] %s", message)
+    else:
+        _LOGGER.debug("[qwen-audio-legacy][realtime] %s", message)
 
 
 def _event_type(message: Dict[str, Any]) -> str:
@@ -437,7 +436,6 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             self._error = (
                 f"qwen-audio-legacy realtime finish timed out after {timeout:.1f}s"
             )
-            console.print(self._error, style="bright_yellow")
             self._failure_event_id = log_event(
                 _LOGGER,
                 "ERROR",
@@ -472,10 +470,11 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         self.status_code = 200 if text else (502 if self._error else 204)
         meta = self._metadata()
         if not text and settings.should_show_debug_logs():
-            console.print(
-                "qwen-audio-legacy realtime returned empty transcript; "
-                f"audio_bytes_sent={self._audio_bytes_sent} events={self._event_types}",
-                style="bright_yellow",
+            _LOGGER.warning(
+                "qwen-audio-legacy realtime returned empty transcript "
+                "audio_bytes_sent=%s events=%s",
+                self._audio_bytes_sent,
+                self._event_types,
             )
         _rt_log(
             f"finish text_len={len(text)} status={self.status_code} "

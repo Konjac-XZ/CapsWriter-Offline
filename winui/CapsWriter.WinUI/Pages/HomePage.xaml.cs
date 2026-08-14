@@ -339,7 +339,7 @@ public sealed partial class HomePage : Page
             AddLogEntry(LogEntry.Local(
                 "INFO",
                 "transcription.retry_submitted",
-                "已开始重试最近一次录音。"));
+                "已开始重试最近一次录音"));
         }
         catch (Exception exception)
         {
@@ -355,7 +355,7 @@ public sealed partial class HomePage : Page
             AddLogEntry(LogEntry.Local(
                 "INFO",
                 "transcription.abandon_requested",
-                "已发送放弃当前任务的请求。"));
+                "已发送放弃当前任务的请求"));
         }
         catch (Exception exception)
         {

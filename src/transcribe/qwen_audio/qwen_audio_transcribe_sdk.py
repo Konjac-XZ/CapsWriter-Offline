@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, cast
 
 import numpy as np
 
-from src.infra.cosmic import console
 from src.infra.runtime_logging import log_event, log_exception
 from src.provider.domain import (
     FailureCategory,
@@ -513,14 +512,13 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 "input": raw_input or {},
             }
             if should_log_request_payload():
-                console.print(
-                    "[qwen-audio][sdk-stream-config; audio omitted]\n"
-                    + json.dumps(
+                _LOGGER.debug(
+                    "Qwen Audio SDK stream config (audio omitted): %s",
+                    json.dumps(
                         request_body_for_debug(debug_payload),
                         ensure_ascii=False,
                         indent=2,
                     ),
-                    style="bright_black",
                 )
 
             callback = _RecognitionCallbackAdapter(self)

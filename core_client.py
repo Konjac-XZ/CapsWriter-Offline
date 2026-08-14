@@ -49,7 +49,7 @@ if _bootstrap_error is not None:
         _bootstrap_error,
     )
 
-from src.infra.cosmic import Cosmic, console
+from src.infra.cosmic import Cosmic
 
 from src.pipeline.recv_result import recv_result
 from src.keyboard.shortcut_handler import abandon_current_task, bond_shortcut
@@ -129,7 +129,9 @@ colorama.init()
 if system() == "Darwin" and not sys.argv[1:]:
     getuid = getattr(os, "getuid", None)
     if callable(getuid) and getuid() != 0:
-        _LOGGER.warning("在 MacOS 上需要以管理员启动客户端才能监听键盘活动，请 sudo 启动")
+        _LOGGER.warning(
+            "在 MacOS 上需要以管理员启动客户端才能监听键盘活动，请 sudo 启动"
+        )
         input("按回车退出")
         sys.exit()
     else:
@@ -180,9 +182,12 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
             change_signal.start()
             observer_started = True
         except Exception as exc:
-            console.print(
-                f"控制请求文件通知不可用，已切换低频轮询：{exc}",
-                style="bright_yellow",
+            log_exception(
+                _LOGGER,
+                "WARNING",
+                "control_requests.observer_unavailable",
+                "控制请求文件通知不可用，已切换低频轮询",
+                exc,
             )
 
         while True:
@@ -197,9 +202,19 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                     handled_request = True
                     last_request_ids["retry"] = retry_request_id
                     if Cosmic.on or getattr(Cosmic, "transcribe_busy", False):
-                        console.print("当前正在识别，稍后再重试", style="bright_yellow")
+                        log_event(
+                            _LOGGER,
+                            "WARNING",
+                            "transcription.retry_deferred",
+                            "当前正在识别，稍后再重试",
+                        )
                     elif retry_task is not None and not retry_task.done():
-                        console.print("当前已有重试请求正在进行", style="bright_yellow")
+                        log_event(
+                            _LOGGER,
+                            "WARNING",
+                            "transcription.retry_already_running",
+                            "当前已有重试请求正在进行",
+                        )
                     elif _request_claimed(
                         claim_retry_request(retry_request_id), RetryClaimState.CLAIMED
                     ):
@@ -233,13 +248,27 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                     ):
                         cleared = clear_finalized_history()
                         if cleared is None:
-                            console.print(
-                                "清除最近上屏消息记录失败", style="bright_red"
+                            log_event(
+                                _LOGGER,
+                                "ERROR",
+                                "history.clear_failed",
+                                "清除最近上屏消息记录失败",
                             )
                         elif cleared > 0:
-                            console.print(f"已清除最近上屏消息记录：{cleared} 条")
+                            log_event(
+                                _LOGGER,
+                                "INFO",
+                                "history.cleared",
+                                "已清除最近上屏消息记录",
+                                cleared_count=cleared,
+                            )
                         else:
-                            console.print("最近上屏消息记录本来就是空的", style="dim")
+                            log_event(
+                                _LOGGER,
+                                "DEBUG",
+                                "history.clear_noop",
+                                "最近上屏消息记录本来就是空的",
+                            )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -377,7 +406,7 @@ async def main_mic():
         supervisor.start_restartable("logging_health_publisher", publish_logging_health)
     if tsf_bridge.enabled:
         supervisor.start_restartable("tsf_pipe", run_tsf_service)
-    console.print("已就绪", style="green")
+    log_event(_LOGGER, "INFO", "service.ready", "CapsWriter 已就绪")
 
     fatal_wait = asyncio.create_task(supervisor.wait_for_fatal(), name="fatal_wait")
     graceful_wait = asyncio.create_task(graceful_shutdown.wait(), name="graceful_wait")
@@ -427,15 +456,17 @@ def init_mic():
             ),
         )
         if not startup_slot_acquired:
-            console.print(
+            log_event(
+                _LOGGER,
+                "ERROR",
+                "startup.existing_process_active",
                 "无法完成 CapsWriter 后台录音进程替换，本次启动已退出",
-                style="bright_red",
             )
             return
     try:
         asyncio.run(main_mic())
     except KeyboardInterrupt:
-        console.print("再见！")
+        log_event(_LOGGER, "INFO", "service.interrupted", "CapsWriter 已停止")
     finally:
         if startup_slot_acquired:
             release_startup_slot(Path(ROOT_DIR), "core_client")

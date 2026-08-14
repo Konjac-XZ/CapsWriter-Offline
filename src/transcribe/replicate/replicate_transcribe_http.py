@@ -10,7 +10,6 @@ from typing import cast
 
 import httpx
 
-from src.infra.cosmic import console
 from src.provider.domain import (
     CancellationReason,
     FailureCategory,
@@ -106,7 +105,7 @@ def _log_send_info(
                         info["size_bytes"] = os.path.getsize(audio_input)
         except Exception:
             pass
-        console.print("[Replicate Debug] Sending:", info, style="dim")
+        logger.debug("Replicate request payload summary: %s", info)
     except Exception:
         pass
 
@@ -427,9 +426,7 @@ async def transcribe_with_retries(
 
     transport_mode = _get_audio_transport_mode()
     if _replicate_debug():
-        console.print(
-            f"[Replicate Debug] Using transport mode: {transport_mode}", style="dim"
-        )
+        logger.debug("Replicate transport mode: %s", transport_mode)
     data_uri_cache: str | None = None
 
     def _build_audio_input():

@@ -33,11 +33,13 @@ class StubProvider(ContextProvider):
 
 
 def test_registry_prefers_tsf_context_without_calling_uia(monkeypatch):
-    gui_prints = []
+    log_events = []
     monkeypatch.setattr(
-        context_providers.console,
-        "print",
-        lambda message, **_kwargs: gui_prints.append(message),
+        context_providers,
+        "log_event",
+        lambda _logger, level, event, message, **fields: log_events.append(
+            (level, event, message, fields)
+        ),
     )
     tsf_context = TextBoxContext(text="TSF 上下文", source="tsf")
     tsf = StubProvider("tsf", tsf_context)
@@ -49,15 +51,24 @@ def test_registry_prefers_tsf_context_without_calling_uia(monkeypatch):
     assert captured is tsf_context
     assert tsf.calls == 1
     assert uia.calls == 0
-    assert gui_prints == ["上下文已获取（TSF）"]
+    assert log_events == [
+        (
+            "INFO",
+            "context.capture_succeeded",
+            "上下文已获取（TSF）",
+            {"provider": "tsf", "source": "tsf"},
+        )
+    ]
 
 
 def test_registry_treats_empty_tsf_snapshot_as_authoritative(monkeypatch):
-    gui_prints = []
+    log_events = []
     monkeypatch.setattr(
-        context_providers.console,
-        "print",
-        lambda message, **_kwargs: gui_prints.append(message),
+        context_providers,
+        "log_event",
+        lambda _logger, level, event, message, **fields: log_events.append(
+            (level, event, message, fields)
+        ),
     )
     tsf_context = TextBoxContext(text="", source="tsf")
     tsf = StubProvider("tsf", tsf_context)
@@ -68,15 +79,24 @@ def test_registry_treats_empty_tsf_snapshot_as_authoritative(monkeypatch):
 
     assert captured is tsf_context
     assert uia.calls == 0
-    assert gui_prints == ["上下文已获取，为空，跳过"]
+    assert log_events == [
+        (
+            "INFO",
+            "context.capture_empty",
+            "上下文已获取，为空，跳过",
+            {"provider": "tsf", "source": "tsf"},
+        )
+    ]
 
 
 def test_registry_falls_back_to_uia_when_tsf_is_unavailable(monkeypatch):
-    gui_prints = []
+    log_events = []
     monkeypatch.setattr(
-        context_providers.console,
-        "print",
-        lambda message, **_kwargs: gui_prints.append(message),
+        context_providers,
+        "log_event",
+        lambda _logger, level, event, message, **fields: log_events.append(
+            (level, event, message, fields)
+        ),
     )
     uia_context = TextBoxContext(text="UIA 上下文", source="uia")
     tsf = StubProvider("tsf", None)
@@ -88,22 +108,33 @@ def test_registry_falls_back_to_uia_when_tsf_is_unavailable(monkeypatch):
     assert captured is uia_context
     assert tsf.calls == 1
     assert uia.calls == 1
-    assert gui_prints == ["上下文已获取（UI Automation）"]
+    assert log_events == [
+        (
+            "INFO",
+            "context.capture_succeeded",
+            "上下文已获取（UI Automation）",
+            {"provider": "uia", "source": "uia"},
+        )
+    ]
 
 
 def test_registry_reports_final_capture_failure(monkeypatch):
-    gui_prints = []
+    log_events = []
     monkeypatch.setattr(
-        context_providers.console,
-        "print",
-        lambda message, **_kwargs: gui_prints.append(message),
+        context_providers,
+        "log_event",
+        lambda _logger, level, event, message, **fields: log_events.append(
+            (level, event, message, fields)
+        ),
     )
     registry = ContextProviderRegistry(
         (StubProvider("tsf", None), StubProvider("uia", None))
     )
 
     assert asyncio.run(registry.capture(ContextCaptureOptions())) is None
-    assert gui_prints == ["上下文获取失败，跳过"]
+    assert log_events == [
+        ("INFO", "context.capture_failed", "上下文获取失败，跳过", {})
+    ]
 
 
 def test_registry_continues_after_provider_error():

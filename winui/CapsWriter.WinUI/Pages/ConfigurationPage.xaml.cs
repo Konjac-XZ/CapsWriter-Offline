@@ -87,7 +87,7 @@ public sealed partial class ConfigurationPage : Page
             TextboxToggle.IsOn = change.Enabled;
             _loading = false;
             ShowStatus(
-                change.Enabled ? "热键已启用当前文本框上下文。" : "热键已关闭当前文本框上下文。",
+                change.Enabled ? "热键已启用当前文本框上下文" : "热键已关闭当前文本框上下文",
                 InfoBarSeverity.Informational);
         });
     }
@@ -347,7 +347,7 @@ public sealed partial class ConfigurationPage : Page
         }
         if (string.IsNullOrWhiteSpace(_providerId))
         {
-            ShowStatus("当前没有可保存 Prompt 的转录服务商。", InfoBarSeverity.Warning);
+            ShowStatus("当前没有可保存 Prompt 的转录服务商", InfoBarSeverity.Warning);
             return;
         }
         await _configurationSaveLock.WaitAsync();
@@ -359,7 +359,7 @@ public sealed partial class ConfigurationPage : Page
             }
             await _client.SetAsrPromptAsync(_providerId, text);
             _savedAsrPrompt = text;
-            ShowStatus("ASR Prompt 已自动保存。", InfoBarSeverity.Success);
+            ShowStatus("ASR Prompt 已自动保存", InfoBarSeverity.Success);
         }
         catch (Exception exception)
         {
@@ -395,7 +395,7 @@ public sealed partial class ConfigurationPage : Page
             }
             await _client.SetLlmPromptAsync(text);
             _savedLlmPrompt = text;
-            ShowStatus("LLM Prompt 已自动保存。", InfoBarSeverity.Success);
+            ShowStatus("LLM Prompt 已自动保存", InfoBarSeverity.Success);
         }
         catch (Exception exception)
         {
@@ -442,7 +442,7 @@ public sealed partial class ConfigurationPage : Page
                 || value.ValueKind is not System.Text.Json.JsonValueKind.True
                     and not System.Text.Json.JsonValueKind.False)
             {
-                throw new InvalidDataException("Python 后端未返回有效的配置读回值。");
+                throw new InvalidDataException("Python 后端未返回有效的配置读回值");
             }
             bool persisted = value.GetBoolean();
             _loading = true;
@@ -451,13 +451,13 @@ public sealed partial class ConfigurationPage : Page
             if (persisted != requested)
             {
                 throw new InvalidDataException(
-                    $"配置读回不一致：请求 {requested}，实际 {persisted}。");
+                    $"配置读回不一致：请求 {requested}，实际 {persisted}");
             }
             _client.ReportLocalLog(
-                $"已{(persisted ? "启用" : "关闭")}{ContextSettingDisplayName(name)}。",
+                $"已{(persisted ? "启用" : "关闭")}{ContextSettingDisplayName(name)}",
                 "INFO",
                 "configuration.context_applied");
-            ShowStatus("上下文设置已保存并立即生效。", InfoBarSeverity.Success);
+            ShowStatus("上下文设置已保存并立即生效", InfoBarSeverity.Success);
             if (ReferenceEquals(toggle, HistoryToggle))
             {
                 await RefreshPolishHistoryAsync();
@@ -503,7 +503,7 @@ public sealed partial class ConfigurationPage : Page
                 ? value.GetInt32()
                 : 0;
             _savedLexicon = text;
-            ShowStatus($"用户词库已自动保存，共 {count} 条。", InfoBarSeverity.Success);
+            ShowStatus($"用户词库已自动保存，共 {count} 条", InfoBarSeverity.Success);
         }
         catch (Exception exception)
         {
@@ -531,7 +531,7 @@ public sealed partial class ConfigurationPage : Page
             int cleared = result.TryGetProperty("cleared", out System.Text.Json.JsonElement count)
                 ? count.GetInt32()
                 : 0;
-            ShowStatus($"已清空 {cleared} 条最近上屏历史。", InfoBarSeverity.Success);
+            ShowStatus($"已清空 {cleared} 条最近上屏历史", InfoBarSeverity.Success);
             await RefreshPolishHistoryAsync();
         }
         catch (Exception exception)

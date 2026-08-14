@@ -48,15 +48,17 @@
 #             audio_data = np.clip(audio_data, 0, 1.0)
 #         sd.play(audio_data, sr)
 #         sd.wait()
-#     except sd.PortAudioError as e:
-#         console.print(f"音频播放失败: {e}")
+#     except sd.PortAudioError:
+#         pass
 
 import os
 import shutil
 import sys
+import logging
 from pathlib import Path
 
-from src.infra.cosmic import console
+
+_LOGGER = logging.getLogger("capswriter.keyboard.audio")
 
 
 def _candidate_project_roots() -> list[Path]:
@@ -149,7 +151,7 @@ def play_completion_sound() -> None:
 
     sound_file = _resolve_audio_file(Path("assets/bubble.wav"))
     if sound_file is None:
-        console.print("上屏提示音文件不存在: assets/bubble.wav")
+        _LOGGER.warning("上屏提示音文件不存在: assets/bubble.wav")
         return
 
     if sys.platform == "win32":
@@ -159,8 +161,8 @@ def play_completion_sound() -> None:
             flags = winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT
             winsound.PlaySound(str(sound_file), flags)
             return
-        except Exception as exc:
-            console.print(f"播放上屏提示音失败: {exc}")
+        except Exception:
+            _LOGGER.exception("播放上屏提示音失败")
 
     play_music(sound_file, "100")
 
@@ -176,12 +178,12 @@ def play_music(file_path: Path, volume_level: str = "50"):
     ffplay_exe = _resolve_ffplay_exe()
 
     if not resolved_file:
-        console.print(f"提示音文件不存在: {file_path}，改为系统提示音。")
+        _LOGGER.warning("提示音文件不存在，改为系统提示音: %s", file_path)
         _fallback_beep()
         return
 
     if not ffplay_exe:
-        console.print("未找到 ffplay.exe，改为系统提示音。")
+        _LOGGER.warning("未找到 ffplay.exe，改为系统提示音")
         _fallback_beep()
         return
 
@@ -199,8 +201,7 @@ def play_music(file_path: Path, volume_level: str = "50"):
     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startupinfo.wShowWindow = subprocess.SW_HIDE
     try:
-        # Start the ffplay process in a separate thread to avoid blocking the main script
-        # console.print(f"播放声音 {str(file_path)}")
+        # Start the ffplay process in a separate thread to avoid blocking the main script.
         threading.Thread(
             target=lambda: subprocess.Popen(
                 command,
@@ -209,10 +210,10 @@ def play_music(file_path: Path, volume_level: str = "50"):
             )
         ).start()
     except FileNotFoundError:
-        console.print("ffplay.exe 未找到，改为系统提示音。")
+        _LOGGER.warning("ffplay.exe 未找到，改为系统提示音")
         _fallback_beep()
-    except Exception as e:
-        console.print(f"发生错误: {e}")
+    except Exception:
+        _LOGGER.exception("播放提示音失败")
         _fallback_beep()
 
 

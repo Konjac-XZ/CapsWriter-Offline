@@ -5,6 +5,7 @@ import base64
 import binascii
 import ctypes
 import json
+import logging
 import os
 import platform
 import re
@@ -19,8 +20,11 @@ from typing import Any, cast
 import httpx
 import yaml
 
-from src.infra.cosmic import Cosmic, console
+from src.infra.cosmic import Cosmic
 from src.infra.response_parse import extract_text_from_body
+
+
+_LOGGER = logging.getLogger("capswriter.polish.vision_context")
 
 try:
     import win32con
@@ -73,17 +77,13 @@ def _load_vision_config() -> dict:
     except FileNotFoundError:
         _vision_config_cache = {}
         _vision_config_mtime = None
-        console.print(
-            f"[视觉上下文] 配置文件未找到：{config_path}，功能默认关闭。",
-            style="yellow",
-        )
+        _LOGGER.warning("视觉上下文配置文件未找到，功能默认关闭 path=%s", config_path)
         return {}
     except Exception:
         _vision_config_cache = {}
         _vision_config_mtime = None
-        console.print(
-            f"[视觉上下文] 配置文件状态读取失败：{config_path}，功能默认关闭。",
-            style="yellow",
+        _LOGGER.exception(
+            "视觉上下文配置文件状态读取失败，功能默认关闭 path=%s", config_path
         )
         return {}
 
@@ -95,10 +95,7 @@ def _load_vision_config() -> dict:
     except Exception as exc:
         _vision_config_cache = {}
         _vision_config_mtime = mtime
-        console.print(
-            f"[视觉上下文] 配置文件加载失败：{exc}，功能默认关闭。",
-            style="yellow",
-        )
+        _LOGGER.warning("视觉上下文配置文件加载失败，功能默认关闭: %s", exc)
         return {}
 
     _vision_config_cache = data if isinstance(data, dict) else {}
@@ -161,7 +158,7 @@ def set_vision_context_enabled(enabled: bool) -> bool:
 
 def start_vision_context_service() -> asyncio.Task | None:
     if platform.system() != "Windows":
-        console.print("[视觉上下文] 当前平台不是 Windows，已跳过。", style="yellow")
+        _LOGGER.warning("视觉上下文当前平台不是 Windows，已跳过")
         return None
 
     loop = asyncio.get_running_loop()
@@ -227,7 +224,7 @@ async def _vision_context_loop() -> None:
 
     if not _feature_state_logged:
         if is_vision_context_enabled():
-            console.print("[视觉上下文] 功能已启用。", style="dim")
+            _LOGGER.info("视觉上下文功能已启用")
         _feature_state_logged = True
 
     while True:
@@ -242,10 +239,7 @@ async def _vision_context_loop() -> None:
             raise
         except Exception as exc:
             Cosmic.vision_context_last_error = f"{type(exc).__name__}: {exc}"
-            console.print(
-                f"[视觉上下文] 后台更新异常：{type(exc).__name__}: {exc}",
-                style="yellow",
-            )
+            _LOGGER.exception("视觉上下文后台更新异常")
         await asyncio.sleep(interval_s)
 
 
@@ -269,10 +263,7 @@ async def _refresh_vision_context_once() -> None:
                 )
                 if not value
             ]
-            console.print(
-                f"[视觉上下文] 配置不完整，跳过视觉摘要。缺少：{', '.join(missing)}",
-                style="yellow",
-            )
+            _LOGGER.warning("视觉上下文配置不完整，跳过视觉摘要 missing=%s", missing)
             _missing_config_warned = True
         return
 
@@ -280,18 +271,14 @@ async def _refresh_vision_context_once() -> None:
 
     capture = await asyncio.to_thread(_capture_active_window)
     if capture is None:
-        console.print(
-            "[视觉上下文] 未能捕获当前活动窗口，保留上次视觉摘要。", style="dim"
-        )
+        _LOGGER.debug("未能捕获当前活动窗口，保留上次视觉摘要")
         return
 
-    console.print(
-        (
-            "[视觉上下文] 已捕获活动窗口"
-            f" hwnd={capture.hwnd} size={capture.width}x{capture.height}"
-            f" title={capture.title or 'unknown'}"
-        ),
-        style="dim",
+    _LOGGER.debug(
+        "已捕获活动窗口 hwnd=%s size=%sx%s",
+        capture.hwnd,
+        capture.width,
+        capture.height,
     )
 
     summary = await _request_vision_summary(
@@ -312,10 +299,7 @@ async def _refresh_vision_context_once() -> None:
         "hwnd": capture.hwnd,
     }
     Cosmic.vision_context_last_error = None
-    console.print(
-        f"[视觉上下文] 视觉摘要已更新，长度={len(summary)}",
-        style="dim",
-    )
+    _LOGGER.debug("视觉摘要已更新 length=%s", len(summary))
 
 
 # ---------------------------------------------------------------------------
@@ -404,12 +388,11 @@ async def _request_vision_summary(
     }
     url = _build_url(base_url)
 
-    console.print(
-        (
-            f"[视觉上下文] 发送视觉摘要请求 -> {url}"
-            f" model={model} image_bytes={len(capture.image_bytes)}"
-        ),
-        style="dim",
+    _LOGGER.debug(
+        "发送视觉摘要请求 url=%s model=%s image_bytes=%s",
+        url,
+        model,
+        len(capture.image_bytes),
     )
 
     try:
@@ -425,9 +408,10 @@ async def _request_vision_summary(
             Cosmic.vision_context_last_error = (
                 f"HTTP {response.status_code}: {detail_text or ''}".strip()
             )
-            console.print(
-                f"[视觉上下文] 视觉摘要请求失败：{response.status_code} {detail_text or ''}".rstrip(),
-                style="yellow",
+            _LOGGER.warning(
+                "视觉摘要请求失败 status=%s detail=%s",
+                response.status_code,
+                detail_text,
             )
             return None
 
@@ -441,24 +425,15 @@ async def _request_vision_summary(
         if isinstance(summary, str) and summary.strip():
             return summary.strip()
 
-        console.print(
-            f"[视觉上下文] 响应未提取到摘要，原始正文（前 400 字符）：{body_text[:400]}",
-            style="yellow",
-        )
+        _LOGGER.warning("视觉摘要响应未提取到摘要 response_length=%s", len(body_text))
         return None
     except httpx.TimeoutException as exc:
         Cosmic.vision_context_last_error = f"timeout: {exc}"
-        console.print(
-            f"[视觉上下文] 视觉摘要请求超时（timeout={timeout_s}s）：{exc}",
-            style="yellow",
-        )
+        _LOGGER.warning("视觉摘要请求超时 timeout_s=%s error=%s", timeout_s, exc)
         return None
     except Exception as exc:
         Cosmic.vision_context_last_error = f"{type(exc).__name__}: {exc}"
-        console.print(
-            f"[视觉上下文] 视觉摘要异常：{type(exc).__name__}: {exc}",
-            style="yellow",
-        )
+        _LOGGER.exception("视觉摘要请求异常")
         return None
 
 

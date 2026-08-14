@@ -8,7 +8,7 @@ from typing import Any, cast
 import keyboard
 from pycaw.pycaw import AudioUtilities
 
-from src.infra.cosmic import Cosmic, console
+from src.infra.cosmic import Cosmic
 from src.infra.async_submission import submit_coroutine_threadsafe
 from src.keyboard.pause_other_audio import audio_playering_app_name
 from src.audio.send_audio import send_audio
@@ -48,10 +48,7 @@ def _debug_enabled(force: bool = False) -> bool:
 def _debug_log(message: str, *, force: bool = False) -> None:
     if not _debug_enabled(force):
         return
-    try:
-        console.print(f"[timing][hotkey] {message}", style="dim")
-    except Exception:
-        pass
+    _LOGGER.debug("[timing][hotkey] %s", message)
 
 
 @contextmanager
@@ -209,7 +206,12 @@ def launch_task():
             # bound model. Keep the current task intact until it publishes its
             # final result.
             _emit_status_overlay("show", "transcribing")
-            console.print("上一条录音仍在处理中，请稍候。", style="bright_yellow")
+            log_event(
+                _LOGGER,
+                "WARNING",
+                "transcription.start_deferred",
+                "上一条录音仍在处理中，请稍候",
+            )
             return
 
     Cosmic.abandon_requested = False
@@ -477,15 +479,22 @@ def textbox_context_toggle_handler(e: keyboard.KeyboardEvent) -> None:
     textbox_context_toggle_pressed = True
     enabled = toggle_textbox_context_enabled()
     if enabled is None:
-        console.print(
-            "切换附加文本框上下文失败（请检查 config/polish/polish.yaml 权限或格式）",
-            style="#ff5555",
+        log_event(
+            _LOGGER,
+            "ERROR",
+            "textbox_context.toggle_failed",
+            "切换附加文本框上下文失败",
         )
         return
 
-    state_text = "启用" if enabled else "禁用"
     gui_event("context_toggle", target="textbox_context", enabled=enabled)
-    console.print(f"已{state_text}附加文本框上下文。", style="#888888")
+    log_event(
+        _LOGGER,
+        "INFO",
+        "textbox_context.toggled",
+        "附加文本框上下文已切换",
+        enabled=enabled,
+    )
 
 
 def escape_abort_handler(e: keyboard.KeyboardEvent) -> None:
@@ -504,7 +513,7 @@ def escape_abort_handler(e: keyboard.KeyboardEvent) -> None:
             "log_event",
             level="INFO",
             event="transcription.abandon_requested",
-            message="已请求放弃当前任务。",
+            message="已请求放弃当前任务",
             event_id=str(uuid.uuid4()),
             fields={},
         )
@@ -524,9 +533,11 @@ def bond_shortcut():
     if _normalize_shortcut_name(toggle_shortcut) == _normalize_shortcut_name(
         Config.speech_recognition_shortcut
     ):
-        console.print(
-            "文本框上下文快捷键与录音快捷键冲突，已跳过绑定。请修改 config.toml。",
-            style="#ff8800",
+        log_event(
+            _LOGGER,
+            "WARNING",
+            "textbox_context.shortcut_conflict",
+            "文本框上下文快捷键与录音快捷键冲突，已跳过绑定",
         )
         return
 
@@ -534,5 +545,5 @@ def bond_shortcut():
         keyboard.hook_key(
             toggle_shortcut, textbox_context_toggle_handler, suppress=False
         )
-    except Exception as exc:
-        console.print(f"绑定文本框上下文快捷键失败：{exc}", style="#ff5555")
+    except Exception:
+        _LOGGER.exception("绑定文本框上下文快捷键失败")

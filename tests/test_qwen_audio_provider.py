@@ -2,6 +2,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 
 import httpx
 
@@ -221,8 +222,7 @@ def test_debug_payload_removes_audio_without_changing_request():
     ].endswith("SECRET_AUDIO")
 
 
-def test_log_request_payload_outputs_sanitized_json(monkeypatch):
-    messages = []
+def test_log_request_payload_outputs_sanitized_json(monkeypatch, caplog):
     request_body = {
         "model": "qwen-audio-3.0-asr-flash",
         "input": {
@@ -241,16 +241,13 @@ def test_log_request_payload_outputs_sanitized_json(monkeypatch):
         "parameters": {"format": "wav"},
     }
     monkeypatch.setattr(qwen_audio, "should_log_request_payload", lambda: True)
-    monkeypatch.setattr(
-        qwen_audio.console,
-        "print",
-        lambda message, **kwargs: messages.append(str(message)),
-    )
+    caplog.set_level(logging.DEBUG, logger="capswriter.transcribe.qwen_audio.http")
 
     qwen_audio._log_request_payload(request_body)
 
+    messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 1
-    assert "request-payload; audio omitted" in messages[0]
+    assert "request payload (audio omitted)" in messages[0]
     assert '"type": "input_audio"' in messages[0]
     assert '"input_audio":' not in messages[0]
     assert "SECRET_AUDIO" not in messages[0]
@@ -329,13 +326,8 @@ def test_resolve_vocabulary_merges_live_lexicon_and_explicit_overrides(monkeypat
     assert any("上限为 15" in issue for issue in issues)
 
 
-def test_vocabulary_warning_is_short_and_does_not_echo_user_terms(monkeypatch):
-    messages = []
-    monkeypatch.setattr(
-        qwen_audio.console,
-        "print",
-        lambda message, **kwargs: messages.append(str(message)),
-    )
+def test_vocabulary_warning_is_short_and_does_not_echo_user_terms(monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="capswriter.transcribe.qwen_audio.http")
     qwen_audio._LAST_VOCABULARY_WARNING = None
 
     qwen_audio._report_vocabulary_issues(
@@ -346,8 +338,9 @@ def test_vocabulary_warning_is_short_and_does_not_echo_user_terms(monkeypatch):
         69,
     )
 
+    messages = [record.getMessage() for record in caplog.records]
     assert messages == [
-        "Qwen Audio 3.0 热词已处理：发送 69 条；去重 1 条，长度超限 1 条。"
+        "Qwen Audio 3.0 热词已处理 vocabulary_count=69 summary=去重 1 条，长度超限 1 条"
     ]
     assert "Ubuntu" not in messages[0]
     assert "private-term" not in messages[0]

@@ -1,12 +1,12 @@
 """Qwen Audio Legacy provider settings and request construction."""
 
+import logging
 import os
 from collections.abc import Mapping
 from typing import Any, Dict, List
 
 import httpx
 
-from src.infra.cosmic import console
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_prompt as ps_get_prompt,
@@ -15,6 +15,7 @@ from src.provider.provider_settings import (
 
 
 _STREAM_WARNED: bool = False
+_LOGGER = logging.getLogger("capswriter.transcribe.qwen_audio_legacy.settings")
 
 
 def clean_str(value: str | None) -> str | None:
@@ -439,14 +440,10 @@ def build_request_body(
     global _STREAM_WARNED
     if get_incremental_results_enabled():
         if not _STREAM_WARNED:
-            try:
-                console.print(
-                    "qwen-audio-legacy incremental results are not supported "
-                    "for file upload; falling back to final-only results",
-                    style="bright_yellow",
-                )
-            except Exception:
-                pass
+            _LOGGER.warning(
+                "qwen-audio-legacy file upload does not support incremental results; "
+                "falling back to final-only results"
+            )
             _STREAM_WARNED = True
         body["stream"] = False
     return body

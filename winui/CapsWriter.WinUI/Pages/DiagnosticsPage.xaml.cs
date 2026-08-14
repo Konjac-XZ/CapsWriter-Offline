@@ -141,7 +141,7 @@ public sealed partial class DiagnosticsPage : Page
             _currentGuiLogLevel = confirmed;
             SelectLogLevel(GuiLogLevelComboBox, confirmed);
             ShowStatus(
-                $"输出到 GUI 的日志等级已切换为 {confirmed}。",
+                $"输出到 GUI 的日志等级已切换为 {confirmed}",
                 InfoBarSeverity.Success);
         }
         catch (Exception exception)
@@ -180,7 +180,7 @@ public sealed partial class DiagnosticsPage : Page
             _currentFileLogLevel = confirmed;
             SelectLogLevel(FileLogLevelComboBox, confirmed);
             ShowStatus(
-                $"输出到文件的日志等级已切换为 {confirmed}。",
+                $"输出到文件的日志等级已切换为 {confirmed}",
                 InfoBarSeverity.Success);
         }
         catch (Exception exception)
@@ -238,7 +238,7 @@ public sealed partial class DiagnosticsPage : Page
         string? root = RepositoryLocator.FindRoot();
         if (root is null)
         {
-            ShowStatus("找不到仓库根目录，无法使用 VS Code 打开。", InfoBarSeverity.Error);
+            ShowStatus("找不到仓库根目录，无法使用 VS Code 打开", InfoBarSeverity.Error);
             return;
         }
         LaunchExternalTool("Code.exe", root, root, "VS Code");
@@ -249,7 +249,7 @@ public sealed partial class DiagnosticsPage : Page
         string? root = RepositoryLocator.FindRoot();
         if (root is null)
         {
-            ShowStatus("找不到仓库根目录，无法定位 polish.yaml。", InfoBarSeverity.Error);
+            ShowStatus("找不到仓库根目录，无法定位 polish.yaml", InfoBarSeverity.Error);
             return;
         }
 
@@ -267,7 +267,7 @@ public sealed partial class DiagnosticsPage : Page
         string? sessionDirectory = _client.CurrentCoreSessionDirectory;
         if (sessionDirectory is null)
         {
-            ShowStatus("当前 core 日志 session 未知。", InfoBarSeverity.Error);
+            ShowStatus("当前 core 日志 session 未知", InfoBarSeverity.Error);
             return;
         }
         OpenHighestSegment(sessionDirectory, "log");
@@ -277,7 +277,7 @@ public sealed partial class DiagnosticsPage : Page
     {
         if (WinUiDiagnostics.Session is not { } session)
         {
-            ShowStatus("当前 WinUI 日志 session 未知。", InfoBarSeverity.Error);
+            ShowStatus("当前 WinUI 日志 session 未知", InfoBarSeverity.Error);
             return;
         }
         OpenHighestSegment(session.SessionDirectory, "log");
@@ -292,7 +292,7 @@ public sealed partial class DiagnosticsPage : Page
             : null;
         if (segment is null)
         {
-            ShowStatus($"当前 session 中找不到 {extension} 日志。", InfoBarSeverity.Error);
+            ShowStatus($"当前 session 中找不到 {extension} 日志", InfoBarSeverity.Error);
             return;
         }
         LaunchExternalTool("notepad++.exe", segment, sessionDirectory, "Notepad++");
@@ -337,7 +337,7 @@ public sealed partial class DiagnosticsPage : Page
             };
             startInfo.ArgumentList.Add(target);
             Process.Start(startInfo);
-            ShowStatus($"已交给 {displayName} 打开。", InfoBarSeverity.Success);
+            ShowStatus($"已交给 {displayName} 打开", InfoBarSeverity.Success);
         }
         catch (Exception exception)
         {

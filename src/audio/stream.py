@@ -1,4 +1,5 @@
 import sys
+import logging
 import threading
 import time
 from contextlib import contextmanager
@@ -9,11 +10,12 @@ import sounddevice as sd
 
 from src.audio.level_publisher import update_latest_level
 from src.infra.async_submission import submit_coroutine_threadsafe
-from src.infra.cosmic import Cosmic, console
+from src.infra.cosmic import Cosmic
 from src.infra.config import config as Config
 
 _DEBUG_SLOW_MS = 250.0
 _debug_stream_ops = 0
+_LOGGER = logging.getLogger("capswriter.audio.stream")
 
 
 def _debug_enabled(force: bool = False) -> bool:
@@ -23,10 +25,7 @@ def _debug_enabled(force: bool = False) -> bool:
 def _debug_log(message: str, *, force: bool = False) -> None:
     if not _debug_enabled(force):
         return
-    try:
-        console.print(f"[timing][stream] {message}", style="dim")
-    except Exception:
-        pass
+    _LOGGER.debug("[timing][stream] %s", message)
 
 
 @contextmanager
@@ -99,7 +98,6 @@ def stream_reopen(*, start: bool = False) -> None:
     total_start = time.perf_counter()
     if not threading.main_thread().is_alive():
         return
-    console.print("\n正在聆听……", style="green")
 
     try:
         with _timed_step("reopen:fast_stream_replace"):
@@ -112,7 +110,7 @@ def stream_reopen(*, start: bool = False) -> None:
             f"reopen:fast_path_failed {type(exc).__name__}: {exc}",
             force=True,
         )
-        console.print("音频流重开失败，正在刷新音频设备……", style="bright_yellow")
+        _LOGGER.warning("音频流重开失败，正在刷新音频设备")
         with _timed_step("reopen:fallback_stream_close"):
             stream_close()
         _reload_portaudio()
@@ -144,20 +142,15 @@ def stream_open():
                 and isinstance(device_name, str)
                 and "usb" not in device_name.lower()
             ):
-                console.print(
-                    "警告：检测到的麦克风设备名称不包含 'USB'。",
-                    style="orange",
-                )
+                _LOGGER.warning("检测到的麦克风设备名称不包含 'USB'")
                 Cosmic.usb_warning_shown = True
         except Exception:
             # Be conservative: don't crash on unexpected device name types
             pass
     except UnicodeDecodeError:
-        console.print(
-            "由于编码问题，暂时无法获得麦克风设备名字", end="\n\n", style="bright_red"
-        )
+        _LOGGER.error("由于编码问题，暂时无法获得麦克风设备名字")
     except sd.PortAudioError:
-        console.print("没有找到麦克风设备", end="\n\n", style="bright_red")
+        _LOGGER.error("没有找到麦克风设备")
         input("按回车键退出")
         sys.exit()
 

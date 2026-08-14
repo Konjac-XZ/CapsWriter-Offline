@@ -1322,13 +1322,6 @@ async def polish_text(
 
     # Log once whether the feature is on or off
     if not _feature_state_logged:
-        enabled = is_llm_polish_enabled()
-        if not enabled:
-            pass
-            # console.print(
-            #     "[LLM 润色] 配置中 enabled=false，润色功能已跳过。",
-            #     style="dim",
-            # )
         _feature_state_logged = True
 
     if not should_polish_text(text):
@@ -1362,10 +1355,6 @@ async def polish_text(
 
     if not context.base_url or not context.api_key or not context.model:
         if not _missing_config_warned:
-            # console.print(
-            #     f"[LLM 润色] 配置不完整，跳过润色。缺少：{', '.join(missing)}",
-            #     style="yellow",
-            # )
             _missing_config_warned = True
         return text
 
@@ -1432,13 +1421,6 @@ async def polish_text(
         ),
         source_text=text,
     )
-    # console.print(
-    #     (
-    #         f"[LLM 润色] 发送润色请求"
-    #         f"  输入长度={len(text)}  {'额外上下文已启用' if has_extra_context else '无额外上下文'}"
-    #     ),
-    #     style="dim",
-    # )
 
     try:
         _t_http = time.monotonic()
@@ -1487,10 +1469,6 @@ async def polish_text(
             )
         polished = result.text
         _http_elapsed = time.monotonic() - _t_http
-        # console.print(
-        #     f"[LLM 润色] 响应状态：{status_code}  耗时={_http_elapsed:.2f}s",
-        #     style="dim",
-        # )
         if isinstance(polished, str) and polished.strip():
             polished_text = polished.strip()
             if is_smart_quotes_enabled():
@@ -1499,17 +1477,8 @@ async def polish_text(
             # pre-TSF-composition textbox snapshot. Capturing context after TSF
             # inserts the current ASR text can remove the entire polished result
             # and leave only newly added punctuation.
-            # console.print(
-            #     f"[LLM 润色] 润色完成，HTTP 耗时={_http_elapsed:.2f}s  输入长度={len(text)}  输出长度={len(polished.strip())}",
-            #     style="dim",
-            # )
             return polished_text
 
-        # console.print(
-        #     "[LLM 润色] 润色响应未提取到文本",
-        #     style="yellow",
-        # )
         return text
     except Exception:
-        # console.print(f"[LLM 润色] 润色异常：{type(exc).__name__}: {exc}", style="yellow")
         return text

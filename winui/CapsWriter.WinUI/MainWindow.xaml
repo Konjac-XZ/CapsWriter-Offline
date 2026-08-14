@@ -42,14 +42,10 @@
             IsPaneToggleButtonVisible="True"
             IsSettingsVisible="False"
             IsTitleBarAutoPaddingEnabled="False"
-            KeyboardAcceleratorPlacementMode="Hidden"
             Loaded="NavView_Loaded"
             OpenPaneLength="240"
             PaneDisplayMode="Left"
             SelectionChanged="NavView_SelectionChanged">
-            <NavigationView.KeyboardAccelerators>
-                <KeyboardAccelerator Key="Escape" Invoked="HideWindow_Invoked" />
-            </NavigationView.KeyboardAccelerators>
             <NavigationView.MenuItems>
                 <NavigationViewItem
                     Content="首页"

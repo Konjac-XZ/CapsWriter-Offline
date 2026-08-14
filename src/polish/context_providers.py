@@ -3,8 +3,7 @@ import logging
 from dataclasses import dataclass
 from typing import Protocol
 
-from src.infra.cosmic import console
-from src.infra.runtime_logging import trace
+from src.infra.runtime_logging import log_event, trace
 from src.tsf_ipc import get_tsf_speech_tip_bridge
 
 from .textbox_context import (
@@ -117,14 +116,30 @@ class ContextProviderRegistry:
                         provider.name.casefold(),
                         provider.name,
                     )
-                    console.print(
+                    log_event(
+                        _LOGGER,
+                        "INFO",
+                        "context.capture_succeeded",
                         f"上下文已获取（{provider_label}）",
-                        style="#888888",
+                        provider=provider.name,
+                        source=captured.source,
                     )
                 else:
-                    console.print("上下文已获取，为空，跳过", style="#888888")
+                    log_event(
+                        _LOGGER,
+                        "INFO",
+                        "context.capture_empty",
+                        "上下文已获取，为空，跳过",
+                        provider=provider.name,
+                        source=captured.source,
+                    )
                 return captured
-        console.print("上下文获取失败，跳过", style="#888888")
+        log_event(
+            _LOGGER,
+            "INFO",
+            "context.capture_failed",
+            "上下文获取失败，跳过",
+        )
         return None
 
 

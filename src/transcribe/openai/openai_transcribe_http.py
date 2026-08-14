@@ -23,7 +23,6 @@ from src.infra.response_parse import (
     extract_json_from_labeled_line,
 )
 
-from src.infra.cosmic import console
 from src.infra.runtime_logging import log_exception
 from src.provider.provider_settings import (
     get_str as ps_get_str,
@@ -200,16 +199,15 @@ def build_headers() -> dict:
 
 
 def _log_persistent_established():
-    console.print("持久连接已建立")
+    _LOGGER.debug("OpenAI 持久连接已建立")
 
 
 def _log_incremental_results_status():
-    status = "开" if is_incremental_results_enabled() else "关"
-    console.print(f"增量转录结果：{status}")
+    _LOGGER.debug("OpenAI 增量转录结果 enabled=%s", is_incremental_results_enabled())
 
 
 def _log_persistent_closed(reason: str):
-    console.print("持久连接已关闭")
+    _LOGGER.debug("OpenAI 持久连接已关闭 reason=%s", reason)
 
 
 def _next_request_id() -> str:
@@ -256,7 +254,7 @@ def _log_request_event(
         parts.append(f"endpoint={endpoint_path}")
     if detail:
         parts.append(f"detail={detail}")
-    console.print(" ".join(parts), style="bright_black")
+    _LOGGER.debug("%s", " ".join(parts))
 
 
 async def close_http_client(reason: str = "manual"):
@@ -296,7 +294,7 @@ async def get_http_client() -> httpx.AsyncClient:
         _HTTP_CLIENT = client
         _log_persistent_established()
     else:
-        console.print("当前端点已禁用持久连接复用", style="bright_yellow")
+        _LOGGER.debug("当前 OpenAI 端点已禁用持久连接复用")
     _log_incremental_results_status()
     return client
 
@@ -729,11 +727,6 @@ async def transcribe_with_retries(
                 status=last_failure.http_status,
                 elapsed_ms=(t_complete - t_submit) * 1000 if t_submit else None,
                 detail=exc.__class__.__name__,
-            )
-            console.print(
-                f"OpenAI 转录失败（第 {attempt + 1}/{attempts} 次，"
-                f"{last_failure.code.value}，事件 {last_failure.event_id}）",
-                style="bright_yellow",
             )
             try:
                 await close_http_client(reason=f"error:{exc.__class__.__name__}")

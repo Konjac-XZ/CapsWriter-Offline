@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import logging
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -351,14 +352,12 @@ def test_context_capture_timeout_does_not_delay_stream_start(monkeypatch):
 
 def test_debug_config_keeps_context_and_hotwords_but_omits_secrets_and_audio(
     monkeypatch,
+    caplog,
 ):
     _configure_streaming(monkeypatch)
     monkeypatch.setattr(streaming, "get_api_key", lambda: "sk-never-log-this")
     monkeypatch.setattr(streaming, "should_log_request_payload", lambda: True)
-    logged = []
-    monkeypatch.setattr(
-        streaming.console, "print", lambda *args, **kwargs: logged.append(args[0])
-    )
+    caplog.set_level(logging.DEBUG, logger="capswriter.transcribe.qwen_audio.streaming")
 
     async def fake_capture(self):
         return SimpleNamespace(asr_history=["QEMU context"])
@@ -391,8 +390,8 @@ def test_debug_config_keeps_context_and_hotwords_but_omits_secrets_and_audio(
 
     asyncio.run(run_case())
 
-    payload_text = "\n".join(logged)
-    payload = json.loads(payload_text.split("\n", 1)[1])
+    payload_text = "\n".join(record.getMessage() for record in caplog.records)
+    payload = json.loads(payload_text.split(": ", 1)[1])
     assert payload["input"]["context"][0]["content"][0]["text"] == "QEMU context"
     assert payload["parameters"]["vocabulary"] == {"QEMU": 4}
     assert "sk-never-log-this" not in payload_text

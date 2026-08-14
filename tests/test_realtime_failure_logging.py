@@ -26,7 +26,7 @@ def test_realtime_failure_log_includes_transport_diagnostics() -> None:
 
 def test_realtime_failure_log_handles_missing_metadata() -> None:
     assert _format_realtime_failure(204, None) == (
-        "实时转写返回为空，回退到录完上传。"
+        "实时转写返回为空，回退到录完上传"
         " status=204 error=None reconnect_attempted=False"
         " audio_bytes_sent=0 events=None"
     )

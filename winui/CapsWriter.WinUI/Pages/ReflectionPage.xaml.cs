@@ -89,7 +89,7 @@ public sealed partial class ReflectionPage : Page
         {
             XamlRoot = XamlRoot,
             Title = "清空全部学习数据？",
-            Content = "这会删除修正队列、已学习偏好和反思运行记录；最近上屏内容、每日统计和任务约束不会受影响。",
+            Content = "这会删除修正队列、已学习偏好和反思运行记录；最近上屏内容、每日统计和任务约束不会受影响",
             PrimaryButtonText = "清空",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Close,

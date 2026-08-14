@@ -40,7 +40,7 @@ public sealed class LatestAudioPlayer : IDisposable
         string? path = await client.GetLatestWavPathAsync(cancellationToken);
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
-            throw new FileNotFoundException("没有可播放的最近录音 WAV。");
+            throw new FileNotFoundException("没有可播放的最近录音 WAV");
         }
 
         string snapshotPath = Path.Combine(

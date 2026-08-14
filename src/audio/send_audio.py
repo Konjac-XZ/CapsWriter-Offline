@@ -20,7 +20,7 @@ from src.provider.domain import (
     TranscriptionTiming,
 )
 from src.provider.provider_settings import use_resolved_model
-from src.infra.cosmic import Cosmic, console
+from src.infra.cosmic import Cosmic
 from src.audio.create_file import create_file
 from src.audio.finish_file import finish_file
 from src.audio.retry_cache import (
@@ -81,7 +81,7 @@ def _realtime_debug_enabled() -> bool:
 def _realtime_debug_log(message: str) -> None:
     if not _realtime_debug_enabled():
         return
-    console.print(f"[timing][realtime-send] {message}", style="bright_black")
+    logger.debug("[timing][realtime-send] %s", message)
 
 
 def _format_realtime_failure(
@@ -90,7 +90,7 @@ def _format_realtime_failure(
 ) -> str:
     info = transport_info or {}
     return (
-        "实时转写返回为空，回退到录完上传。"
+        "实时转写返回为空，回退到录完上传"
         f" status={status_code}"
         f" error={info.get('error')!r}"
         f" reconnect_attempted={bool(info.get('reconnect_attempted'))}"
@@ -352,9 +352,18 @@ async def _submit_payload(
         upload_s = result.timing.completed_at - submitted
         total_s = result.timing.completed_at - record_stop
         http2_flag = result.transport.get("http2")
-        console.print(
-            f"[debug] 阶段: 队列等待 {queue_delay_ms:.0f}ms | 编码 {encode_ms:.0f}ms | 准备发送 {pre_submit_ms:.0f}ms | 上传+服务 {upload_s:.2f}s | 自抬键总计 {total_s:.2f}s | 大小 {len(payload_bytes) / 1024:.1f}KB @ {payload_sr}Hz/{payload_ch}ch [{payload_mime}] | http2={http2_flag}",
-            style="dim",
+        logger.debug(
+            "transcription timing queue_ms=%.0f encode_ms=%.0f pre_submit_ms=%.0f upload_s=%.2f total_s=%.2f size_kb=%.1f sample_rate=%s channels=%s mime=%s http2=%s",
+            queue_delay_ms,
+            encode_ms,
+            pre_submit_ms,
+            upload_s,
+            total_s,
+            len(payload_bytes) / 1024,
+            payload_sr,
+            payload_ch,
+            payload_mime,
+            http2_flag,
         )
 
     model_meta = dict(result.model)
@@ -441,9 +450,8 @@ def _create_streaming_session(
         )
 
         if should_show_realtime_logs():
-            console.print(
-                f"启用实时转写链路：provider={provider.name()} task_id={task_id}",
-                style="bright_black",
+            logger.debug(
+                "启用实时转写链路 provider=%s task_id=%s", provider.name(), task_id
             )
     except Exception:
         pass
@@ -498,8 +506,13 @@ async def _gather_audio_once(
                     await streaming_session.start()
             except Exception as exc:
                 streaming_session = None
-                console.print(
-                    f"实时转写启动失败，回退到录完上传：{exc}", style="bright_yellow"
+                log_exception(
+                    logger,
+                    "WARNING",
+                    "transcription.streaming_start_failed",
+                    "实时转写启动失败，回退到录完上传",
+                    exc,
+                    task_id=task_id,
                 )
         elif ttype == "data":
             if task["time"] - time_start < Config.threshold:
@@ -531,16 +544,21 @@ async def _gather_audio_once(
                         if should_show_realtime_logs() and (
                             streamed_chunks == 1 or streamed_chunks % 20 == 0
                         ):
-                            console.print(
-                                f"实时转写已发送音频块：chunks={streamed_chunks} duration={duration:.2f}s",
-                                style="bright_black",
+                            logger.debug(
+                                "实时转写已发送音频块 chunks=%s duration_s=%.2f",
+                                streamed_chunks,
+                                duration,
                             )
                     except Exception:
                         pass
                 except Exception as exc:
-                    console.print(
-                        f"实时转写发送失败，回退到录完上传：{exc}",
-                        style="bright_yellow",
+                    log_exception(
+                        logger,
+                        "WARNING",
+                        "transcription.streaming_send_failed",
+                        "实时转写发送失败，回退到录完上传",
+                        exc,
+                        task_id=task_id,
                     )
                     try:
                         await streaming_session.cancel()
@@ -646,8 +664,7 @@ async def send_audio():
             message_queued = True
             return
 
-        # Log identifiers
-        console.print(f"录音时长：{duration:.2f}s")
+        logger.debug("录音已结束 duration_s=%.2f task_id=%s", duration, task_id)
         wav_cache_task = asyncio.create_task(
             _cache_recording_in_worker(
                 audio_concat=audio_concat,
@@ -826,7 +843,7 @@ async def retry_latest_audio() -> None:
     await machine.begin()
     latest_path = get_latest_audio_path()
     if latest_path is None:
-        console.print("没有可重试的最近录音。", style="bright_yellow")
+        logger.warning("没有可重试的最近录音")
         return
 
     try:
@@ -836,12 +853,12 @@ async def retry_latest_audio() -> None:
         Cosmic.transcribe_busy = True
         payload_bytes = latest_path.read_bytes()
         if not payload_bytes:
-            console.print("最近录音缓存为空，无法重试。", style="bright_yellow")
+            logger.warning("最近录音缓存为空，无法重试")
             return
 
         now = time.time()
         payload_mime = mime_for_path(latest_path)
-        console.print(f"重试最近请求：{latest_path.name}")
+        logger.info("重试最近请求 path=%s task_id=%s", latest_path.name, task_id)
         await _submit_payload(
             payload_buf=io.BytesIO(payload_bytes),
             payload_mime=payload_mime,
