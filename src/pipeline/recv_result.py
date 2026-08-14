@@ -29,6 +29,7 @@ from src.transcribe.events import (
 )
 from src.tsf_ipc import get_tsf_speech_tip_bridge
 from src.tsf_ipc.protocol import CompositionStyle
+from src.tsf_ipc.revision_coalescer import LatestTextRevisionCoalescer
 
 logger = logging.getLogger("capswriter.pipeline.recv_result")
 
@@ -133,10 +134,62 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     polish_requested = should_polish_text(text)
     polish_succeeded = False
     if polish_requested:
+        # The final ASR event can contain a suffix that was not present in the
+        # last streaming revision. Keep the complete ASR hypothesis visible
+        # until the first cumulative polish revision replaces it.
+        await tsf_bridge.begin_or_revise(
+            event.task_id,
+            text,
+            CompositionStyle.TRANSCRIPTION,
+        )
+
+        async def apply_polished_text(revised_text: str) -> None:
+            # Ownership can change while a preceding revision waits for its
+            # ACK, for example when a host processor defers to final paste.
+            if not tsf_bridge.owns_task(event.task_id):
+                return
+            await tsf_bridge.begin_or_revise(
+                event.task_id,
+                revised_text,
+                CompositionStyle.POLISHING,
+            )
+
+        revision_stream = LatestTextRevisionCoalescer(
+            apply_polished_text,
+            label=event.task_id,
+        )
+        first_polished_revision = True
+
+        async def on_polished_text(revised_text: str) -> None:
+            nonlocal first_polished_revision
+            revision_stream.submit(revised_text)
+            if first_polished_revision:
+                first_polished_revision = False
+                # Give the dispatch worker a chance to capture the first
+                # revision before a buffered provider emits the remainder.
+                await asyncio.sleep(0)
+
+        polish_task = asyncio.create_task(
+            polish_text(
+                text,
+                on_text=on_polished_text,
+                prepared_context=event.polish_prefetch_task,
+            ),
+            name=f"polish:{event.task_id}",
+        )
+        Cosmic.active_polish_task = polish_task
         try:
-            text = await polish_text(text, prepared_context=event.polish_prefetch_task)
+            text = await polish_task
+            # A final COMMIT must never overtake the latest streamed revision.
+            await revision_stream.flush()
             polish_succeeded = True
         except asyncio.CancelledError:
+            await revision_stream.cancel()
+            if Cosmic.abandon_requested or event.task_id in Cosmic.abandoned_task_ids:
+                await _cancel_composition(tsf_bridge, event.task_id)
+                Cosmic.abandoned_task_ids.discard(event.task_id)
+                Cosmic.abandon_requested = False
+                return
             raise
         except Exception as exc:
             log_exception(
@@ -148,6 +201,10 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 task_id=event.task_id,
             )
             text = raw_asr
+        finally:
+            await revision_stream.close(flush=False)
+            if Cosmic.active_polish_task is polish_task:
+                Cosmic.active_polish_task = None
     polish_elapsed = time.monotonic() - polish_started
     text = pangu.spacing_text(regex_replace(text))
     result_label = "润色结果" if polish_succeeded else "识别结果"

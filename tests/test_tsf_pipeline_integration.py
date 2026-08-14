@@ -20,6 +20,7 @@ from src.transcribe.events import (
     TranscriptionFinalEvent,
     TranscriptionRevisionEvent,
 )
+from src.tsf_ipc.protocol import CompositionStyle
 
 
 class OneEventThenStopQueue:
@@ -78,6 +79,9 @@ class FakeBridge:
 def _run_one(monkeypatch, event, bridge):
     Cosmic.queue_out = cast(Any, OneEventThenStopQueue(event))
     Cosmic.active_task_id = None
+    Cosmic.active_polish_task = None
+    Cosmic.abandon_requested = False
+    Cosmic.abandoned_task_ids.clear()
     monkeypatch.setattr(pipeline, "get_tsf_speech_tip_bridge", lambda: bridge)
     with __import__("pytest").raises(asyncio.CancelledError):
         asyncio.run(pipeline.recv_result())
@@ -252,6 +256,104 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
     assert timing["asr_elapsed_ms"] == 300.0
     assert timing["total_elapsed_ms"] >= timing["asr_elapsed_ms"]
     assert info_records[-1][2].startswith("总耗时：")
+
+
+def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
+    now = time.time()
+
+    class OrderedBridge(FakeBridge):
+        def __init__(self):
+            super().__init__()
+            self.order = []
+
+        async def begin_or_revise(self, task_id, text, style):
+            self.order.append(("revision", text, style))
+            return await super().begin_or_revise(task_id, text, style)
+
+        async def commit(self, task_id, text):
+            self.order.append(("commit", text))
+            return await super().commit(task_id, text)
+
+    bridge = OrderedBridge()
+
+    async def fake_polish(_text, *, on_text=None, **_kwargs):
+        assert on_text is not None
+        await on_text("润")
+        await on_text("润色中")
+        await on_text("润色完成")
+        return "润色完成"
+
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(
+        pipeline, "record_input_characters", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        pipeline, "record_finalized_text", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(pipeline, "regex_replace", lambda text: text)
+    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(pipeline.Config, "save_audio", False)
+    monkeypatch.setattr(pipeline.Config, "save_markdown", False)
+    monkeypatch.setattr("src.keyboard.play_music.play_completion_sound", lambda: None)
+
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task-polish-stream",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="最终 ASR 原文",
+        ),
+        bridge,
+    )
+
+    assert bridge.order[0] == (
+        "revision",
+        "最终 ASR 原文",
+        CompositionStyle.TRANSCRIPTION,
+    )
+    polishing = [
+        item
+        for item in bridge.order
+        if item[0] == "revision" and item[2] == CompositionStyle.POLISHING
+    ]
+    assert polishing == [
+        ("revision", "润", CompositionStyle.POLISHING),
+        ("revision", "润色完成", CompositionStyle.POLISHING),
+    ]
+    assert bridge.order[-1] == ("commit", "润色完成")
+    assert Cosmic.active_polish_task is None
+
+
+def test_abandon_during_polish_cancels_revision_stream_and_composition(monkeypatch):
+    now = time.time()
+    bridge = FakeBridge()
+
+    async def fake_polish(_text, *, on_text=None, **_kwargs):
+        assert on_text is not None
+        await on_text("部分润色")
+        Cosmic.abandon_requested = True
+        Cosmic.abandoned_task_ids.add("task-polish-cancel")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task-polish-cancel",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="最终 ASR 原文",
+        ),
+        bridge,
+    )
+
+    assert bridge.cancels == ["task-polish-cancel"]
+    assert bridge.commits == []
+    assert Cosmic.active_polish_task is None
+    assert Cosmic.abandon_requested is False
+    assert "task-polish-cancel" not in Cosmic.abandoned_task_ids
 
 
 def test_unconfirmed_rollback_suppresses_final_paste_and_history(monkeypatch):
