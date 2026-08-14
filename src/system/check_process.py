@@ -1,4 +1,8 @@
 import subprocess
+import logging
+
+
+_LOGGER = logging.getLogger("capswriter.system.check_process")
 
 
 def check_process(name):
@@ -16,7 +20,7 @@ def check_process(name):
             "utf-8", errors="replace"
         )
     except FileNotFoundError:
-        print("未找到命令，检查是否安装在环境中。")
+        _LOGGER.error("未找到 tasklist 命令，无法检查进程")
         return False
 
     # 清洗输出并检查进程名称是否在输出中

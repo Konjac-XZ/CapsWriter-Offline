@@ -54,18 +54,10 @@ def _safe_error_detail(exc: BaseException) -> str:
 def _emit_error(message: str, exc: BaseException | None = None) -> None:
     detail = f"{message}：{_safe_error_detail(exc)}" if exc is not None else message
     _LOGGER.error(detail)
-    try:
-        print(detail, flush=True)
-    except Exception:
-        pass
 
 
 def _emit_warning(message: str) -> None:
     _LOGGER.warning(message)
-    try:
-        print(message, flush=True)
-    except Exception:
-        pass
 
 
 def _emit_debug(message: str) -> None:

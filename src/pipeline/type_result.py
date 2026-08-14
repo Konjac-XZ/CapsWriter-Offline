@@ -1,10 +1,14 @@
 import asyncio
+import logging
 import platform
 
 import clipman
 import keyboard
 
 from src.infra.config import config as Config
+
+
+_LOGGER = logging.getLogger("capswriter.pipeline.type_result")
 
 
 async def type_result(text):
@@ -19,8 +23,8 @@ async def type_result(text):
             clipman.init()
             saved_clipboard = clipman.get()
             can_restore_clipboard = True
-        except clipman.exceptions.ClipmanBaseException as e:
-            print(e)
+        except clipman.exceptions.ClipmanBaseException:
+            _LOGGER.warning("读取剪贴板失败，继续执行上屏", exc_info=True)
 
         # 复制结果
         clipman.set(text)

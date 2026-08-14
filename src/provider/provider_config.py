@@ -4,6 +4,7 @@ Handles dynamic loading and switching between transcription providers.
 """
 
 import os
+import logging
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +20,9 @@ from src.provider.domain import (
     ProviderConfig,
     ResolvedModel,
 )
+
+
+_LOGGER = logging.getLogger("capswriter.provider.config")
 
 
 class PromptManager:
@@ -50,8 +54,8 @@ class PromptManager:
                 with open(path, "r", encoding="utf-8") as f:
                     self._data = yaml.safe_load(f) or {}
                 self._cache_mtime = mtime
-        except Exception as e:  # pragma: no cover
-            print(f"Error loading prompts from {path}: {e}")
+        except Exception:  # pragma: no cover
+            _LOGGER.error("加载 prompts 失败: %s", path, exc_info=True)
             self._data = {}
             self._cache_mtime = None
 
@@ -123,8 +127,8 @@ class PromptManager:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
-        except Exception as e:
-            print(f"Error loading prompts from {path}: {e}")
+        except Exception:
+            _LOGGER.error("加载 prompts 失败: %s", path, exc_info=True)
             return False
 
         presets = data.setdefault("presets", {})
@@ -154,8 +158,8 @@ class PromptManager:
             except Exception:
                 self._cache_mtime = None
             return True
-        except Exception as e:
-            print(f"Error writing prompts to {path}: {e}")
+        except Exception:
+            _LOGGER.error("写入 prompts 失败: %s", path, exc_info=True)
             return False
 
 
@@ -209,8 +213,8 @@ class ProviderManager:
                 if provider.enabled:
                     enabled_providers.append((provider_id, yaml_file.stat().st_mtime))
 
-            except Exception as e:
-                print(f"Error loading provider config {yaml_file}: {e}")
+            except Exception:
+                _LOGGER.error("加载 provider 配置失败: %s", yaml_file, exc_info=True)
 
         enabled_providers.sort(key=lambda item: item[1], reverse=True)
         self._load_state()
@@ -326,8 +330,10 @@ class ProviderManager:
                 )
             for key, value in (data.get("model_modes") or {}).items():
                 self._mode_preferences[str(key)] = InputMode(str(value))
-        except Exception as exc:
-            print(f"Error loading transcription state {self.state_path}: {exc}")
+        except Exception:
+            _LOGGER.error(
+                "加载 transcription state 失败: %s", self.state_path, exc_info=True
+            )
 
     def _legacy_or_first_model(
         self, enabled_providers: list[tuple[str, float]]
@@ -469,8 +475,10 @@ class ProviderManager:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             self._atomic_dump(self.state_path, data)
             return True
-        except Exception as exc:
-            print(f"Error saving transcription state {self.state_path}: {exc}")
+        except Exception:
+            _LOGGER.error(
+                "保存 transcription state 失败: %s", self.state_path, exc_info=True
+            )
             return False
 
     @staticmethod
@@ -637,8 +645,8 @@ class ProviderManager:
 
                 return True
 
-            except Exception as e:
-                print(f"Error updating provider prompt {yaml_file}: {e}")
+            except Exception:
+                _LOGGER.error("更新 provider prompt 失败: %s", yaml_file, exc_info=True)
                 return False
 
         return False
@@ -683,8 +691,10 @@ class ProviderManager:
 
                 return True
 
-            except Exception as e:
-                print(f"Error updating provider setting {yaml_file}: {e}")
+            except Exception:
+                _LOGGER.error(
+                    "更新 provider setting 失败: %s", yaml_file, exc_info=True
+                )
                 return False
 
         return False

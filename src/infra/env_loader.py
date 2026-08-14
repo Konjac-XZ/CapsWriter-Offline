@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import os
+import logging
 import re
 import sys
 from pathlib import Path
+
+
+_LOGGER = logging.getLogger("capswriter.bootstrap.env_loader")
 
 
 def _get_root_dir() -> Path:
@@ -72,7 +76,7 @@ def load_dotenv_files() -> dict[str, str]:
         str(p) for p in (root / ".env", root / ".env.local") if p.exists()
     ]
     if not found_files:
-        print("[env_loader] 未找到 .env / .env.local 文件，环境变量未从文件加载。")
+        _LOGGER.debug("未找到 .env / .env.local 文件，环境变量未从文件加载")
         return {}
 
     if _load_with_python_dotenv(root):
@@ -124,15 +128,11 @@ def _log_provider_keys(
     cred_keys = [k for k in (f"{prefix}_BASE_URL", f"{prefix}_API_KEY") if k in loaded]
     if cred_keys:
         # Mask the API key value
-        def _mask(k: str) -> str:
-            v = loaded[k]
-            if k.endswith("_API_KEY") and len(v) > 6:
-                return v[:4] + "****" + v[-2:]
-            return v
-
-        pairs = ", ".join(f"{k}={_mask(k)}" for k in cred_keys)
-        print(f"[env_loader] {label}凭据：{pairs}（其他配置见 {config_path}）")
+        _LOGGER.debug("%s 凭据已加载（其他配置见 %s）", label, config_path)
     else:
-        print(
-            f"[env_loader] 未检测到 {prefix}_BASE_URL / {prefix}_API_KEY（{label}功能不可用）。"
+        _LOGGER.debug(
+            "未检测到 %s_BASE_URL / %s_API_KEY（%s功能不可用）",
+            prefix,
+            prefix,
+            label,
         )

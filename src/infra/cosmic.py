@@ -1,20 +1,48 @@
 from asyncio import AbstractEventLoop, Queue, Task
+import logging
 from typing import Any, Union
 
 import sounddevice as sd
 import websockets
 from rich.console import Console
+from rich.text import Text
 from rich.theme import Theme
 
 my_theme = Theme({"markdown.code": "cyan", "markdown.item.number": "yellow"})
 
 
 class TerminalConsole(Console):
-    """Render Rich output only for an actual interactive terminal."""
+    """Render in a terminal, or emit a structured record for the GUI backend."""
+
+    @staticmethod
+    def _level_for_style(style: object) -> int:
+        style_text = str(style or "").lower()
+        if "red" in style_text:
+            return logging.ERROR
+        if any(token in style_text for token in ("yellow", "orange")):
+            return logging.WARNING
+        if any(token in style_text for token in ("dim", "black")):
+            return logging.DEBUG
+        return logging.INFO
+
+    @staticmethod
+    def _plain_text(objects: tuple[Any, ...]) -> str:
+        try:
+            return Text.assemble(*objects).plain.strip()
+        except Exception:
+            return " ".join(str(item) for item in objects).strip()
 
     def print(self, *objects: Any, **kwargs: Any) -> None:
         if self.is_terminal:
             super().print(*objects, **kwargs)
+            return
+        message = self._plain_text(objects)
+        if message:
+            logging.getLogger("capswriter.runtime").log(
+                self._level_for_style(kwargs.get("style")),
+                message,
+                extra={"diagnostic_event": "runtime.console_message"},
+            )
 
     def line(self, count: int = 1) -> None:
         if self.is_terminal:

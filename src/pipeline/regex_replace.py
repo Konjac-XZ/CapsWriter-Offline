@@ -1,6 +1,7 @@
 """读取 config/regex.yaml 中的正则替换规则，对识别文本进行批量替换。"""
 
 import re
+import logging
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ else:
     _config_dir = Path(__file__).parent.parent.parent / "config"
 
 _regex_yaml_path = _config_dir / "regex.yaml"
+_LOGGER = logging.getLogger("capswriter.pipeline.regex_replace")
 
 # ---------------------------------------------------------------------------
 # 加载并编译规则
@@ -29,14 +31,14 @@ def _load_rules() -> list[tuple[re.Pattern, str]]:
     try:
         import yaml  # PyYAML
     except ImportError:
-        print("[regex_replace] 未安装 PyYAML，跳过正则替换规则加载")
+        _LOGGER.warning("未安装 PyYAML，跳过正则替换规则加载")
         return []
 
     try:
         with _regex_yaml_path.open("r", encoding="utf-8") as f:
             data = yaml.safe_load(f)
-    except Exception as e:
-        print(f"[regex_replace] 读取 {_regex_yaml_path} 失败: {e}")
+    except Exception:
+        _LOGGER.error("读取 %s 失败", _regex_yaml_path, exc_info=True)
         return []
 
     if not data or not isinstance(data.get("rules"), list):
@@ -57,9 +59,12 @@ def _load_rules() -> list[tuple[re.Pattern, str]]:
             flags = re.IGNORECASE if ignore_case else 0
             compiled = re.compile(pattern_str, flags=flags)
             rules.append((compiled, replacement))
-        except re.error as e:
-            print(
-                f"[regex_replace] 规则 #{idx} 正则编译失败: {e}  (pattern={pattern_str!r})"
+        except re.error:
+            _LOGGER.error(
+                "规则 #%s 正则编译失败 (pattern=%r)",
+                idx,
+                pattern_str,
+                exc_info=True,
             )
 
     return rules

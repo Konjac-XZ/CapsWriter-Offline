@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import time
 import wave
@@ -10,6 +11,9 @@ import subprocess as sp
 import numpy as np
 
 from src.provider.provider_settings import get_int as ps_get_int
+
+
+_LOGGER = logging.getLogger("capswriter.transcribe.openai.audio")
 
 
 _DEFAULT_SAMPLE_RATE: dict[str, int] = {
@@ -99,9 +103,12 @@ def _get_target_sample_rate() -> int:
         resolved = int(sr) if sr else default_sr
         if os.getenv("CAPSWRITER_DEBUG_SAMPLE_RATE"):
             # Lightweight diagnostic to confirm provider-aware sample-rate selection is active
-            print(
-                f"[sr-debug] provider_type={provider_type} env={env_names} "
-                f"default={default_sr} resolved={resolved}"
+            _LOGGER.debug(
+                "sample rate resolved provider_type=%s env=%s default=%s resolved=%s",
+                provider_type,
+                env_names,
+                default_sr,
+                resolved,
             )
         return resolved
     except Exception:

@@ -129,7 +129,7 @@ colorama.init()
 if system() == "Darwin" and not sys.argv[1:]:
     getuid = getattr(os, "getuid", None)
     if callable(getuid) and getuid() != 0:
-        print("在 MacOS 上需要以管理员启动客户端才能监听键盘活动，请 sudo 启动")
+        _LOGGER.warning("在 MacOS 上需要以管理员启动客户端才能监听键盘活动，请 sudo 启动")
         input("按回车退出")
         sys.exit()
     else:

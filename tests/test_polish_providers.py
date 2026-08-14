@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -437,10 +438,11 @@ def test_openrouter_provider_falls_back_to_nonstream(
         False,
     ]
     output = capsys.readouterr().out
-    assert "[LLM 润色][OpenRouter] 流式请求失败" in output
-    assert "stream unavailable" in output
-    assert fake_secret not in output
-    assert "[REDACTED]" in output
+    assert output == ""
+    assert "[LLM 润色][OpenRouter] 流式请求失败" in caplog.text
+    assert "stream unavailable" in caplog.text
+    assert fake_secret not in caplog.text
+    assert "[REDACTED]" in caplog.text
     assert "开始非流式回退请求" in caplog.text
     assert "非流式回退请求成功" in caplog.text
     assert "request_id=" in caplog.text
@@ -498,7 +500,7 @@ def test_openrouter_provider_logs_empty_stream_fallback(
 
 def test_openrouter_provider_logs_nonstream_failure(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import src.polish.providers.openrouter as openrouter_provider
 
@@ -518,6 +520,7 @@ def test_openrouter_provider_logs_nonstream_failure(
     _FailingOpenRouter.instances = []
     monkeypatch.setattr(openrouter_provider, "OpenRouter", _FailingOpenRouter)
     monkeypatch.setattr(openrouter_provider.httpx, "AsyncClient", _FakeAsyncClient)
+    caplog.set_level(logging.ERROR, logger="capswriter.polish.openrouter")
 
     async def run_case() -> None:
         provider = OpenRouterPolishProvider(
@@ -541,7 +544,6 @@ def test_openrouter_provider_logs_nonstream_failure(
 
     asyncio.run(run_case())
 
-    output = capsys.readouterr().out
-    assert "[LLM 润色][OpenRouter] 流式请求失败" in output
-    assert "[LLM 润色][OpenRouter] 非流式回退请求失败" in output
-    assert "fallback failed" in output
+    assert "[LLM 润色][OpenRouter] 流式请求失败" in caplog.text
+    assert "[LLM 润色][OpenRouter] 非流式回退请求失败" in caplog.text
+    assert "fallback failed" in caplog.text
