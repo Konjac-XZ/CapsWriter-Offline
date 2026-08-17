@@ -17,6 +17,7 @@ from src.transcribe.openai.openai_transcribe_http import (
     is_incremental_results_enabled as _get_incremental_results_flag,
 )
 from src.transcribe.providers import make_provider
+from src.transcribe.providers import TranscriptionProvider
 
 # Import provider manager for dynamic configuration
 try:
@@ -42,6 +43,47 @@ def initialize_providers() -> None:
     """Initialize provider configurations on startup."""
     if provider_manager is not None:
         provider_manager.load_providers()
+
+
+_PREPARED_RUNTIME_KEY: tuple[str, str, str] | None = None
+_PREPARED_PROVIDER: TranscriptionProvider | None = None
+
+
+def _runtime_key(model: ResolvedModel) -> tuple[str, str, str]:
+    return (model.ref.provider_id, model.ref.model_id, model.input_mode.value)
+
+
+def prepare_provider_runtime(
+    model: ResolvedModel | None = None,
+) -> TranscriptionProvider:
+    """Prepare the active adapter locally without performing network I/O."""
+    global _PREPARED_PROVIDER, _PREPARED_RUNTIME_KEY
+    if model is None:
+        manager = provider_manager
+        if manager is None:
+            raise RuntimeError("Transcription provider catalog is unavailable")
+        model = manager.resolve_model()
+    key = _runtime_key(model)
+    if _PREPARED_PROVIDER is not None and _PREPARED_RUNTIME_KEY == key:
+        return _PREPARED_PROVIDER
+    provider = make_provider(model.adapter_type)
+    prepare = getattr(provider, "prepare_runtime", None)
+    if callable(prepare):
+        prepare(model)
+    _PREPARED_PROVIDER = provider
+    _PREPARED_RUNTIME_KEY = key
+    return provider
+
+
+async def close_provider_runtime() -> None:
+    global _PREPARED_PROVIDER, _PREPARED_RUNTIME_KEY
+    provider = _PREPARED_PROVIDER
+    _PREPARED_PROVIDER = None
+    _PREPARED_RUNTIME_KEY = None
+    if provider is not None:
+        close = getattr(provider, "close_runtime", None)
+        if callable(close):
+            await close()
 
 
 async def transcribe_audio(
@@ -71,7 +113,7 @@ async def transcribe_audio(
         if manager is None:
             raise RuntimeError("Transcription provider catalog is unavailable")
         model = manager.resolve_model()
-    provider = make_provider(model.adapter_type)
+    provider = prepare_provider_runtime(model)
     resolved_context = context or build_recognition_context(model)
     resolved_options = options or build_recognition_options(model)
     request = TranscriptionRequest(

@@ -39,6 +39,7 @@ class TranscriptionFinalEvent(TranscriptionEventBase):
     timing: TranscriptionTiming | None = None
     recording_stopped_at: float | None = None
     polish_prefetch_task: asyncio.Task[Any] | None = None
+    polish_warmup_task: asyncio.Task[Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.text.strip():

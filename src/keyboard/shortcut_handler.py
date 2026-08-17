@@ -12,7 +12,7 @@ from src.infra.cosmic import Cosmic
 from src.infra.async_submission import submit_coroutine_threadsafe
 from src.keyboard.pause_other_audio import audio_playering_app_name
 from src.audio.send_audio import send_audio
-from src.audio.stream import stream_reopen
+from src.audio.stream import stream_start, stream_stop
 from src.infra.config import config as Config
 from src.infra.gui_output import gui_event
 from src.infra.my_status import Status
@@ -196,6 +196,7 @@ def unmute_all_sessions():
 
 
 def launch_task():
+    global task, unpause_needed
     action_start = time.perf_counter()
     with _timed_step("launch:abandon_unfinished_check"):
         if _has_unfinished_nonrecording_task():
@@ -228,12 +229,6 @@ def launch_task():
                 Config.start_music_volume,
             )
 
-    if Config.only_enable_microphones_when_pressed_record_shortcut:
-        # Recreate only the input stream on the normal path. PortAudio is
-        # refreshed inside stream_reopen only when opening or starting fails.
-        with _timed_step("launch:stream_reopen"):
-            stream_reopen(start=True)
-
     # 记录开始时间
     t1 = time.time()
 
@@ -247,13 +242,57 @@ def launch_task():
             operation="shortcut.queue_begin",
         )
 
+    # Start the single queue consumer before the audio stream. If stream start
+    # fails, the following cancel message is still consumed and cannot poison
+    # the next recording.
+    with _timed_step("launch:create_send_audio_task"):
+        task = submit_coroutine_threadsafe(
+            send_audio(),
+            Cosmic.loop,
+            operation="shortcut.send_audio",
+        )
+
+    # Open the recording gate before starting a stopped stream so its first
+    # callback cannot be discarded. The begin message was submitted first and
+    # therefore stays ahead of callback data on the same asyncio loop.
+    Cosmic.on = t1
+    Cosmic.first_audio_seen = False
+
+    if Config.only_enable_microphones_when_pressed_record_shortcut:
+        try:
+            with _timed_step("launch:stream_start"):
+                reused = stream_start()
+            _debug_log(f"launch:stream_reused={str(reused).lower()}")
+            log_event(
+                _LOGGER,
+                "DEBUG",
+                "recording.stream_started",
+                "录音流已启动",
+                stream_reused=reused,
+                key_to_stream_started_ms=max(0.0, (time.time() - t1) * 1000.0),
+            )
+        except Exception as exc:
+            Cosmic.on = False
+            submit_coroutine_threadsafe(
+                Cosmic.queue_in.put(
+                    {"type": "cancel", "time": time.time(), "data": None}
+                ),
+                Cosmic.loop,
+                operation="shortcut.queue_cancel_after_stream_failure",
+            )
+            _LOGGER.error(
+                "无法启动麦克风录音流 error_type=%s",
+                type(exc).__name__,
+                exc_info=True,
+            )
+            return
+
     # 录音时静音其他音频播放
     if Config.mute_other_audio:
         with _timed_step("launch:mute_all_sessions"):
             mute_all_sessions()
 
     # 录音时暂停其他音频播放 且 有音频正在播放
-    global unpause_needed
     if Config.pause_other_audio and not unpause_needed:
         with _timed_step("launch:audio_playering_app_name"):
             process_name = audio_playering_app_name()
@@ -261,9 +300,6 @@ def launch_task():
             with _timed_step("launch:keyboard_play_pause"):
                 keyboard.send("play/pause")
             unpause_needed = True
-
-    # 通知录音线程可以向队列放数据了
-    Cosmic.on = t1
 
     # 打印动画：正在录音
     with _timed_step("launch:status_start"):
@@ -278,14 +314,6 @@ def launch_task():
         started_at=t1,
     )
 
-    # 启动识别任务
-    global task
-    with _timed_step("launch:create_send_audio_task"):
-        task = submit_coroutine_threadsafe(
-            send_audio(),
-            Cosmic.loop,
-            operation="shortcut.send_audio",
-        )
     total_ms = (time.perf_counter() - action_start) * 1000.0
     _debug_log(f"launch end total={total_ms:.1f}ms", force=total_ms >= _DEBUG_SLOW_MS)
 
@@ -322,12 +350,8 @@ def cancel_task():
         )
 
     if Config.only_enable_microphones_when_pressed_record_shortcut:
-        # 结束音频流
-        if Cosmic.stream is not None:
-            with _timed_step("cancel:stream_stop"):
-                Cosmic.stream.stop()
-            with _timed_step("cancel:stream_close"):
-                Cosmic.stream.close()
+        with _timed_step("cancel:stream_stop"):
+            stream_stop()
     total_ms = (time.perf_counter() - action_start) * 1000.0
     _debug_log(f"cancel end total={total_ms:.1f}ms", force=total_ms >= _DEBUG_SLOW_MS)
 
@@ -416,12 +440,8 @@ def finish_task():
             keyboard.send("play/pause")
         unpause_needed = False
     if Config.only_enable_microphones_when_pressed_record_shortcut:
-        # 结束音频流
-        if Cosmic.stream is not None:
-            with _timed_step("finish:stream_stop"):
-                Cosmic.stream.stop()
-            with _timed_step("finish:stream_close"):
-                Cosmic.stream.close()
+        with _timed_step("finish:stream_stop"):
+            stream_stop()
     total_ms = (time.perf_counter() - action_start) * 1000.0
     _debug_log(f"finish end total={total_ms:.1f}ms", force=total_ms >= _DEBUG_SLOW_MS)
 

@@ -193,6 +193,13 @@ def test_openai_compatible_completes_hanging_stream_without_fallback(
     assert result.usage_is_final is False
     assert context.exited is True
     assert _FakeAsyncClient.instances[0].post_calls == []
+    completion_record = next(
+        record
+        for record in caplog.records
+        if getattr(record, "diagnostic_event", None)
+        == "polish.stream_high_confidence_idle"
+    )
+    assert completion_record.levelno == logging.INFO
     assert "response_closed=true" in caplog.text
     assert "usage_is_final=false" in caplog.text
 
@@ -284,6 +291,13 @@ def test_openrouter_completes_hanging_stream_closes_response_and_skips_fallback(
     assert [call["stream"] for call in _FakeOpenRouter.instances[0].chat.calls] == [
         True
     ]
+    completion_record = next(
+        record
+        for record in caplog.records
+        if getattr(record, "diagnostic_event", None)
+        == "polish.stream_high_confidence_idle"
+    )
+    assert completion_record.levelno == logging.INFO
     assert "response_closed=true" in caplog.text
 
 

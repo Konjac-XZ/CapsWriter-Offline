@@ -41,6 +41,7 @@ from src.transcribe.request_dump import (
     should_dump_request_json,
 )
 from src.transcribe.openai.model_names import is_current_transcription_model
+from src.infra.transport_warmup import TransportWarmupResult
 
 
 class TranscriptionProvider(ABC):
@@ -52,6 +53,18 @@ class TranscriptionProvider(ABC):
 
     def supports_streaming_input(self) -> bool:
         return False
+
+    async def warm_transport(self, model: ResolvedModel) -> TransportWarmupResult:
+        """Warm a reusable transport without sending audio or credentials."""
+        del model
+        return TransportWarmupResult.unsupported()
+
+    def prepare_runtime(self, model: ResolvedModel) -> None:
+        """Perform local-only imports and client construction."""
+        del model
+
+    async def close_runtime(self) -> None:
+        return None
 
     def create_streaming_session(
         self,
@@ -669,6 +682,27 @@ class OpenRouterProvider(TranscriptionProvider):
 class XiaomiProvider(TranscriptionProvider):
     def name(self) -> str:
         return "xiaomi"
+
+    def prepare_runtime(self, model: ResolvedModel) -> None:
+        from src.transcribe.xiaomi.xiaomi_transcribe_http import get_http_client
+
+        with use_resolved_model(model):
+            get_http_client()
+
+    async def close_runtime(self) -> None:
+        from src.transcribe.xiaomi.xiaomi_transcribe_http import close_http_client
+
+        await close_http_client()
+
+    async def warm_transport(self, model: ResolvedModel) -> TransportWarmupResult:
+        from src.infra.transport_warmup import warm_http_transport
+        from src.transcribe.xiaomi.xiaomi_transcribe_http import (
+            get_base_url,
+            get_http_client,
+        )
+
+        with use_resolved_model(model):
+            return await warm_http_transport(get_http_client(), get_base_url())
 
     async def _transcribe_prepared(
         self, request: TranscriptionRequest

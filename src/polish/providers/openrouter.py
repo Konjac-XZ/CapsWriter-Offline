@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 from openrouter import OpenRouter
 
-from src.infra.runtime_logging import trace
+from src.infra.runtime_logging import log_event, trace
 from src.polish.providers.base import (
     PolishCompletionRequest,
     PolishCompletionResult,
@@ -145,6 +145,11 @@ class OpenRouterPolishProvider:
         except Exception:
             pass
 
+    async def warm_transport(self):
+        from src.infra.transport_warmup import warm_http_transport
+
+        return await warm_http_transport(self._http_client, self._config.base_url)
+
     async def complete(
         self,
         request: PolishCompletionRequest,
@@ -171,7 +176,10 @@ class OpenRouterPolishProvider:
                 if read.high_confidence_idle:
                     confidence = guard.confidence
                     stream_closed = await close_async_stream(stream)
-                    _emit_debug(
+                    log_event(
+                        _LOGGER,
+                        "INFO",
+                        "polish.stream_high_confidence_idle",
                         "[LLM 润色][OpenRouter] 高置信度静默后提前完成"
                         f"（request_id={request_id}, model={request.model}, "
                         f"elapsed={time.perf_counter() - stream_started_at:.2f}s, "
@@ -183,7 +191,7 @@ class OpenRouterPolishProvider:
                         f"head_coverage={confidence.head_coverage:.4f}, "
                         f"tail_coverage={confidence.tail_coverage:.4f}, "
                         f"response_closed={str(stream_closed).lower()}, "
-                        "usage_is_final=false）"
+                        "usage_is_final=false）",
                     )
                     return PolishCompletionResult(
                         current_text,

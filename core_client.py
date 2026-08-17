@@ -92,6 +92,8 @@ from src.gui_api import (
 )
 from src.infra.gui_output import gui_event, gui_log_event
 from src.infra.task_supervisor import ServiceHealthEvent, TaskSupervisor
+from src.transcribe.api import close_provider_runtime, prepare_provider_runtime
+from src.polish.llm_polish import close_polish_http_client
 
 
 def _forward_diagnostic_record_to_gui(record: Mapping[str, object]) -> None:
@@ -345,6 +347,19 @@ async def main_mic():
 
     supervisor = TaskSupervisor(health_callback=publish_health)
 
+    # Local-only provider preparation. Network transport warm-up starts with a
+    # recording so application startup remains offline.
+    try:
+        prepare_provider_runtime()
+    except Exception as exc:
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "provider.local_prepare_failed",
+            "转录服务本地预备失败，将在首次录音时重试",
+            exc,
+        )
+
     # 打开音频流
     Cosmic.stream = stream_open()
 
@@ -443,6 +458,9 @@ async def main_mic():
                 "Core shutdown exceeded the ten second deadline",
             )
         tsf_bridge.stop()
+        stream_close()
+        await close_provider_runtime()
+        await close_polish_http_client("shutdown")
 
 
 def init_mic():

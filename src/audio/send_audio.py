@@ -38,7 +38,7 @@ from src.pipeline.transcription_state import TranscriptionTaskMachine
 # New modules for clearer separation of concerns
 from src.transcribe.openai.openai_transcribe_audio import preprocess_audio
 from src.transcribe.openai.openai_transcribe_audio import make_audio_payload
-from src.transcribe.api import transcribe_audio
+from src.transcribe.api import prepare_provider_runtime, transcribe_audio
 from src.transcribe.context_builder import (
     build_recognition_context,
     build_recognition_options,
@@ -51,8 +51,72 @@ from src.polish.llm_polish import (
     prefetch_request_context,
     should_polish_text,
 )
+from src.polish.providers import PolishProviderConfig, get_polish_provider
+from src.infra.transport_warmup import TransportWarmupResult
 
 logger = logging.getLogger("capswriter.audio.send_audio")
+
+
+def _consume_detached_task(task: asyncio.Task[Any]) -> None:
+    try:
+        task.exception()
+    except asyncio.CancelledError:
+        pass
+
+
+async def _cancel_warmup_before_request(
+    task: asyncio.Task[Any] | None,
+    *,
+    stage: str,
+) -> None:
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+        task.add_done_callback(_consume_detached_task)
+        logger.debug("Transport warm-up yielded to real request stage=%s", stage)
+        # Give cancellation one event-loop turn to release any connection-pool
+        # lease without waiting for a network timeout.
+        await asyncio.sleep(0)
+        return
+    try:
+        result = task.result()
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        logger.debug(
+            "Transport warm-up failed stage=%s error_type=%s",
+            stage,
+            type(exc).__name__,
+        )
+        return
+    if isinstance(result, TransportWarmupResult):
+        logger.debug(
+            "Transport warm-up completed stage=%s supported=%s completed=%s elapsed_ms=%.1f error_type=%s",
+            stage,
+            result.supported,
+            result.completed,
+            result.elapsed_ms,
+            result.error_type,
+        )
+
+
+async def _warm_polish_transport(
+    context_task: asyncio.Task[PolishRequestContext | None],
+) -> TransportWarmupResult:
+    context = await asyncio.shield(context_task)
+    if context is None or not context.api_key or not context.base_url:
+        return TransportWarmupResult.unsupported()
+    provider = await get_polish_provider(
+        PolishProviderConfig(
+            name=context.provider_name,
+            api_key=context.api_key,
+            base_url=context.base_url,
+            timeout_s=context.timeout_s,
+            options=context.provider_options,
+        )
+    )
+    return await provider.warm_transport()
 
 
 def _emit_status_overlay(action: str, state: str | None = None) -> None:
@@ -261,6 +325,7 @@ async def _submit_payload(
     source: str,
     cache_retry_audio: bool,
     polish_prefetch_task: asyncio.Task | None = None,
+    polish_warmup_task: asyncio.Task | None = None,
     resolved_model: ResolvedModel | None = None,
     machine: TranscriptionTaskMachine,
 ) -> bool:
@@ -326,6 +391,10 @@ async def _submit_payload(
         captured_context,
     )
 
+    await _cancel_warmup_before_request(
+        getattr(Cosmic, "active_asr_warmup_task", None),
+        stage="asr",
+    )
     t_presubmit = time.time()
     upload_buf = io.BytesIO(payload_bytes)
     result = await transcribe_audio(
@@ -391,8 +460,12 @@ async def _submit_payload(
     await machine.emit_result(
         result,
         polish_prefetch_task=context_task if context_task_attached else None,
+        polish_warmup_task=polish_warmup_task if context_task_attached else None,
         recording_stopped_at=record_stop,
     )
+    if context_task_attached:
+        Cosmic.active_context_prefetch_task = None
+        Cosmic.active_polish_warmup_task = None
     if (
         owns_context_task
         and context_task is not None
@@ -498,6 +571,21 @@ async def _gather_audio_once(
             from src.provider.provider_config import provider_manager
 
             resolved_model = provider_manager.resolve_model()
+            context_task = asyncio.create_task(
+                prefetch_request_context(),
+                name=f"request_context:{task_id}",
+            )
+            Cosmic.active_context_prefetch_task = context_task
+            Cosmic.active_polish_warmup_task = asyncio.create_task(
+                _warm_polish_transport(context_task),
+                name=f"polish_transport_warmup:{task_id}",
+            )
+            provider = prepare_provider_runtime(resolved_model)
+            if resolved_model.input_mode is InputMode.FILE_UPLOAD:
+                Cosmic.active_asr_warmup_task = asyncio.create_task(
+                    provider.warm_transport(resolved_model),
+                    name=f"asr_transport_warmup:{task_id}",
+                )
             try:
                 streaming_session = _create_streaming_session(
                     resolved_model, task_id, time_start, machine
@@ -675,10 +763,8 @@ async def send_audio():
             ),
             name=f"retry_wav:{task_id}",
         )
-        polish_prefetch_task = asyncio.create_task(
-            prefetch_request_context(),
-            name=f"polish_prefetch:{task_id}",
-        )
+        polish_prefetch_task = getattr(Cosmic, "active_context_prefetch_task", None)
+        polish_warmup_task = getattr(Cosmic, "active_polish_warmup_task", None)
 
         if streaming_session is not None:
             try:
@@ -714,11 +800,19 @@ async def send_audio():
                                 and should_polish_text(realtime_result.text)
                                 else None
                             ),
+                            polish_warmup_task=(
+                                polish_warmup_task
+                                if realtime_result.text
+                                and should_polish_text(realtime_result.text)
+                                else None
+                            ),
                         )
                     if realtime_result.text and should_polish_text(
                         realtime_result.text
                     ):
                         polish_prefetch_task = None
+                        Cosmic.active_context_prefetch_task = None
+                        Cosmic.active_polish_warmup_task = None
                     message_queued = True
                     await wav_cache_task
                     return
@@ -775,6 +869,7 @@ async def send_audio():
             source="mic",
             cache_retry_audio=False,
             polish_prefetch_task=polish_prefetch_task,
+            polish_warmup_task=polish_warmup_task,
             resolved_model=resolved_model,
             machine=machine,
         )
@@ -831,6 +926,16 @@ async def send_audio():
             Cosmic.active_task_id = None
         if getattr(Cosmic, "active_send_task", None) is asyncio.current_task():
             Cosmic.active_send_task = None
+        for attr_name in (
+            "active_context_prefetch_task",
+            "active_asr_warmup_task",
+            "active_polish_warmup_task",
+        ):
+            active = getattr(Cosmic, attr_name, None)
+            if active is not None and not active.done():
+                active.cancel()
+                active.add_done_callback(_consume_detached_task)
+            setattr(Cosmic, attr_name, None)
         if task_id in Cosmic.abandoned_task_ids and not message_queued:
             Cosmic.abandoned_task_ids.discard(task_id)
             Cosmic.abandon_requested = False

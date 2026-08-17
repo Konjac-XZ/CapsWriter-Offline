@@ -17,6 +17,7 @@ class Cosmic:
     stream: Union[None, sd.InputStream] = None
     transcribe_subtitles = False
     usb_warning_shown = False
+    first_audio_seen = False
     vision_context: dict[str, Any] = {}
     vision_context_task: Task[None] | None = None
     vision_context_last_error: str | None = None
@@ -26,5 +27,8 @@ class Cosmic:
     active_send_task: Task[Any] | None = None
     active_polish_task: Task[Any] | None = None
     active_reflection_task: Task[Any] | None = None
+    active_context_prefetch_task: Task[Any] | None = None
+    active_asr_warmup_task: Task[Any] | None = None
+    active_polish_warmup_task: Task[Any] | None = None
     reflection_worker_task: Task[Any] | None = None
     abandoned_task_ids: set[str] = set()

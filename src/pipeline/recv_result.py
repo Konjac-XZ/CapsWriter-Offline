@@ -134,6 +134,9 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     polish_requested = should_polish_text(text)
     polish_succeeded = False
     if polish_requested:
+        from src.audio.send_audio import _cancel_warmup_before_request
+
+        await _cancel_warmup_before_request(event.polish_warmup_task, stage="polish")
         # The final ASR event can contain a suffix that was not present in the
         # last streaming revision. Keep the complete ASR hypothesis visible
         # until the first cumulative polish revision replaces it.

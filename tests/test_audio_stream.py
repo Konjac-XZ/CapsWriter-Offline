@@ -10,6 +10,7 @@ class FakeStream:
     def __init__(self, *, start_error: Exception | None = None) -> None:
         self.close_calls = 0
         self.start_calls = 0
+        self.stop_calls = 0
         self._start_error = start_error
 
     def close(self) -> None:
@@ -19,6 +20,50 @@ class FakeStream:
         self.start_calls += 1
         if self._start_error is not None:
             raise self._start_error
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+
+
+def test_stream_start_reuses_prepared_stream(monkeypatch) -> None:
+    prepared = FakeStream()
+    Cosmic.stream = cast(Any, prepared)
+    reopen_calls: list[bool] = []
+    monkeypatch.setattr(
+        audio_stream,
+        "stream_reopen",
+        lambda *, start=False: reopen_calls.append(start),
+    )
+
+    assert audio_stream.stream_start() is True
+    assert prepared.start_calls == 1
+    assert reopen_calls == []
+
+
+def test_stream_start_recovers_only_after_prepared_start_failure(monkeypatch) -> None:
+    prepared = FakeStream(start_error=RuntimeError("start failed"))
+    Cosmic.stream = cast(Any, prepared)
+    reopen_calls: list[bool] = []
+    monkeypatch.setattr(
+        audio_stream,
+        "stream_reopen",
+        lambda *, start=False: reopen_calls.append(start),
+    )
+
+    assert audio_stream.stream_start() is False
+    assert prepared.start_calls == 1
+    assert reopen_calls == [True]
+
+
+def test_stream_stop_retains_prepared_stream() -> None:
+    prepared = FakeStream()
+    Cosmic.stream = cast(Any, prepared)
+
+    audio_stream.stream_stop()
+
+    assert prepared.stop_calls == 1
+    assert prepared.close_calls == 0
+    assert Cosmic.stream is prepared
 
 
 def test_stream_reopen_uses_stream_only_fast_path(monkeypatch) -> None:

@@ -9,6 +9,7 @@ import httpx
 from httpx_sse import aconnect_sse
 
 from src.infra.response_parse import extract_text_from_body
+from src.infra.runtime_logging import log_event
 from src.polish.providers.base import (
     PolishCompletionRequest,
     PolishCompletionResult,
@@ -20,6 +21,7 @@ from src.polish.providers.base import (
     merge_polish_usage,
 )
 from src.polish.stream_completion import HighConfidenceStreamGuard
+from src.infra.transport_warmup import TransportWarmupResult, warm_http_transport
 
 
 _LOGGER = logging.getLogger("capswriter.polish.openai_compatible")
@@ -85,6 +87,9 @@ class OpenAICompatiblePolishProvider:
             await self._client.aclose()
         except Exception:
             pass
+
+    async def warm_transport(self) -> TransportWarmupResult:
+        return await warm_http_transport(self._client, self._config.base_url)
 
     async def complete(
         self,
@@ -202,20 +207,27 @@ class OpenAICompatiblePolishProvider:
 
         text = current_text if current_text.strip() else None
         if early_confidence is not None:
-            _LOGGER.debug(
-                "润色流在高置信度静默后完成 "
-                "provider=openai_compatible model=%s idle_ms=%d source_chars=%d "
-                "output_chars=%d source_coverage=%.4f output_coverage=%.4f "
-                "head_coverage=%.4f tail_coverage=%.4f response_closed=true "
-                "usage_is_final=false",
-                streamed_body.get("model", "unknown"),
-                round(guard.idle_seconds * 1000),
-                early_confidence.source_chars,
-                early_confidence.output_chars,
-                early_confidence.source_coverage,
-                early_confidence.output_coverage,
-                early_confidence.head_coverage,
-                early_confidence.tail_coverage,
+            log_event(
+                _LOGGER,
+                "INFO",
+                "polish.stream_high_confidence_idle",
+                (
+                    "润色流在高置信度静默后完成 "
+                    "provider=openai_compatible model=%s idle_ms=%d source_chars=%d "
+                    "output_chars=%d source_coverage=%.4f output_coverage=%.4f "
+                    "head_coverage=%.4f tail_coverage=%.4f response_closed=true "
+                    "usage_is_final=false"
+                )
+                % (
+                    streamed_body.get("model", "unknown"),
+                    round(guard.idle_seconds * 1000),
+                    early_confidence.source_chars,
+                    early_confidence.output_chars,
+                    early_confidence.source_coverage,
+                    early_confidence.output_coverage,
+                    early_confidence.head_coverage,
+                    early_confidence.tail_coverage,
+                ),
             )
             return PolishCompletionResult(
                 text,

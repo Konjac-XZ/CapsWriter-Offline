@@ -462,7 +462,8 @@ public sealed class LogEntry
             "transcription.abandon_requested" => Windows.UI.Color.FromArgb(255, 196, 43, 28),
             "context.capture_succeeded" or
             "context.capture_empty" or
-            "context.capture_failed" => Windows.UI.Color.FromArgb(255, 136, 136, 136),
+            "context.capture_failed" or
+            "polish.stream_high_confidence_idle" => Windows.UI.Color.FromArgb(255, 136, 136, 136),
             _ => ColorForLevel(level),
         };
         return new SolidColorBrush(color);

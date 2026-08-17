@@ -128,6 +128,7 @@ class TranscriptionTaskMachine:
         result: TranscriptionResult,
         *,
         polish_prefetch_task: asyncio.Task[Any] | None = None,
+        polish_warmup_task: asyncio.Task[Any] | None = None,
         recording_stopped_at: float | None = None,
     ) -> bool:
         async with self._lock:
@@ -151,6 +152,7 @@ class TranscriptionTaskMachine:
                     timing=result.timing,
                     recording_stopped_at=recording_stopped_at,
                     polish_prefetch_task=polish_prefetch_task,
+                    polish_warmup_task=polish_warmup_task,
                 )
             elif result.outcome is TranscriptionOutcome.EMPTY:
                 self._state = TranscriptionTaskState.EMPTY

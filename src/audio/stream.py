@@ -49,6 +49,13 @@ def record_callback(
     if Cosmic.loop is None:
         return
     now = time.time()
+    if not Cosmic.first_audio_seen:
+        Cosmic.first_audio_seen = True
+        started_at = float(Cosmic.on)
+        _LOGGER.debug(
+            "Recording received first audio block key_to_first_audio_ms=%.1f",
+            max(0.0, (now - started_at) * 1000.0),
+        )
     update_latest_level(indata)
     submit_coroutine_threadsafe(
         Cosmic.queue_in.put(
@@ -68,6 +75,13 @@ def stream_close(signum=None, frame=None):
     Cosmic.stream = None
     if stream is not None:
         stream.close()
+
+
+def stream_stop() -> None:
+    """Stop capture while retaining the prepared PortAudio stream."""
+    stream = Cosmic.stream
+    if stream is not None:
+        stream.stop()
 
 
 def _replace_stream(*, start: bool) -> None:
@@ -124,6 +138,31 @@ def stream_reopen(*, start: bool = False) -> None:
         f"reopen#{_debug_stream_ops} end total={total_ms:.1f}ms",
         force=total_ms >= _DEBUG_SLOW_MS,
     )
+
+
+def stream_start() -> bool:
+    """Start the prepared stream, rebuilding it only after a start failure.
+
+    Returns whether the already-prepared stream was reused.  The recovery path
+    deliberately delegates to ``stream_reopen`` so device refresh remains
+    exceptional instead of being paid on every push-to-talk press.
+    """
+    stream = Cosmic.stream
+    if stream is None:
+        stream_reopen(start=True)
+        return False
+    try:
+        with _timed_step("start:prepared_stream"):
+            stream.start()
+        return True
+    except Exception as exc:
+        _debug_log(
+            f"start:prepared_stream_failed {type(exc).__name__}: {exc}",
+            force=True,
+        )
+        _LOGGER.warning("预备音频流启动失败，正在重建音频流")
+        stream_reopen(start=True)
+        return False
 
 
 def stream_open():

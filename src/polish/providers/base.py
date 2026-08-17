@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
 
+from src.infra.transport_warmup import TransportWarmupResult
+
 
 PolishStreamCallback = Callable[[str], None | Awaitable[None]]
 
@@ -145,6 +147,8 @@ def merge_polish_usage(
 
 
 class PolishProvider(Protocol):
+    async def warm_transport(self) -> TransportWarmupResult: ...
+
     async def complete(
         self,
         request: PolishCompletionRequest,
