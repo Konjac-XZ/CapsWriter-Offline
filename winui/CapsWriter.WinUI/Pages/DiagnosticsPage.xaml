@@ -54,6 +54,19 @@
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                 <StackPanel Spacing="12">
                     <Grid>
+                        <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="润色模型" />
+                        <ProgressRing x:Name="PolishModelProgress" Width="20" Height="20" HorizontalAlignment="Right" IsActive="False" Visibility="Collapsed" />
+                    </Grid>
+                    <ComboBox x:Name="PolishModelComboBox" HorizontalAlignment="Stretch" IsEnabled="False" SelectionChanged="PolishModelComboBox_SelectionChanged">
+                        <ComboBoxItem Content="mimo-v2.5-pro" Tag="mimo-v2.5-pro" />
+                        <ComboBoxItem Content="mimo-v2.5" Tag="mimo-v2.5" />
+                    </ComboBox>
+                </StackPanel>
+            </Border>
+
+            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <StackPanel Spacing="12">
+                    <Grid>
                         <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="日志输出等级" />
                         <ProgressRing x:Name="LogLevelProgress" Width="20" Height="20" HorizontalAlignment="Right" IsActive="False" Visibility="Collapsed" />
                     </Grid>

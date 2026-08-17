@@ -391,6 +391,23 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public Task<JsonElement> SetLlmPromptAsync(string text, CancellationToken cancellationToken = default) =>
         SendCommandAsync("set_llm_prompt", new { text }, cancellationToken);
 
+    public async Task<string> SetLlmModelAsync(
+        string model,
+        CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync(
+            "set_llm_model",
+            new { model },
+            cancellationToken);
+        if (!result.TryGetProperty("model", out JsonElement confirmed)
+            || confirmed.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(confirmed.GetString()))
+        {
+            throw new InvalidDataException("Python 后端返回了无效的润色模型");
+        }
+        return confirmed.GetString()!;
+    }
+
     public Task<JsonElement> SetContextSettingAsync(
         string name,
         bool enabled,

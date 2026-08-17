@@ -117,3 +117,28 @@ def test_context_setting_rejects_readback_mismatch(monkeypatch, caplog):
 
     assert "stage=readback" in caplog.text
     assert "requested=True persisted=False" in caplog.text
+
+
+def test_native_gui_updates_polish_model_without_reformatting_config(
+    monkeypatch,
+    tmp_path: Path,
+):
+    config_path = tmp_path / "polish.yaml"
+    config_path.write_text(
+        "# keep this comment\nenabled: true\nprovider: openai_compatible\n"
+        "model: mimo-v2.5-pro\nprompt: keep me\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(llm_polish, "_get_polish_config_path", lambda: config_path)
+    monkeypatch.setattr(llm_polish, "_polish_config_cache", {})
+    monkeypatch.setattr(llm_polish, "_polish_config_mtime", None)
+    monkeypatch.setattr(llm_polish, "_polish_config_has_last_known_good", False)
+    monkeypatch.setattr(llm_polish, "_polish_config_degraded", False)
+
+    result = configuration.update_llm_model("mimo-v2.5")
+
+    assert result == {"model": "mimo-v2.5", "apply_mode": "immediate"}
+    assert config_path.read_text(encoding="utf-8") == (
+        "# keep this comment\nenabled: true\nprovider: openai_compatible\n"
+        "model: mimo-v2.5\nprompt: keep me\n"
+    )

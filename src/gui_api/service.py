@@ -25,6 +25,7 @@ from src.gui_api.configuration import (
     get_configuration_snapshot,
     update_asr_prompt,
     update_context_setting,
+    update_llm_model,
     update_llm_prompt,
 )
 from src.gui_api.lexicon import update_lexicon_editor_text
@@ -211,6 +212,11 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         return await asyncio.to_thread(
             update_llm_prompt,
             str(payload.get("text", "")),
+        )
+    if command == "set_llm_model":
+        return await asyncio.to_thread(
+            update_llm_model,
+            str(payload.get("model", "")),
         )
     if command == "set_context_setting":
         name = str(payload.get("name", ""))

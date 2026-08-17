@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -536,6 +537,80 @@ def is_llm_polish_enabled() -> bool:
 def get_polish_prompt_text() -> str:
     prompt = _cfg().get("prompt", "")
     return prompt if isinstance(prompt, str) else ""
+
+
+def get_polish_model_name() -> str:
+    model = _cfg().get("model", "")
+    return model.strip() if isinstance(model, str) else ""
+
+
+def update_polish_model_name(model_name: str) -> bool:
+    model_name = model_name.strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}", model_name):
+        return False
+
+    config_path = _get_polish_config_path()
+    try:
+        original = config_path.read_text(encoding="utf-8")
+        data = yaml.safe_load(original) or {}
+    except Exception as exc:
+        log_exception(
+            _LOGGER,
+            "ERROR",
+            "polish.config_update_read_failed",
+            "更新润色模型前读取配置失败",
+            exc,
+            config_file=config_path.name,
+        )
+        return False
+
+    if not isinstance(data, dict):
+        log_event(
+            _LOGGER,
+            "ERROR",
+            "polish.config_update_invalid",
+            "润色配置格式无效，未写入模型",
+            config_file=config_path.name,
+        )
+        return False
+
+    lines = original.splitlines(keepends=True)
+    model_pattern = re.compile(r"^model\s*:")
+    replacement = f"model: {model_name}"
+    for index, line in enumerate(lines):
+        content = line.rstrip("\r\n")
+        if model_pattern.match(content):
+            newline = line[len(content) :]
+            lines[index] = replacement + newline
+            break
+    else:
+        newline = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] += newline
+        insert_at = next(
+            (
+                index + 1
+                for index, line in enumerate(lines)
+                if line.rstrip("\r\n").startswith("provider:")
+            ),
+            0,
+        )
+        lines.insert(insert_at, replacement + newline)
+
+    try:
+        config_path.write_text("".join(lines), encoding="utf-8")
+    except Exception as exc:
+        log_exception(
+            _LOGGER,
+            "ERROR",
+            "polish.config_update_write_failed",
+            "写入润色模型失败",
+            exc,
+            config_file=config_path.name,
+        )
+        return False
+
+    return reload_polish_config() and get_polish_model_name() == model_name
 
 
 def update_polish_prompt_text(prompt_text: str) -> bool:
@@ -1352,6 +1427,13 @@ async def polish_text(
         context = await prefetch_polish_request_context()
     if context is None:
         return text
+
+    # Context capture may have started before a diagnostics-page model switch.
+    # Resolve the model again at request time so the next LLM request uses the
+    # newly persisted setting without restarting the backend.
+    live_model = get_polish_model_name()
+    if live_model:
+        context.model = live_model
 
     if not context.base_url or not context.api_key or not context.model:
         if not _missing_config_warned:
