@@ -96,6 +96,36 @@ def test_set_session_constraint_returns_persisted_value(monkeypatch):
     assert result == {"session_constraint": "只输出一句"}
 
 
+def test_get_last_request_result_is_loaded_on_demand(monkeypatch):
+    monkeypatch.setattr(service, "get_last_request_result", lambda: "最终恢复文本")
+
+    result = asyncio.run(service._dispatch_command("get_last_request_result", {}))
+
+    assert result == {"text": "最终恢复文本"}
+
+
+def test_last_request_result_prefers_live_text_and_falls_back_to_history(
+    monkeypatch,
+):
+    monkeypatch.setattr(service.Cosmic, "last_request_final_text", "投递失败的结果")
+    monkeypatch.setattr(
+        service,
+        "load_finalized_history",
+        lambda: (_ for _ in ()).throw(AssertionError("history should not be read")),
+    )
+
+    assert service.get_last_request_result() == "投递失败的结果"
+
+    monkeypatch.setattr(service.Cosmic, "last_request_final_text", "")
+    monkeypatch.setattr(
+        service,
+        "load_finalized_history",
+        lambda: [SimpleNamespace(original_text="重启前的最后结果")],
+    )
+
+    assert service.get_last_request_result() == "重启前的最后结果"
+
+
 def test_log_level_commands_return_confirmed_runtime_value(monkeypatch):
     current = {"gui_level": "DEBUG", "file_level": "INFO"}
     monkeypatch.setattr(

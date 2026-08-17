@@ -210,6 +210,9 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 Cosmic.active_polish_task = None
     polish_elapsed = time.monotonic() - polish_started
     text = pangu.spacing_text(regex_replace(text))
+    # Keep the final, post-processing result available even when delivery to
+    # the foreground application cannot be confirmed.
+    Cosmic.last_request_final_text = text
     result_label = "润色结果" if polish_succeeded else "识别结果"
     log_event(
         logger,

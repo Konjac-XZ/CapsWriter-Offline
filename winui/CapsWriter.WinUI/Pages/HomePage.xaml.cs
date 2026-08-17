@@ -5,6 +5,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Windows.ApplicationModel.DataTransfer;
 
 namespace CapsWriter_WinUI.Pages;
 
@@ -119,9 +120,6 @@ public sealed partial class HomePage : Page
                     : "运行中";
             RetryLatestButton.IsEnabled = !snapshot.Service.Recording
                 && !snapshot.Service.Transcribing;
-            AbandonCurrentButton.IsEnabled = snapshot.Service.Recording
-                || snapshot.Service.Transcribing
-                || !string.IsNullOrWhiteSpace(snapshot.Service.ActiveTaskId);
 
             SyncModelOptions(snapshot.Models);
             string? activeModelKey = snapshot.ActiveModel?.Key;
@@ -347,19 +345,50 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private async void AbandonCurrent_Click(object sender, RoutedEventArgs e)
+    private async void CopyLatestResult_Click(object sender, RoutedEventArgs e)
     {
+        CopyLatestResultButton.IsEnabled = false;
         try
         {
-            await _client.AbandonCurrentAsync();
-            AddLogEntry(LogEntry.Local(
-                "INFO",
-                "transcription.abandon_requested",
-                "已发送放弃当前任务的请求"));
+            string? text = await _client.GetLastRequestResultAsync();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                _client.ReportLocalLog(
+                    "没有可复制的最终结果",
+                    "DEBUG",
+                    "clipboard.latest_result_unavailable");
+                return;
+            }
+            DataPackage dataPackage = new();
+            dataPackage.SetText(text);
+            Clipboard.SetContent(dataPackage);
+            try
+            {
+                Clipboard.Flush();
+            }
+            catch (Exception exception)
+            {
+                _client.ReportLocalException(
+                    "clipboard.flush_failed",
+                    "剪贴板持久化失败，但最后结果仍可使用",
+                    exception,
+                    level: "WARNING");
+            }
+            _client.ReportLocalLog(
+                $"已复制最后结果：text_length={text.Length}",
+                "DEBUG",
+                "clipboard.latest_result_copied");
         }
         catch (Exception exception)
         {
-            _client.ReportLocalException("transcription.abandon_failed", "放弃任务失败", exception);
+            _client.ReportLocalException(
+                "clipboard.latest_result_copy_failed",
+                "复制最后结果失败",
+                exception);
+        }
+        finally
+        {
+            CopyLatestResultButton.IsEnabled = true;
         }
     }
 

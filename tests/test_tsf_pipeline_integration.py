@@ -80,6 +80,7 @@ def _run_one(monkeypatch, event, bridge):
     Cosmic.queue_out = cast(Any, OneEventThenStopQueue(event))
     Cosmic.active_task_id = None
     Cosmic.active_polish_task = None
+    Cosmic.last_request_final_text = ""
     Cosmic.abandon_requested = False
     Cosmic.abandoned_task_ids.clear()
     monkeypatch.setattr(pipeline, "get_tsf_speech_tip_bridge", lambda: bridge)
@@ -381,3 +382,4 @@ def test_unconfirmed_rollback_suppresses_final_paste_and_history(monkeypatch):
         bridge,
     )
     assert typed == [] and recorded == []
+    assert Cosmic.last_request_final_text == "final text"

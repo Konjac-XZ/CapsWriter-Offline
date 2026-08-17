@@ -423,6 +423,19 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public Task<JsonElement> AbandonCurrentAsync(CancellationToken cancellationToken = default) =>
         SendCommandAsync("abandon_current", null, cancellationToken);
 
+    public async Task<string?> GetLastRequestResultAsync(
+        CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync(
+            "get_last_request_result",
+            null,
+            cancellationToken);
+        return result.TryGetProperty("text", out JsonElement text)
+            && text.ValueKind == JsonValueKind.String
+                ? text.GetString()
+                : null;
+    }
+
     public Task<JsonElement> ClearHistoryAsync(CancellationToken cancellationToken = default) =>
         SendCommandAsync("clear_history", null, cancellationToken);
 

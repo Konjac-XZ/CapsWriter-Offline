@@ -32,3 +32,4 @@ class Cosmic:
     active_polish_warmup_task: Task[Any] | None = None
     reflection_worker_task: Task[Any] | None = None
     abandoned_task_ids: set[str] = set()
+    last_request_final_text: str = ""

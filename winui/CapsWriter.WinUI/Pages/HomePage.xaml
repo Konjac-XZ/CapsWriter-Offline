@@ -245,16 +245,17 @@
                     Glyph="&#xE768;" />
             </Button>
             <Button
-                x:Name="AbandonCurrentButton"
+                x:Name="CopyLatestResultButton"
                 Grid.Column="5"
                 VerticalAlignment="Bottom"
-                Click="AbandonCurrent_Click"
+                AutomationProperties.Name="复制最后结果"
+                Click="CopyLatestResult_Click"
                 Style="{StaticResource CompactIconButtonStyle}"
-                ToolTipService.ToolTip="放弃当前任务">
+                ToolTipService.ToolTip="复制最后结果">
                 <FontIcon
                     FontFamily="{StaticResource SymbolThemeFontFamily}"
                     FontSize="16"
-                    Glyph="&#xE711;" />
+                    Glyph="&#xE8C8;" />
             </Button>
         </Grid>
     </Grid>

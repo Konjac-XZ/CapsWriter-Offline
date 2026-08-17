@@ -10,6 +10,7 @@ from typing import Any
 
 from src.infra.cosmic import Cosmic
 from src.infra.daily_input_stats import get_today_input_count
+from src.infra.finalized_history import load_finalized_history
 from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import (
     get_runtime_file_log_level,
@@ -53,6 +54,15 @@ _LOGGER = logging.getLogger("capswriter.gui_api.service")
 
 def gui_protocol_enabled() -> bool:
     return os.getenv(GUI_PROTOCOL_ENV, "").strip() == str(GUI_PROTOCOL_VERSION)
+
+
+def get_last_request_result() -> str:
+    """Return the latest available final text without exposing it in snapshots."""
+    live_result = Cosmic.last_request_final_text
+    if live_result.strip():
+        return live_result
+    items = load_finalized_history()
+    return items[-1].original_text if items else ""
 
 
 def _model_snapshot() -> tuple[dict[str, object] | None, list[dict[str, object]]]:
@@ -115,6 +125,8 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         return {"accepted": True}
     if command == "get_snapshot":
         return await asyncio.to_thread(build_service_snapshot)
+    if command == "get_last_request_result":
+        return {"text": await asyncio.to_thread(get_last_request_result)}
     if command == "get_log_level":
         return {"level": get_runtime_log_level()}
     if command == "set_log_level":
