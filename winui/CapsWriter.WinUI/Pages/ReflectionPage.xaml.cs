@@ -18,6 +18,10 @@ public sealed partial class ReflectionPage : Page
     private bool _subscribed;
     private bool _loadingPreferences;
     private bool _mutatingPreferences;
+    private bool _pageLoaded;
+    private double _lastAppliedReflectionCompletion = double.MinValue;
+    private double? _pendingReflectionCompletion;
+    private Task? _automaticPreferenceRefreshTask;
 
     public ObservableCollection<LearnedPreferenceState> Preferences { get; } = [];
 
@@ -33,6 +37,8 @@ public sealed partial class ReflectionPage : Page
 
     private async void Page_Loaded(object sender, RoutedEventArgs e)
     {
+        _pageLoaded = true;
+        double? reflectionCompletion = null;
         if (!_subscribed)
         {
             _client.SnapshotReceived += Client_SnapshotReceived;
@@ -41,12 +47,19 @@ public sealed partial class ReflectionPage : Page
         if (_client.LastSnapshot is { } snapshot)
         {
             Apply(snapshot.Reflection);
+            reflectionCompletion = SuccessfulReflectionCompletion(snapshot.Reflection);
         }
-        await LoadPreferencesAsync();
+        if (await LoadPreferencesAsync())
+        {
+            AcknowledgeReflectionCompletion(reflectionCompletion);
+        }
+        TryStartAutomaticPreferenceRefresh();
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
+        _pageLoaded = false;
+        _pendingReflectionCompletion = null;
         if (!_subscribed)
         {
             return;
@@ -61,7 +74,11 @@ public sealed partial class ReflectionPage : Page
     }
 
     private void Client_SnapshotReceived(object? sender, ServiceSnapshot snapshot) =>
-        DispatcherQueue.TryEnqueue(() => Apply(snapshot.Reflection));
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            Apply(snapshot.Reflection);
+            QueueAutomaticPreferenceRefresh(snapshot.Reflection);
+        });
 
     private void Apply(ReflectionState state)
     {
@@ -75,6 +92,97 @@ public sealed partial class ReflectionPage : Page
         RuntimeDetailText.Text = $"当前批次 {state.ActiveEventCount} 条"
             + (string.IsNullOrWhiteSpace(state.LastErrorType) ? string.Empty : $" · 最近错误 {state.LastErrorType}");
     }
+
+    private void QueueAutomaticPreferenceRefresh(ReflectionState state)
+    {
+        if (SuccessfulReflectionCompletion(state) is not double completion
+            || completion <= _lastAppliedReflectionCompletion)
+        {
+            return;
+        }
+        _pendingReflectionCompletion = Math.Max(
+            _pendingReflectionCompletion ?? double.MinValue,
+            completion);
+        TryStartAutomaticPreferenceRefresh();
+    }
+
+    private void TryStartAutomaticPreferenceRefresh()
+    {
+        if (!_pageLoaded
+            || _loadingPreferences
+            || _mutatingPreferences
+            || _pendingReflectionCompletion is null
+            || _pendingReflectionCompletion <= _lastAppliedReflectionCompletion
+            || _automaticPreferenceRefreshTask is { IsCompleted: false })
+        {
+            return;
+        }
+        _automaticPreferenceRefreshTask = RefreshPreferencesAfterReflectionAsync();
+    }
+
+    private async Task RefreshPreferencesAfterReflectionAsync()
+    {
+        bool restartIfPending = true;
+        try
+        {
+            while (_pageLoaded
+                && !_mutatingPreferences
+                && _pendingReflectionCompletion is double completion)
+            {
+                _pendingReflectionCompletion = null;
+                if (completion <= _lastAppliedReflectionCompletion)
+                {
+                    continue;
+                }
+                int requestedCount = Math.Max(PreferencePageSize, _allPreferences.Count);
+                bool refreshed = await LoadPreferencesAsync(
+                    requestedCount,
+                    showProgress: false,
+                    preserveExistingOnFailure: true);
+                if (!refreshed)
+                {
+                    if (_pageLoaded)
+                    {
+                        _pendingReflectionCompletion = Math.Max(
+                            _pendingReflectionCompletion ?? double.MinValue,
+                            completion);
+                    }
+                    restartIfPending = false;
+                    break;
+                }
+                AcknowledgeReflectionCompletion(completion);
+            }
+        }
+        finally
+        {
+            _automaticPreferenceRefreshTask = null;
+            if (restartIfPending)
+            {
+                TryStartAutomaticPreferenceRefresh();
+            }
+        }
+    }
+
+    private void AcknowledgeReflectionCompletion(double? completion)
+    {
+        if (completion is not double value)
+        {
+            return;
+        }
+        _lastAppliedReflectionCompletion = Math.Max(
+            _lastAppliedReflectionCompletion,
+            value);
+        if (_pendingReflectionCompletion <= _lastAppliedReflectionCompletion)
+        {
+            _pendingReflectionCompletion = null;
+        }
+    }
+
+    private static double? SuccessfulReflectionCompletion(ReflectionState state) =>
+        string.Equals(state.LastOutcome, "success", StringComparison.Ordinal)
+        && state.LastCompletedAt is double completion
+            ? completion
+            : null;
 
     private async void ReloadPreferences_Click(object sender, RoutedEventArgs e) =>
         await LoadPreferencesAsync();
@@ -268,6 +376,7 @@ public sealed partial class ReflectionPage : Page
         {
             PreferencesProgress.IsActive = false;
             _mutatingPreferences = false;
+            TryStartAutomaticPreferenceRefresh();
         }
     }
 
@@ -311,51 +420,77 @@ public sealed partial class ReflectionPage : Page
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-    private async Task LoadPreferencesAsync()
+    private async Task<bool> LoadPreferencesAsync(
+        int requestedCount = PreferencePageSize,
+        bool showProgress = true,
+        bool preserveExistingOnFailure = false)
     {
         if (_loadingPreferences)
         {
-            return;
+            return false;
         }
         _loadingPreferences = true;
-        PreferencesProgress.IsActive = true;
+        if (showProgress)
+        {
+            PreferencesProgress.IsActive = true;
+        }
         StatusFilter.IsEnabled = false;
         PreferenceSort.IsEnabled = false;
-        EmptyPreferencesText.Visibility = Visibility.Collapsed;
+        if (!preserveExistingOnFailure)
+        {
+            EmptyPreferencesText.Visibility = Visibility.Collapsed;
+        }
         try
         {
             string status = SelectedTag(StatusFilter, "all");
             string sort = SelectedTag(PreferenceSort, "updated_desc");
             LearnedPreferencesResult result = await _client.GetLearnedPreferencesAsync(
-                PreferencePageSize,
+                Math.Clamp(requestedCount, PreferencePageSize, 500),
                 0,
                 status,
                 sort);
+            if (!showProgress && !_pageLoaded)
+            {
+                return false;
+            }
             _allPreferences = result.Items;
             _filteredPreferenceTotal = result.FilteredTotal;
             SynchronizePreferences(_allPreferences);
             UpdatePreferenceListState();
             PreferenceText.Text = result.Total.ToString();
+            return true;
         }
         catch (Exception exception)
         {
             string eventId = _client.ReportLocalException(
-                "personalization.preferences_read_failed",
+                preserveExistingOnFailure
+                    ? "personalization.preferences_refresh_failed"
+                    : "personalization.preferences_read_failed",
                 "读取偏好失败",
-                exception);
+                exception,
+                level: preserveExistingOnFailure ? "WARNING" : "ERROR");
+            if (preserveExistingOnFailure)
+            {
+                return false;
+            }
             _allPreferences = [];
             _filteredPreferenceTotal = 0;
             Preferences.Clear();
             DisplayedPreferenceCountText.Text = string.Empty;
             EmptyPreferencesText.Text = $"读取偏好失败（事件 {eventId}）";
             EmptyPreferencesText.Visibility = Visibility.Visible;
+            return false;
         }
         finally
         {
-            PreferencesProgress.IsActive = false;
+            if (showProgress)
+            {
+                PreferencesProgress.IsActive = false;
+            }
             StatusFilter.IsEnabled = true;
             PreferenceSort.IsEnabled = true;
             _loadingPreferences = false;
+            TryStartAutomaticPreferenceRefresh();
         }
     }
 
@@ -416,6 +551,7 @@ public sealed partial class ReflectionPage : Page
             StatusFilter.IsEnabled = true;
             PreferenceSort.IsEnabled = true;
             _loadingPreferences = false;
+            TryStartAutomaticPreferenceRefresh();
         }
     }
 
