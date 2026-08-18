@@ -184,9 +184,17 @@ def test_polish_request_attaches_state_message_and_logs_outcome(monkeypatch, cap
     )
     caplog.set_level(TRACE_LEVEL, logger="capswriter.polish.llm")
 
-    result = asyncio.run(llm_polish.polish_text("ASR 原文", prepared_context=context))
+    request_contexts: list[PolishRequestContext] = []
+    result = asyncio.run(
+        llm_polish.polish_text(
+            "ASR 原文",
+            prepared_context=context,
+            on_request_context=request_contexts.append,
+        )
+    )
 
     assert result == "润色结果"
+    assert request_contexts == [context]
     state_messages = [
         message["content"]
         for message in captured_messages

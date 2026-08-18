@@ -111,12 +111,25 @@ def test_non_preference_result_must_not_smuggle_preference_payload():
         parse_reflection_response(json.dumps(payload), [event])
 
 
-def test_reflection_payload_only_exposes_user_edit_boundary():
-    messages = _build_reflection_messages([_event()], 1000)
+def test_reflection_payload_includes_asr_only_for_source_diagnosis():
+    event = replace(
+        _event(),
+        asr_text="Type Strip",
+        polish_textbox_context="已有段落<|caret|>",
+    )
 
-    assert "asr_text" not in messages[1]["content"]
-    assert "committed_text" in messages[1]["content"]
-    assert "corrected_text" in messages[1]["content"]
+    messages = _build_reflection_messages([event], 1000)
+    payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+
+    assert payload[0]["asr_text"] == "Type Strip"
+    assert payload[0]["polish_textbox_context"] == "已有段落<|caret|>"
+    assert payload[0]["committed_text"] == "Type Script"
+    assert payload[0]["corrected_text"] == "TypeScript"
+    assert "asr_text 仅用于诊断" in messages[0]["content"]
+    assert "它本身不是用户偏好证据" in messages[0]["content"]
+    assert "不得根据 asr_text 到 committed_text" in messages[0]["content"]
+    assert "不得从上下文本身提取偏好" in messages[0]["content"]
+    assert "必须返回 content_revision" in messages[0]["content"]
     assert "不要输出confidence" in messages[0]["content"].replace(" ", "")
     assert "单纯的标点变化不应形成学习偏好" in messages[0]["content"]
     assert "casing|punctuation" not in messages[0]["content"]
@@ -136,6 +149,29 @@ def test_reflection_retry_includes_safe_previous_failure():
         "ValueError: reflection response must contain a results array"
     )
     assert "只能用于修正本次输出格式" in messages[0]["content"]
+
+
+def test_reflection_request_rejects_multiple_correction_events():
+    events = [_event(), replace(_event(), id=2, session_id="session-2")]
+
+    with pytest.raises(ValueError, match="exactly one correction event"):
+        _build_reflection_messages(events, 1000)
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("mimo-v2.5", {"thinking": {"type": "enabled"}}),
+        ("Mimo-V2.5-Pro", {"thinking": {"type": "enabled"}}),
+        ("xiaomi/Mimo-V2.5", {"thinking": {"type": "enabled"}}),
+        ("mimo-v2.6", None),
+        ("not-mimo-v2.5", None),
+    ],
+)
+def test_reflection_enables_thinking_only_for_supported_mimo_models(
+    model: str, expected: dict[str, object] | None
+) -> None:
+    assert reflection._reflection_request_extra_body(model) == expected
 
 
 def test_reflection_response_discards_punctuation_preference():
@@ -178,7 +214,7 @@ def test_reflection_settle_seconds_defaults_to_30(monkeypatch):
 
 
 def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
-    lease_options: list[tuple[float, bool]] = []
+    lease_options: list[tuple[float, int, bool]] = []
     monkeypatch.setattr(
         reflection,
         "get_reflection_settings",
@@ -187,7 +223,13 @@ def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
     monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
 
     def fake_lease_due_corrections(**kwargs):
-        lease_options.append((kwargs["settle_seconds"], kwargs["ignore_retry_delay"]))
+        lease_options.append(
+            (
+                kwargs["settle_seconds"],
+                kwargs["batch_size"],
+                kwargs["ignore_retry_delay"],
+            )
+        )
         return []
 
     monkeypatch.setattr(reflection, "lease_due_corrections", fake_lease_due_corrections)
@@ -205,7 +247,7 @@ def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
         return result
 
     assert asyncio.run(exercise()) == {"accepted": True, "queued": False}
-    assert lease_options == [(30.0, False), (0.0, True)]
+    assert lease_options == [(30.0, 1, False), (0.0, 1, True)]
 
 
 def test_process_batch_persists_valid_provider_response(monkeypatch):
@@ -235,7 +277,7 @@ def test_process_batch_persists_valid_provider_response(monkeypatch):
         provider_name="openai_compatible",
         api_key="test-key",
         base_url="https://example.test",
-        model="test-model",
+        model="Mimo-V2.5-Pro",
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
@@ -265,9 +307,10 @@ def test_process_batch_persists_valid_provider_response(monkeypatch):
     assert tuple(preference) == ("TypeScript", "active")
     assert run["outcome"] == "success"
     assert len(requests) == 1
-    assert requests[0].stream is False
+    assert requests[0].stream is True
     assert requests[0].response_format == {"type": "json_object"}
     assert requests[0].temperature == ReflectionSettings().temperature
+    assert requests[0].extra_body == {"thinking": {"type": "enabled"}}
 
 
 def test_process_batch_omits_response_format_when_disabled(monkeypatch):
@@ -312,6 +355,7 @@ def test_process_batch_omits_response_format_when_disabled(monkeypatch):
 
     assert len(requests) == 1
     assert requests[0].response_format is None
+    assert requests[0].extra_body is None
 
 
 def test_process_batch_keeps_invalid_response_retryable(monkeypatch, caplog):

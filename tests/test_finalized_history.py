@@ -334,17 +334,30 @@ def test_tsf_edit_survives_short_history_eviction_in_correction_journal(
         "Type Script",
         "session-1",
         asr_text="泰普斯克瑞普特",
+        polish_textbox_context="前文<|caret|>后文",
     )
     assert llm_polish.update_finalized_text("session-1", "TypeScript")
+    with state_db.connection() as database:
+        saved_context = database.execute(
+            "SELECT polish_textbox_context FROM finalized_history "
+            "WHERE session_id = 'session-1'"
+        ).fetchone()[0]
     for index in range(25):
         llm_polish.record_finalized_text(f"后续 {index}")
 
     assert len(llm_polish.get_finalized_history()) == 2
     with state_db.connection() as database:
         correction = database.execute(
-            "SELECT asr_text, committed_text, corrected_text FROM correction_events"
+            "SELECT asr_text, polish_textbox_context, committed_text, corrected_text "
+            "FROM correction_events"
         ).fetchone()
-    assert tuple(correction) == ("泰普斯克瑞普特", "Type Script", "TypeScript")
+    assert tuple(correction) == (
+        "泰普斯克瑞普特",
+        "前文<|caret|>后文",
+        "Type Script",
+        "TypeScript",
+    )
+    assert saved_context == "前文<|caret|>后文"
 
 
 def test_correction_observed_before_history_binding_is_journaled(monkeypatch):

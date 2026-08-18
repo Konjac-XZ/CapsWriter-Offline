@@ -32,6 +32,7 @@ class PolishCompletionRequest:
     source_text: str | None = None
     stream: bool = True
     response_format: Mapping[str, Any] | None = None
+    extra_body: Mapping[str, Any] | None = None
 
 
 class PolishTerminationReason(StrEnum):

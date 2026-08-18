@@ -208,8 +208,15 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
     bridge = FakeBridge()
     bridge.owned = "task"
     records: list[tuple[str, str, str, dict[str, Any]]] = []
+    finalized_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
-    async def fake_polish(_text, **_kwargs):
+    async def fake_polish(_text, **kwargs):
+        context = type(
+            "RequestContext",
+            (),
+            {"textbox_context": "前文<|caret|>后文"},
+        )()
+        kwargs["on_request_context"](context)
         return "润色后的文本"
 
     def capture_log(_logger, level, event, message, **fields):
@@ -223,7 +230,9 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
         pipeline, "record_input_characters", lambda *_args, **_kwargs: 3
     )
     monkeypatch.setattr(
-        pipeline, "record_finalized_text", lambda *_args, **_kwargs: None
+        pipeline,
+        "record_finalized_text",
+        lambda *args, **kwargs: finalized_calls.append((args, kwargs)),
     )
     monkeypatch.setattr(pipeline.Config, "save_audio", False)
     monkeypatch.setattr(pipeline.Config, "save_markdown", False)
@@ -257,6 +266,7 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
     assert timing["asr_elapsed_ms"] == 300.0
     assert timing["total_elapsed_ms"] >= timing["asr_elapsed_ms"]
     assert info_records[-1][2].startswith("总耗时：")
+    assert finalized_calls[0][1]["polish_textbox_context"] == "前文<|caret|>后文"
 
 
 def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):

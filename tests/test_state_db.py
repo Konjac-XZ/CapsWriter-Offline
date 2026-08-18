@@ -16,6 +16,16 @@ def test_app_state_round_trip_and_schema_initialization(monkeypatch, tmp_path: P
         assert database.execute(
             "SELECT value FROM schema_meta WHERE key='schema_version'"
         ).fetchone()["value"] == str(state_db.SCHEMA_VERSION)
+        finalized_columns = {
+            row["name"]
+            for row in database.execute("PRAGMA table_info(finalized_history)")
+        }
+        correction_columns = {
+            row["name"]
+            for row in database.execute("PRAGMA table_info(correction_events)")
+        }
+    assert "polish_textbox_context" in finalized_columns
+    assert "polish_textbox_context" in correction_columns
 
 
 def test_migration_marker_is_persistent(monkeypatch, tmp_path: Path):

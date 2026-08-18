@@ -18,7 +18,12 @@ from src.infra.runtime_logging import log_event, log_exception
 from src.pipeline.regex_replace import regex_replace
 from src.pipeline.type_result import type_result
 from src.pipeline.write_md import write_md
-from src.polish.llm_polish import polish_text, record_finalized_text, should_polish_text
+from src.polish.llm_polish import (
+    PolishRequestContext,
+    polish_text,
+    record_finalized_text,
+    should_polish_text,
+)
 from src.transcribe.events import (
     TranscriptionCancelledEvent,
     TranscriptionEmptyEvent,
@@ -133,6 +138,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     polish_started = time.monotonic()
     polish_requested = should_polish_text(text)
     polish_succeeded = False
+    polish_textbox_context: str | None = None
     if polish_requested:
         from src.audio.send_audio import _cancel_warmup_before_request
 
@@ -172,10 +178,15 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 # revision before a buffered provider emits the remainder.
                 await asyncio.sleep(0)
 
+        def capture_polish_context(context: PolishRequestContext) -> None:
+            nonlocal polish_textbox_context
+            polish_textbox_context = context.textbox_context
+
         polish_task = asyncio.create_task(
             polish_text(
                 text,
                 on_text=on_polished_text,
+                on_request_context=capture_polish_context,
                 prepared_context=event.polish_prefetch_task,
             ),
             name=f"polish:{event.task_id}",
@@ -273,7 +284,12 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     tracked_session_id = getattr(
         tsf_bridge, "take_committed_session_id", lambda _task_id: None
     )(event.task_id)
-    record_finalized_text(text, tracked_session_id, asr_text=raw_asr)
+    record_finalized_text(
+        text,
+        tracked_session_id,
+        asr_text=raw_asr,
+        polish_textbox_context=polish_textbox_context,
+    )
     from src.keyboard.play_music import play_completion_sound
 
     play_completion_sound()

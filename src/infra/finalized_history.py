@@ -30,6 +30,7 @@ class FinalizedHistoryItem:
     original_text: str
     current_text: str
     asr_text: str = ""
+    polish_textbox_context: str | None = None
     session_id: str | None = None
     tracking_status: str = "unchanged"
     committed_at: float = 0.0
@@ -51,8 +52,9 @@ def load_finalized_history() -> list[FinalizedHistoryItem]:
         _migrate_legacy_history()
         with state_db.connection() as database:
             rows = database.execute(
-                "SELECT session_id, asr_text, original_text, current_text, tracking_status, "
-                "committed_at, modified_at FROM finalized_history "
+                "SELECT session_id, asr_text, polish_textbox_context, original_text, "
+                "current_text, tracking_status, committed_at, modified_at "
+                "FROM finalized_history "
                 "ORDER BY sequence DESC LIMIT ?",
                 (MAX_STORED_ITEMS,),
             ).fetchall()
@@ -70,6 +72,7 @@ def load_finalized_history() -> list[FinalizedHistoryItem]:
             original_text=row["original_text"],
             current_text=row["current_text"],
             asr_text=row["asr_text"],
+            polish_textbox_context=row["polish_textbox_context"],
             session_id=row["session_id"],
             tracking_status=row["tracking_status"],
             committed_at=row["committed_at"],
@@ -108,6 +111,7 @@ def _load_legacy_items() -> list[FinalizedHistoryItem]:
         if not isinstance(current, str):
             continue
         asr_text = item.get("asr_text")
+        polish_textbox_context = item.get("polish_textbox_context")
         session_id = item.get("session_id")
         tracking_status = item.get("tracking_status")
         if not isinstance(tracking_status, str) or tracking_status not in {
@@ -123,6 +127,12 @@ def _load_legacy_items() -> list[FinalizedHistoryItem]:
                 asr_text=asr_text.strip()
                 if isinstance(asr_text, str)
                 else original.strip(),
+                polish_textbox_context=(
+                    polish_textbox_context
+                    if isinstance(polish_textbox_context, str)
+                    and polish_textbox_context.strip()
+                    else None
+                ),
                 session_id=session_id if isinstance(session_id, str) else None,
                 tracking_status=tracking_status,
                 committed_at=_safe_timestamp(item.get("committed_at")),
@@ -190,13 +200,14 @@ def _replace_history(items: Sequence[FinalizedHistoryItem]) -> None:
         database.execute("BEGIN IMMEDIATE")
         database.execute("DELETE FROM finalized_history")
         database.executemany(
-            "INSERT INTO finalized_history(session_id, asr_text, original_text, "
-            "current_text, tracking_status, committed_at, modified_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO finalized_history(session_id, asr_text, "
+            "polish_textbox_context, original_text, current_text, tracking_status, "
+            "committed_at, modified_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
                     item.session_id,
                     item.asr_text,
+                    item.polish_textbox_context,
                     item.original_text,
                     item.current_text,
                     item.tracking_status,

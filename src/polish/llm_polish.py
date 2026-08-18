@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import unicodedata
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -291,6 +291,7 @@ def record_finalized_text(
     session_id: str | None = None,
     *,
     asr_text: str | None = None,
+    polish_textbox_context: str | None = None,
 ) -> None:
     """Append *text* to the rolling history buffer (called from recv_result).
 
@@ -335,6 +336,7 @@ def record_finalized_text(
                 original_text=text.strip(),
                 current_text=current_text,
                 asr_text=(asr_text or text).strip(),
+                polish_textbox_context=polish_textbox_context,
                 session_id=session_id,
                 tracking_status=(
                     "unchanged"
@@ -367,6 +369,7 @@ def record_finalized_text(
                 stored = record_correction(
                     session_id=session_id,
                     asr_text=(asr_text or text).strip(),
+                    polish_textbox_context=polish_textbox_context,
                     committed_text=text.strip(),
                     corrected_text=current_text,
                 )
@@ -477,6 +480,7 @@ def update_finalized_text(session_id: str, current_text: str) -> bool:
                     stored = record_correction(
                         session_id=session_id,
                         asr_text=item.asr_text,
+                        polish_textbox_context=item.polish_textbox_context,
                         committed_text=item.original_text,
                         corrected_text=(
                             item.original_text if punctuation_only else normalized
@@ -1389,6 +1393,7 @@ async def polish_text(
     *,
     on_delta: PolishStreamCallback | None = None,
     on_text: PolishStreamCallback | None = None,
+    on_request_context: Callable[[PolishRequestContext], None] | None = None,
     prepared_context: PolishRequestContext
     | Awaitable[PolishRequestContext | None]
     | None = None,
@@ -1516,6 +1521,11 @@ async def polish_text(
             )
         )
         try:
+            if on_request_context is not None:
+                try:
+                    on_request_context(context)
+                except Exception:
+                    pass
             result = await provider.complete(
                 request,
                 on_delta=on_delta,

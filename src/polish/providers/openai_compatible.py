@@ -131,6 +131,8 @@ class OpenAICompatiblePolishProvider:
     def _build_body(self, request: PolishCompletionRequest) -> dict[str, Any]:
         extra_body = self._config.options.get("extra_body", {})
         body = dict(extra_body) if isinstance(extra_body, Mapping) else {}
+        if request.extra_body is not None:
+            body.update(request.extra_body)
         body.update(
             {
                 "model": request.model,

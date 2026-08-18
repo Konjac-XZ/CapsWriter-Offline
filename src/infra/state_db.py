@@ -17,7 +17,7 @@ from src.infra.runtime_logging import application_data_directory
 
 STATE_DIRECTORY_NAME = "State"
 DATABASE_FILE_NAME = "capswriter.db"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _schema_lock = threading.Lock()
 _initialized_paths: set[Path] = set()
 
@@ -64,6 +64,7 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT,
                 asr_text TEXT NOT NULL DEFAULT '',
+                polish_textbox_context TEXT,
                 original_text TEXT NOT NULL,
                 current_text TEXT NOT NULL,
                 tracking_status TEXT NOT NULL,
@@ -82,6 +83,7 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL UNIQUE,
                 asr_text TEXT NOT NULL DEFAULT '',
+                polish_textbox_context TEXT,
                 committed_text TEXT NOT NULL,
                 corrected_text TEXT NOT NULL,
                 event_revision INTEGER NOT NULL DEFAULT 1,
@@ -162,6 +164,18 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             "finalized_history",
             "asr_text",
             "TEXT NOT NULL DEFAULT ''",
+        )
+        _ensure_column(
+            database,
+            "finalized_history",
+            "polish_textbox_context",
+            "TEXT",
+        )
+        _ensure_column(
+            database,
+            "correction_events",
+            "polish_textbox_context",
+            "TEXT",
         )
         schema_version_row = database.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"

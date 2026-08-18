@@ -68,6 +68,7 @@ class CorrectionEvent:
     first_observed_at: float
     last_observed_at: float
     attempt_count: int
+    polish_textbox_context: str | None = None
     last_error: str | None = None
 
 
@@ -146,6 +147,7 @@ def record_correction(
     *,
     session_id: str,
     asr_text: str,
+    polish_textbox_context: str | None = None,
     committed_text: str,
     corrected_text: str,
     observed_at: float | None = None,
@@ -170,13 +172,15 @@ def record_correction(
                     return False
                 database.execute(
                     "INSERT INTO correction_events("
-                    "session_id, asr_text, committed_text, corrected_text, "
+                    "session_id, asr_text, polish_textbox_context, committed_text, "
+                    "corrected_text, "
                     "event_revision, processed_revision, first_observed_at, "
                     "last_observed_at, attempt_count, next_attempt_at, lease_until"
-                    ") VALUES(?, ?, ?, ?, 1, ?, ?, ?, 0, 0, 0)",
+                    ") VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?, 0, 0, 0)",
                     (
                         session_id,
                         asr_text.strip(),
+                        polish_textbox_context,
                         committed,
                         corrected,
                         0 if is_learnable_correction(committed, corrected) else 1,
@@ -188,13 +192,16 @@ def record_correction(
                 revision = int(existing["event_revision"]) + 1
                 learnable = is_learnable_correction(committed, corrected)
                 database.execute(
-                    "UPDATE correction_events SET asr_text = ?, committed_text = ?, "
-                    "corrected_text = ?, event_revision = ?, last_observed_at = ?, "
+                    "UPDATE correction_events SET asr_text = ?, "
+                    "polish_textbox_context = COALESCE(?, polish_textbox_context), "
+                    "committed_text = ?, corrected_text = ?, event_revision = ?, "
+                    "last_observed_at = ?, "
                     "attempt_count = 0, next_attempt_at = 0, lease_until = 0, "
                     "last_error = NULL, processed_revision = CASE WHEN ? "
                     "THEN processed_revision ELSE ? END WHERE id = ?",
                     (
                         asr_text.strip(),
+                        polish_textbox_context,
                         committed,
                         corrected,
                         revision,
@@ -238,8 +245,8 @@ def lease_due_corrections(
             else (cutoff, current_time, current_time, limit)
         )
         rows = database.execute(
-            "SELECT id, session_id, asr_text, committed_text, corrected_text, "
-            "event_revision, processed_revision, first_observed_at, "
+            "SELECT id, session_id, asr_text, polish_textbox_context, committed_text, "
+            "corrected_text, event_revision, processed_revision, first_observed_at, "
             "last_observed_at, attempt_count, last_error FROM correction_events "
             "WHERE event_revision > processed_revision "
             "AND trim(corrected_text) <> '' "
@@ -268,6 +275,11 @@ def _event_from_row(row: sqlite3.Row) -> CorrectionEvent:
         id=int(row["id"]),
         session_id=str(row["session_id"]),
         asr_text=str(row["asr_text"]),
+        polish_textbox_context=(
+            str(row["polish_textbox_context"])
+            if row["polish_textbox_context"] is not None
+            else None
+        ),
         committed_text=str(row["committed_text"]),
         corrected_text=str(row["corrected_text"]),
         event_revision=int(row["event_revision"]),

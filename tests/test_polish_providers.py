@@ -456,6 +456,28 @@ def test_openai_compatible_provider_honors_request_level_json_mode(
     ]
 
 
+def test_openai_compatible_request_extra_body_overrides_provider_default() -> None:
+    provider = OpenAICompatiblePolishProvider(
+        PolishProviderConfig(
+            name="openai_compatible",
+            api_key="test-key",
+            base_url="https://api.xiaomimimo.com/v1",
+            timeout_s=10,
+            options={"extra_body": {"thinking": {"type": "disabled"}}},
+        )
+    )
+
+    body = provider._build_body(
+        PolishCompletionRequest(
+            model="mimo-v2.5",
+            messages=[{"role": "user", "content": "data"}],
+            extra_body={"thinking": {"type": "enabled"}},
+        )
+    )
+
+    assert body["thinking"] == {"type": "enabled"}
+
+
 def test_openrouter_provider_falls_back_to_nonstream(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
