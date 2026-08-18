@@ -542,13 +542,46 @@ def test_failed_reflection_uses_retry_backoff():
     mark_correction_failure(
         events,
         "ValueError",
+        error_detail="reflection response must contain a results array",
         now=20,
         base_delay_seconds=10,
         max_delay_seconds=60,
     )
 
     assert lease_due_corrections(now=29, settle_seconds=0) == []
-    assert len(lease_due_corrections(now=30, settle_seconds=0)) == 1
+    retried = lease_due_corrections(now=30, settle_seconds=0)
+    assert len(retried) == 1
+    assert retried[0].last_error == (
+        "ValueError: reflection response must contain a results array"
+    )
+
+
+def test_manual_reflection_can_bypass_retry_backoff():
+    record_correction(
+        session_id="session-1",
+        asr_text="原文",
+        committed_text="原文",
+        corrected_text="修改",
+        observed_at=10,
+    )
+    events = lease_due_corrections(now=20, settle_seconds=0)
+    mark_correction_failure(
+        events,
+        "ValueError",
+        now=20,
+        base_delay_seconds=60,
+        max_delay_seconds=60,
+    )
+
+    assert lease_due_corrections(now=21, settle_seconds=0) == []
+    forced = lease_due_corrections(
+        now=21,
+        settle_seconds=0,
+        ignore_retry_delay=True,
+    )
+
+    assert len(forced) == 1
+    assert forced[0].attempt_count == 1
 
 
 def test_schema_upgrade_adds_asr_column_to_existing_history(

@@ -387,6 +387,75 @@ def test_openai_compatible_provider_saves_nonstream_cache_usage(
     assert result.usage_is_final is True
 
 
+def test_openai_compatible_provider_honors_request_level_json_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.polish.providers.openai_compatible as compatible_provider
+
+    posted_bodies: list[dict[str, Any]] = []
+
+    class _FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": '{"results":[]}'}}]}
+
+    class _CaptureClient(_FakeAsyncClient):
+        async def post(self, *_args: Any, **kwargs: Any) -> _FakeResponse:
+            posted_bodies.append(kwargs["json"])
+            return _FakeResponse()
+
+    monkeypatch.setattr(compatible_provider.httpx, "AsyncClient", _CaptureClient)
+    monkeypatch.setattr(
+        compatible_provider,
+        "aconnect_sse",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("non-streaming request must not open SSE")
+        ),
+    )
+
+    async def run_case() -> PolishCompletionResult:
+        provider = OpenAICompatiblePolishProvider(
+            PolishProviderConfig(
+                name="openai_compatible",
+                api_key="test-key",
+                base_url="https://api.xiaomimimo.com/v1",
+                timeout_s=10,
+                options={"extra_body": {"thinking": {"type": "disabled"}}},
+            )
+        )
+        try:
+            return await provider.complete(
+                PolishCompletionRequest(
+                    model="mimo-v2.5",
+                    messages=[{"role": "user", "content": "data"}],
+                    temperature=1,
+                    max_output_tokens=2048,
+                    stream=False,
+                    response_format={"type": "json_object"},
+                )
+            )
+        finally:
+            await provider.close()
+
+    result = asyncio.run(run_case())
+
+    assert result.text == '{"results":[]}'
+    assert result.termination_reason == PolishTerminationReason.PROVIDER_DONE
+    assert posted_bodies == [
+        {
+            "thinking": {"type": "disabled"},
+            "model": "mimo-v2.5",
+            "messages": [{"role": "user", "content": "data"}],
+            "stream": False,
+            "temperature": 1,
+            "max_tokens": 2048,
+            "response_format": {"type": "json_object"},
+        }
+    ]
+
+
 def test_openrouter_provider_falls_back_to_nonstream(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

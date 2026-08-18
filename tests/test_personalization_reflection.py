@@ -1,6 +1,9 @@
 import asyncio
 import contextlib
+import hashlib
 import json
+import logging
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +28,8 @@ from src.polish.providers.base import PolishCompletionResult
 @pytest.fixture(autouse=True)
 def isolate_state_database(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(state_db, "database_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(reflection, "_REFLECTION_WAKE_EVENT", None)
+    monkeypatch.setattr(reflection, "_MANUAL_REFLECTION_REQUESTED", False)
 
 
 def _event() -> CorrectionEvent:
@@ -78,6 +83,25 @@ def test_parse_reflection_response_requires_exact_event_coverage():
         parse_reflection_response(_response(999, event.event_revision), [event])
 
 
+def test_parse_reflection_response_accepts_complete_singleton_object():
+    event = _event()
+    singleton = json.loads(_response(event.id, event.event_revision))["results"][0]
+
+    outcomes = parse_reflection_response(json.dumps(singleton), [event])
+
+    assert len(outcomes) == 1
+    assert outcomes[0].event_id == event.id
+    assert outcomes[0].event_revision == event.event_revision
+    assert outcomes[0].classification == "preference"
+
+
+def test_parse_reflection_response_rejects_incomplete_singleton_object():
+    event = _event()
+
+    with pytest.raises(ValueError, match="results array"):
+        parse_reflection_response('{"classification":"discard"}', [event])
+
+
 def test_non_preference_result_must_not_smuggle_preference_payload():
     event = _event()
     payload = json.loads(_response(event.id, event.event_revision))
@@ -98,6 +122,22 @@ def test_reflection_payload_only_exposes_user_edit_boundary():
     assert "casing|punctuation" not in messages[0]["content"]
 
 
+def test_reflection_retry_includes_safe_previous_failure():
+    event = replace(
+        _event(),
+        attempt_count=1,
+        last_error="ValueError: reflection response must contain a results array",
+    )
+
+    messages = _build_reflection_messages([event], 1000)
+    payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+
+    assert payload[0]["previous_failure"] == (
+        "ValueError: reflection response must contain a results array"
+    )
+    assert "只能用于修正本次输出格式" in messages[0]["content"]
+
+
 def test_reflection_response_discards_punctuation_preference():
     event = _event()
     payload = json.loads(_response(event.id, event.event_revision))
@@ -107,6 +147,65 @@ def test_reflection_response_discards_punctuation_preference():
 
     assert outcomes[0].classification == "discard"
     assert outcomes[0].proposal is None
+
+
+def test_reflection_response_format_defaults_off_and_reads_config(monkeypatch):
+    monkeypatch.setattr(
+        "src.polish.llm_polish._cfg",
+        lambda: {"personalization": {"enabled": True, "reflection": {}}},
+    )
+    assert reflection.get_reflection_settings().response_format_enabled is False
+
+    monkeypatch.setattr(
+        "src.polish.llm_polish._cfg",
+        lambda: {
+            "personalization": {
+                "enabled": True,
+                "reflection": {"response_format_enabled": True},
+            }
+        },
+    )
+    assert reflection.get_reflection_settings().response_format_enabled is True
+
+
+def test_reflection_settle_seconds_defaults_to_30(monkeypatch):
+    monkeypatch.setattr(
+        "src.polish.llm_polish._cfg",
+        lambda: {"personalization": {"enabled": True, "reflection": {}}},
+    )
+
+    assert reflection.get_reflection_settings().settle_seconds == 30.0
+
+
+def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
+    lease_options: list[tuple[float, bool]] = []
+    monkeypatch.setattr(
+        reflection,
+        "get_reflection_settings",
+        lambda: ReflectionSettings(enabled=True, poll_seconds=60),
+    )
+    monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
+
+    def fake_lease_due_corrections(**kwargs):
+        lease_options.append((kwargs["settle_seconds"], kwargs["ignore_retry_delay"]))
+        return []
+
+    monkeypatch.setattr(reflection, "lease_due_corrections", fake_lease_due_corrections)
+
+    async def exercise() -> dict[str, object]:
+        worker = asyncio.create_task(reflection.run_reflection_worker())
+        while len(lease_options) < 1:
+            await asyncio.sleep(0)
+        result = reflection.request_manual_reflection()
+        while len(lease_options) < 2:
+            await asyncio.sleep(0)
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
+        return result
+
+    assert asyncio.run(exercise()) == {"accepted": True, "queued": False}
+    assert lease_options == [(30.0, False), (0.0, True)]
 
 
 def test_process_batch_persists_valid_provider_response(monkeypatch):
@@ -119,8 +218,72 @@ def test_process_batch_persists_valid_provider_response(monkeypatch):
     )
     events = lease_due_corrections(now=2, settle_seconds=0)
 
+    requests = []
+
     class FakeProvider:
         async def complete(self, request):
+            requests.append(request)
+            return PolishCompletionResult(
+                _response(events[0].id, events[0].event_revision),
+                200,
+            )
+
+    async def fake_get_provider(config):
+        return FakeProvider()
+
+    context = SimpleNamespace(
+        provider_name="openai_compatible",
+        api_key="test-key",
+        base_url="https://example.test",
+        model="test-model",
+        timeout_s=5.0,
+        provider_options={"reuse_client": True},
+    )
+    monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
+    monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
+
+    asyncio.run(
+        _process_reflection_batch(
+            events,
+            ReflectionSettings(
+                settle_seconds=0,
+                retry_base_seconds=1,
+                response_format_enabled=True,
+            ),
+        )
+    )
+
+    with state_db.connection() as database:
+        correction = database.execute(
+            "SELECT event_revision, processed_revision FROM correction_events"
+        ).fetchone()
+        preference = database.execute(
+            "SELECT preferred_value, status FROM learned_preferences"
+        ).fetchone()
+        run = database.execute("SELECT outcome FROM reflection_runs").fetchone()
+    assert tuple(correction) == (1, 1)
+    assert tuple(preference) == ("TypeScript", "active")
+    assert run["outcome"] == "success"
+    assert len(requests) == 1
+    assert requests[0].stream is False
+    assert requests[0].response_format == {"type": "json_object"}
+    assert requests[0].temperature == ReflectionSettings().temperature
+
+
+def test_process_batch_omits_response_format_when_disabled(monkeypatch):
+    record_correction(
+        session_id="session-1",
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="TypeScript",
+        observed_at=1,
+    )
+    events = lease_due_corrections(now=2, settle_seconds=0)
+    requests = []
+
+    class FakeProvider:
+        async def complete(self, request):
+            requests.append(request)
             return PolishCompletionResult(
                 _response(events[0].id, events[0].event_revision),
                 200,
@@ -147,20 +310,11 @@ def test_process_batch_persists_valid_provider_response(monkeypatch):
         )
     )
 
-    with state_db.connection() as database:
-        correction = database.execute(
-            "SELECT event_revision, processed_revision FROM correction_events"
-        ).fetchone()
-        preference = database.execute(
-            "SELECT preferred_value, status FROM learned_preferences"
-        ).fetchone()
-        run = database.execute("SELECT outcome FROM reflection_runs").fetchone()
-    assert tuple(correction) == (1, 1)
-    assert tuple(preference) == ("TypeScript", "active")
-    assert run["outcome"] == "success"
+    assert len(requests) == 1
+    assert requests[0].response_format is None
 
 
-def test_process_batch_keeps_invalid_response_retryable(monkeypatch):
+def test_process_batch_keeps_invalid_response_retryable(monkeypatch, caplog):
     record_correction(
         session_id="session-1",
         asr_text="原文",
@@ -188,16 +342,17 @@ def test_process_batch_keeps_invalid_response_retryable(monkeypatch):
     monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
     monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
 
-    asyncio.run(
-        _process_reflection_batch(
-            events,
-            ReflectionSettings(
-                settle_seconds=0,
-                retry_base_seconds=1,
-                retry_max_seconds=10,
-            ),
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(
+            _process_reflection_batch(
+                events,
+                ReflectionSettings(
+                    settle_seconds=0,
+                    retry_base_seconds=1,
+                    retry_max_seconds=10,
+                ),
+            )
         )
-    )
 
     with state_db.connection() as database:
         correction = database.execute(
@@ -212,6 +367,25 @@ def test_process_batch_keeps_invalid_response_retryable(monkeypatch):
     assert correction["next_attempt_at"] > 0
     assert correction["lease_until"] == 0
     assert tuple(run) == ("failure", "JSONDecodeError")
+    failure = next(
+        record
+        for record in caplog.records
+        if getattr(record, "diagnostic_event", None)
+        == "personalization.reflection.failed"
+    )
+    assert failure.getMessage() == "个性化反思处理失败"
+    assert failure.diagnostic_fields == {
+        "provider": "openai_compatible",
+        "model": "test-model",
+        "event_count": 1,
+        "error_type": "JSONDecodeError",
+        "error_detail": "Expecting value at line 1 column 1",
+        "response_status_code": 200,
+        "response_chars": 8,
+        "response_hash": hashlib.sha256(b"not json").hexdigest()[:16],
+        "termination_reason": "provider_done",
+    }
+    assert "not json" not in caplog.text
 
 
 def test_foreground_cancellation_of_request_does_not_stop_worker(monkeypatch):

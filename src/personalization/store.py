@@ -68,6 +68,7 @@ class CorrectionEvent:
     first_observed_at: float
     last_observed_at: float
     attempt_count: int
+    last_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,25 +221,33 @@ def record_correction(
 def lease_due_corrections(
     *,
     now: float | None = None,
-    settle_seconds: float = 120.0,
+    settle_seconds: float = 30.0,
     batch_size: int = 6,
     lease_seconds: float = 180.0,
+    ignore_retry_delay: bool = False,
 ) -> list[CorrectionEvent]:
     current_time = time.time() if now is None else float(now)
     cutoff = current_time - max(0.0, float(settle_seconds))
     limit = max(1, min(50, int(batch_size)))
     with state_db.connection() as database:
         database.execute("BEGIN IMMEDIATE")
+        retry_clause = "" if ignore_retry_delay else "AND next_attempt_at <= ? "
+        parameters: tuple[float | int, ...] = (
+            (cutoff, current_time, limit)
+            if ignore_retry_delay
+            else (cutoff, current_time, current_time, limit)
+        )
         rows = database.execute(
             "SELECT id, session_id, asr_text, committed_text, corrected_text, "
             "event_revision, processed_revision, first_observed_at, "
-            "last_observed_at, attempt_count FROM correction_events "
+            "last_observed_at, attempt_count, last_error FROM correction_events "
             "WHERE event_revision > processed_revision "
             "AND trim(corrected_text) <> '' "
             "AND corrected_text <> committed_text "
-            "AND last_observed_at <= ? AND next_attempt_at <= ? "
+            "AND last_observed_at <= ? "
+            f"{retry_clause}"
             "AND lease_until <= ? ORDER BY last_observed_at, id LIMIT ?",
-            (cutoff, current_time, current_time, limit),
+            parameters,
         ).fetchall()
         if rows:
             lease_until = current_time + max(10.0, float(lease_seconds))
@@ -266,6 +275,7 @@ def _event_from_row(row: sqlite3.Row) -> CorrectionEvent:
         first_observed_at=float(row["first_observed_at"]),
         last_observed_at=float(row["last_observed_at"]),
         attempt_count=int(row["attempt_count"]),
+        last_error=(str(row["last_error"]) if row["last_error"] is not None else None),
     )
 
 
@@ -285,6 +295,7 @@ def mark_correction_failure(
     events: Sequence[CorrectionEvent],
     error_type: str,
     *,
+    error_detail: str | None = None,
     now: float | None = None,
     base_delay_seconds: float = 60.0,
     max_delay_seconds: float = 3600.0,
@@ -292,6 +303,13 @@ def mark_correction_failure(
     if not events:
         return
     current_time = time.time() if now is None else float(now)
+    safe_error_type = (error_type or "unknown").strip() or "unknown"
+    safe_error_detail = " ".join(str(error_detail or "").split())
+    failure_info = (
+        f"{safe_error_type}: {safe_error_detail}"
+        if safe_error_detail
+        else safe_error_type
+    )[:500]
     rows: list[tuple[int, float, str, int, int]] = []
     for event in events:
         attempts = event.attempt_count + 1
@@ -303,7 +321,7 @@ def mark_correction_failure(
             (
                 attempts,
                 current_time + delay,
-                (error_type or "unknown")[:200],
+                failure_info,
                 event.id,
                 event.event_revision,
             )

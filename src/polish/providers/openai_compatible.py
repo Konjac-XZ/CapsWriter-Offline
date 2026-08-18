@@ -106,6 +106,13 @@ class OpenAICompatiblePolishProvider:
         }
         url = build_chat_completions_url(self._config.base_url)
 
+        if not request.stream:
+            return await self._nonstream(
+                url,
+                headers,
+                body,
+                termination_reason=PolishTerminationReason.PROVIDER_DONE,
+            )
         try:
             result = await self._stream(
                 url,
@@ -128,13 +135,15 @@ class OpenAICompatiblePolishProvider:
             {
                 "model": request.model,
                 "messages": list(request.messages),
-                "stream": True,
+                "stream": request.stream,
             }
         )
         if request.temperature is not None:
             body["temperature"] = request.temperature
         if request.max_output_tokens is not None:
             body["max_tokens"] = request.max_output_tokens
+        if request.response_format is not None:
+            body["response_format"] = dict(request.response_format)
         return body
 
     async def _stream(
@@ -243,6 +252,10 @@ class OpenAICompatiblePolishProvider:
         url: str,
         headers: dict[str, str],
         body: dict[str, Any],
+        *,
+        termination_reason: PolishTerminationReason = (
+            PolishTerminationReason.NONSTREAM_FALLBACK
+        ),
     ) -> PolishCompletionResult:
         nonstream_body = dict(body)
         nonstream_body["stream"] = False
@@ -251,7 +264,7 @@ class OpenAICompatiblePolishProvider:
             return PolishCompletionResult(
                 None,
                 response.status_code,
-                termination_reason=PolishTerminationReason.NONSTREAM_FALLBACK,
+                termination_reason=termination_reason,
             )
         usage = None
         try:
@@ -267,5 +280,5 @@ class OpenAICompatiblePolishProvider:
             text,
             response.status_code,
             usage,
-            PolishTerminationReason.NONSTREAM_FALLBACK,
+            termination_reason,
         )

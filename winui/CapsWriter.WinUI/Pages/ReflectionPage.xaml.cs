@@ -18,6 +18,7 @@ public sealed partial class ReflectionPage : Page
     private bool _subscribed;
     private bool _loadingPreferences;
     private bool _mutatingPreferences;
+    private bool _startingLearning;
     private bool _pageLoaded;
     private double _lastAppliedReflectionCompletion = double.MinValue;
     private double? _pendingReflectionCompletion;
@@ -91,6 +92,7 @@ public sealed partial class ReflectionPage : Page
             : $"{FormatOutcome(run.Outcome)} · {run.Provider} / {run.Model} · {run.EventCount} 条事件";
         RuntimeDetailText.Text = $"当前批次 {state.ActiveEventCount} 条"
             + (string.IsNullOrWhiteSpace(state.LastErrorType) ? string.Empty : $" · 最近错误 {state.LastErrorType}");
+        UpdateStartLearningButtonState(state);
     }
 
     private void QueueAutomaticPreferenceRefresh(ReflectionState state)
@@ -186,6 +188,59 @@ public sealed partial class ReflectionPage : Page
 
     private async void ReloadPreferences_Click(object sender, RoutedEventArgs e) =>
         await LoadPreferencesAsync();
+
+    private async void StartLearning_Click(object sender, RoutedEventArgs e)
+    {
+        if (_startingLearning)
+        {
+            return;
+        }
+        _startingLearning = true;
+        StartLearningButton.IsEnabled = false;
+        try
+        {
+            System.Text.Json.JsonElement result = await _client.StartPersonalizationLearningAsync();
+            bool accepted = result.TryGetProperty("accepted", out System.Text.Json.JsonElement acceptedValue)
+                && acceptedValue.ValueKind is System.Text.Json.JsonValueKind.True;
+            if (!accepted)
+            {
+                string reason = result.TryGetProperty("reason", out System.Text.Json.JsonElement reasonValue)
+                    ? reasonValue.GetString() ?? "unknown"
+                    : "unknown";
+                throw new InvalidOperationException($"Python 后端未接受学习请求：{reason}");
+            }
+            bool queued = result.TryGetProperty("queued", out System.Text.Json.JsonElement queuedValue)
+                && queuedValue.ValueKind is System.Text.Json.JsonValueKind.True;
+            PhaseText.Text = queued ? "等待前台空闲" : "正在检查";
+        }
+        catch (Exception exception)
+        {
+            string eventId = _client.ReportLocalException(
+                "personalization.manual_start_failed",
+                "开始学习失败",
+                exception);
+            ContentDialog error = new()
+            {
+                XamlRoot = XamlRoot,
+                Title = "开始学习失败",
+                Content = $"操作失败（事件 {eventId}）",
+                CloseButtonText = "关闭",
+            };
+            await error.ShowAsync();
+        }
+        finally
+        {
+            _startingLearning = false;
+            UpdateStartLearningButtonState(_client.LastSnapshot?.Reflection);
+        }
+    }
+
+    private void UpdateStartLearningButtonState(ReflectionState? state)
+    {
+        StartLearningButton.IsEnabled = !_startingLearning
+            && state?.Enabled is true
+            && !string.Equals(state.Phase, "processing", StringComparison.Ordinal);
+    }
 
     private async void ClearPersonalization_Click(object sender, RoutedEventArgs e)
     {

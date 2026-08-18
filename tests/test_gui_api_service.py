@@ -219,6 +219,20 @@ def test_get_learned_preferences_is_loaded_on_demand(monkeypatch):
     }
 
 
+def test_start_personalization_learning_is_dispatched(monkeypatch):
+    monkeypatch.setattr(
+        service,
+        "request_manual_reflection",
+        lambda: {"accepted": True, "queued": False},
+    )
+
+    result = asyncio.run(
+        service._dispatch_command("start_personalization_learning", {})
+    )
+
+    assert result == {"accepted": True, "queued": False}
+
+
 def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
     calls = []
     monkeypatch.setattr(

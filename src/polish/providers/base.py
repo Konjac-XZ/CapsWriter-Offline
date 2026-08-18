@@ -30,6 +30,8 @@ class PolishCompletionRequest:
     temperature: float | None = None
     max_output_tokens: int | None = None
     source_text: str | None = None
+    stream: bool = True
+    response_format: Mapping[str, Any] | None = None
 
 
 class PolishTerminationReason(StrEnum):

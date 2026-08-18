@@ -30,7 +30,10 @@ from src.gui_api.configuration import (
 )
 from src.gui_api.lexicon import update_lexicon_editor_text
 from src.gui_api.tsf_versions import inspect_tsf_dll_versions
-from src.personalization.reflection import get_reflection_status_snapshot
+from src.personalization.reflection import (
+    get_reflection_status_snapshot,
+    request_manual_reflection,
+)
 from src.personalization.store import (
     clear_personalization_data,
     create_learned_preference,
@@ -162,6 +165,8 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
             status=str(payload.get("status", "all")),
             sort=str(payload.get("sort", "usage_desc")),
         )
+    if command == "start_personalization_learning":
+        return request_manual_reflection()
     if command == "create_learned_preference":
         avoid_values = payload.get("avoid_values", [])
         keywords = payload.get("keywords", [])
