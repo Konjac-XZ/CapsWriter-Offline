@@ -24,7 +24,7 @@
                 <FontIcon
                     FontFamily="{StaticResource SymbolThemeFontFamily}"
                     FontSize="16"
-                    Glyph="&#xE721;" />
+                    Glyph="&#xE72C;" />
             </Button>
         </Grid>
 
