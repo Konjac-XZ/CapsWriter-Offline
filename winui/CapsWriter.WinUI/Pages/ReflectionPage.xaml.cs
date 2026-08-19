@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
+using CapsWriter.Diagnostics;
 using CapsWriter_WinUI.Models;
 using CapsWriter_WinUI.Services;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -11,6 +13,7 @@ public sealed partial class ReflectionPage : Page
 {
     private const int PreferencePageSize = 20;
     private readonly PythonServiceClient _client;
+    private readonly DispatcherQueueTimer _preferenceSearchTimer;
     private IReadOnlyList<LearnedPreferenceState> _allPreferences = [];
     private ScrollViewer? _preferencesScrollViewer;
     private int _filteredPreferenceTotal;
@@ -31,7 +34,11 @@ public sealed partial class ReflectionPage : Page
         InitializeComponent();
         PreferencesList.ItemsSource = Preferences;
         _client = ((App)Application.Current).ServiceClient;
-        StatusFilter.SelectedIndex = 0;
+        _preferenceSearchTimer = DispatcherQueue.CreateTimer();
+        _preferenceSearchTimer.Interval = TimeSpan.FromMilliseconds(300);
+        _preferenceSearchTimer.IsRepeating = false;
+        _preferenceSearchTimer.Tick += PreferenceSearchTimer_Tick;
+        StatusFilter.SelectedIndex = 1;
         PreferenceSort.SelectedIndex = 0;
         _preferenceControlsReady = true;
     }
@@ -61,6 +68,7 @@ public sealed partial class ReflectionPage : Page
     {
         _pageLoaded = false;
         _pendingReflectionCompletion = null;
+        _preferenceSearchTimer.Stop();
         if (!_subscribed)
         {
             return;
@@ -83,15 +91,13 @@ public sealed partial class ReflectionPage : Page
 
     private void Apply(ReflectionState state)
     {
-        PhaseText.Text = state.Enabled ? FormatPhase(state.Phase) : "已关闭";
+        string phase = state.Enabled ? FormatPhase(state.Phase) : "已关闭";
+        PhaseText.Text = state.Enabled
+            && string.Equals(state.Phase, "processing", StringComparison.Ordinal)
+                ? $"{phase}（{state.ActiveEventCount} 个）"
+                : phase;
         PendingText.Text = (state.Storage?.Corrections.Pending ?? 0).ToString();
         PreferenceText.Text = (state.Storage?.Preferences.Values.Sum() ?? 0).ToString();
-        ReflectionRunState? run = state.Storage?.LatestRun;
-        LatestRunText.Text = run is null
-            ? "还没有反思运行记录"
-            : $"{FormatOutcome(run.Outcome)} · {run.Provider} / {run.Model} · {run.EventCount} 条事件";
-        RuntimeDetailText.Text = $"当前批次 {state.ActiveEventCount} 条"
-            + (string.IsNullOrWhiteSpace(state.LastErrorType) ? string.Empty : $" · 最近错误 {state.LastErrorType}");
         UpdateStartLearningButtonState(state);
     }
 
@@ -136,11 +142,14 @@ public sealed partial class ReflectionPage : Page
                 {
                     continue;
                 }
-                int requestedCount = Math.Max(PreferencePageSize, _allPreferences.Count);
+                int requestedCount = LearnedPreferenceRefreshPolicy.GetRequestCount(
+                    _allPreferences.Count,
+                    PreferencePageSize);
                 bool refreshed = await LoadPreferencesAsync(
                     requestedCount,
                     showProgress: false,
-                    preserveExistingOnFailure: true);
+                    preserveExistingOnFailure: true,
+                    preserveLoadedPrefix: true);
                 if (!refreshed)
                 {
                     if (_pageLoaded)
@@ -181,7 +190,7 @@ public sealed partial class ReflectionPage : Page
     }
 
     private static double? SuccessfulReflectionCompletion(ReflectionState state) =>
-        string.Equals(state.LastOutcome, "success", StringComparison.Ordinal)
+        LearnedPreferenceRefreshPolicy.CanChangePreferences(state.LastOutcome)
         && state.LastCompletedAt is double completion
             ? completion
             : null;
@@ -478,7 +487,8 @@ public sealed partial class ReflectionPage : Page
     private async Task<bool> LoadPreferencesAsync(
         int requestedCount = PreferencePageSize,
         bool showProgress = true,
-        bool preserveExistingOnFailure = false)
+        bool preserveExistingOnFailure = false,
+        bool preserveLoadedPrefix = false)
     {
         if (_loadingPreferences)
         {
@@ -503,12 +513,24 @@ public sealed partial class ReflectionPage : Page
                 Math.Clamp(requestedCount, PreferencePageSize, 500),
                 0,
                 status,
-                sort);
+                sort,
+                PreferenceSearchBox.Text.Trim());
             if (!showProgress && !_pageLoaded)
             {
                 return false;
             }
-            _allPreferences = result.Items;
+            if (preserveLoadedPrefix)
+            {
+                int retainedCount = LearnedPreferenceRefreshPolicy.GetRetainedPrefixCount(
+                    _allPreferences.Select(preference => preference.Id).ToList(),
+                    result.Items.Select(preference => preference.Id).ToList(),
+                    _allPreferences.Count);
+                _allPreferences = result.Items.Take(retainedCount).ToList();
+            }
+            else
+            {
+                _allPreferences = result.Items;
+            }
             _filteredPreferenceTotal = result.FilteredTotal;
             SynchronizePreferences(_allPreferences);
             UpdatePreferenceListState();
@@ -565,6 +587,61 @@ public sealed partial class ReflectionPage : Page
         }
     }
 
+    private void OpenPreferenceSearch_Click(object sender, RoutedEventArgs e)
+    {
+        OpenPreferenceSearchButton.Visibility = Visibility.Collapsed;
+        StatusFilter.Visibility = Visibility.Collapsed;
+        PreferenceSort.Visibility = Visibility.Collapsed;
+        PreferenceSearchPanel.Visibility = Visibility.Visible;
+        PreferenceSearchBox.Focus(FocusState.Programmatic);
+    }
+
+    private async void ClosePreferenceSearch_Click(object sender, RoutedEventArgs e)
+    {
+        _preferenceSearchTimer.Stop();
+        bool hadQuery = !string.IsNullOrWhiteSpace(PreferenceSearchBox.Text);
+        PreferenceSearchBox.Text = string.Empty;
+        PreferenceSearchPanel.Visibility = Visibility.Collapsed;
+        OpenPreferenceSearchButton.Visibility = Visibility.Visible;
+        StatusFilter.Visibility = Visibility.Visible;
+        PreferenceSort.Visibility = Visibility.Visible;
+        if (hadQuery)
+        {
+            if (_loadingPreferences)
+            {
+                _preferenceSearchTimer.Start();
+            }
+            else
+            {
+                await LoadPreferencesAsync();
+            }
+        }
+    }
+
+    private void PreferenceSearchBox_TextChanged(
+        AutoSuggestBox sender,
+        AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (!_preferenceControlsReady
+            || args.Reason is not AutoSuggestionBoxTextChangeReason.UserInput)
+        {
+            return;
+        }
+        _preferenceSearchTimer.Stop();
+        _preferenceSearchTimer.Start();
+    }
+
+    private async void PreferenceSearchTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        sender.Stop();
+        if (_loadingPreferences)
+        {
+            sender.Start();
+            return;
+        }
+        await LoadPreferencesAsync();
+    }
+
     private async Task LoadNextPreferencePageAsync()
     {
         if (_loadingPreferences || _allPreferences.Count >= _filteredPreferenceTotal)
@@ -581,7 +658,8 @@ public sealed partial class ReflectionPage : Page
                 PreferencePageSize,
                 _allPreferences.Count,
                 SelectedTag(StatusFilter, "all"),
-                SelectedTag(PreferenceSort, "updated_desc"));
+                SelectedTag(PreferenceSort, "updated_desc"),
+                PreferenceSearchBox.Text.Trim());
             _allPreferences = _allPreferences
                 .Concat(result.Items)
                 .DistinctBy(preference => preference.Id)
@@ -613,7 +691,9 @@ public sealed partial class ReflectionPage : Page
     private void UpdatePreferenceListState()
     {
         DisplayedPreferenceCountText.Text = $"{Preferences.Count} / {_filteredPreferenceTotal}";
-        EmptyPreferencesText.Text = "还没有学习到偏好";
+        bool hasFilter = !string.IsNullOrWhiteSpace(PreferenceSearchBox.Text)
+            || !string.Equals(SelectedTag(StatusFilter, "all"), "all", StringComparison.Ordinal);
+        EmptyPreferencesText.Text = hasFilter ? "没有匹配的偏好" : "还没有学习到偏好";
         EmptyPreferencesText.Visibility = Preferences.Count == 0
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -732,10 +812,4 @@ public sealed partial class ReflectionPage : Page
         _ => phase,
     };
 
-    private static string FormatOutcome(string outcome) => outcome switch
-    {
-        "success" => "成功",
-        "failure" => "失败",
-        _ => outcome,
-    };
 }

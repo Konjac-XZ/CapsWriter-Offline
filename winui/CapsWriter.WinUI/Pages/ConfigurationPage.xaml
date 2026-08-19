@@ -135,7 +135,18 @@
             <StackPanel Padding="28,20,28,28" Spacing="14">
             <Grid>
                 <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="Prompt 与配置" />
-                <Button HorizontalAlignment="Right" VerticalAlignment="Center" Click="Reload_Click" Content="重新加载" />
+                <Button
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Center"
+                    AutomationProperties.Name="重新加载"
+                    Click="Reload_Click"
+                    Style="{StaticResource CompactIconButtonStyle}"
+                    ToolTipService.ToolTip="重新加载">
+                    <FontIcon
+                        FontFamily="{StaticResource SymbolThemeFontFamily}"
+                        FontSize="16"
+                        Glyph="&#xE72C;" />
+                </Button>
             </Grid>
 
             <InfoBar x:Name="StatusBar" IsClosable="False" IsOpen="False" />
@@ -172,7 +183,17 @@
                     </Grid.RowDefinitions>
                     <Grid>
                         <TextBlock VerticalAlignment="Center" Style="{StaticResource SubtitleTextBlockStyle}" Text="最近上屏内容" />
-                        <Button HorizontalAlignment="Right" Click="ClearHistory_Click" Content="清空" Style="{StaticResource SubtleButtonStyle}" />
+                        <Button
+                            HorizontalAlignment="Right"
+                            AutomationProperties.Name="清空最近上屏内容"
+                            Click="ClearHistory_Click"
+                            Style="{StaticResource CompactIconButtonStyle}"
+                            ToolTipService.ToolTip="清空最近上屏内容">
+                            <FontIcon
+                                FontFamily="{StaticResource SymbolThemeFontFamily}"
+                                FontSize="16"
+                                Glyph="&#xE74D;" />
+                        </Button>
                     </Grid>
                     <Grid Grid.Row="1" MinHeight="76">
                         <ListView x:Name="PolishHistoryList" MaxHeight="260" SelectionMode="None">

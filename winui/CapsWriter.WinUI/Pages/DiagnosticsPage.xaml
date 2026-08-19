@@ -9,7 +9,18 @@
         <StackPanel Padding="28,20,28,28" Spacing="14">
             <Grid>
                 <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="诊断" />
-                <Button HorizontalAlignment="Right" VerticalAlignment="Center" Click="Refresh_Click" Content="刷新" />
+                <Button
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Center"
+                    AutomationProperties.Name="刷新诊断"
+                    Click="Refresh_Click"
+                    Style="{StaticResource CompactIconButtonStyle}"
+                    ToolTipService.ToolTip="刷新诊断">
+                    <FontIcon
+                        FontFamily="{StaticResource SymbolThemeFontFamily}"
+                        FontSize="16"
+                        Glyph="&#xE72C;" />
+                </Button>
             </Grid>
 
             <InfoBar x:Name="StatusBar" IsClosable="False" IsOpen="False" />
