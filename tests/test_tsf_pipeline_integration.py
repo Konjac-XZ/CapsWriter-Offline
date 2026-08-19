@@ -214,7 +214,10 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
         context = type(
             "RequestContext",
             (),
-            {"textbox_context": "前文<|caret|>后文"},
+            {
+                "textbox_context": "前文<|caret|>后文",
+                "history": ["更早上屏", "最近上屏"],
+            },
         )()
         kwargs["on_request_context"](context)
         return "润色后的文本"
@@ -267,6 +270,10 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
     assert timing["total_elapsed_ms"] >= timing["asr_elapsed_ms"]
     assert info_records[-1][2].startswith("总耗时：")
     assert finalized_calls[0][1]["polish_textbox_context"] == "前文<|caret|>后文"
+    assert finalized_calls[0][1]["polish_history_context"] == [
+        "更早上屏",
+        "最近上屏",
+    ]
 
 
 def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):

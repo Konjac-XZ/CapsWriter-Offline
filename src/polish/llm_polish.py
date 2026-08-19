@@ -292,6 +292,7 @@ def record_finalized_text(
     *,
     asr_text: str | None = None,
     polish_textbox_context: str | None = None,
+    polish_history_context: list[str] | tuple[str, ...] | None = None,
 ) -> None:
     """Append *text* to the rolling history buffer (called from recv_result).
 
@@ -337,6 +338,7 @@ def record_finalized_text(
                 current_text=current_text,
                 asr_text=(asr_text or text).strip(),
                 polish_textbox_context=polish_textbox_context,
+                polish_history_context=tuple(polish_history_context or ()),
                 session_id=session_id,
                 tracking_status=(
                     "unchanged"
@@ -370,6 +372,7 @@ def record_finalized_text(
                     session_id=session_id,
                     asr_text=(asr_text or text).strip(),
                     polish_textbox_context=polish_textbox_context,
+                    polish_history_context=polish_history_context,
                     committed_text=text.strip(),
                     corrected_text=current_text,
                 )
@@ -481,6 +484,7 @@ def update_finalized_text(session_id: str, current_text: str) -> bool:
                         session_id=session_id,
                         asr_text=item.asr_text,
                         polish_textbox_context=item.polish_textbox_context,
+                        polish_history_context=item.polish_history_context,
                         committed_text=item.original_text,
                         corrected_text=(
                             item.original_text if punctuation_only else normalized
@@ -1406,13 +1410,6 @@ async def polish_text(
 
     if not should_polish_text(text):
         return text
-
-    try:
-        from src.personalization.reflection import cancel_active_reflection
-
-        cancel_active_reflection()
-    except Exception:
-        pass
 
     context: PolishRequestContext | None = None
     if prepared_context is not None:

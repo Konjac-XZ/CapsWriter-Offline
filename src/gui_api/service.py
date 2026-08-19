@@ -164,6 +164,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
             offset=int(payload.get("offset", 0)),
             status=str(payload.get("status", "all")),
             sort=str(payload.get("sort", "usage_desc")),
+            query=str(payload.get("query", "")),
         )
     if command == "start_personalization_learning":
         return request_manual_reflection()

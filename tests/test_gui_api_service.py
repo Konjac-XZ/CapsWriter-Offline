@@ -207,6 +207,7 @@ def test_get_learned_preferences_is_loaded_on_demand(monkeypatch):
                 "offset": 60,
                 "status": "active",
                 "sort": "updated_desc",
+                "query": "Type Script",
             },
         )
     )
@@ -216,6 +217,7 @@ def test_get_learned_preferences_is_loaded_on_demand(monkeypatch):
         "offset": 60,
         "status": "active",
         "sort": "updated_desc",
+        "query": "Type Script",
     }
 
 

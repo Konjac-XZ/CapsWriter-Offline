@@ -15,7 +15,7 @@ from src.infra import state_db
 
 STATE_DIRECTORY_NAME = "State"
 STATE_FILE_NAME = "finalized_history.json"
-STATE_VERSION = 2
+STATE_VERSION = 3
 MAX_STORED_ITEMS = 100
 _LOGGER = logging.getLogger("capswriter.history")
 
@@ -31,6 +31,7 @@ class FinalizedHistoryItem:
     current_text: str
     asr_text: str = ""
     polish_textbox_context: str | None = None
+    polish_history_context: tuple[str, ...] = ()
     session_id: str | None = None
     tracking_status: str = "unchanged"
     committed_at: float = 0.0
@@ -52,8 +53,9 @@ def load_finalized_history() -> list[FinalizedHistoryItem]:
         _migrate_legacy_history()
         with state_db.connection() as database:
             rows = database.execute(
-                "SELECT session_id, asr_text, polish_textbox_context, original_text, "
-                "current_text, tracking_status, committed_at, modified_at "
+                "SELECT session_id, asr_text, polish_textbox_context, "
+                "polish_history_context_json, original_text, current_text, "
+                "tracking_status, committed_at, modified_at "
                 "FROM finalized_history "
                 "ORDER BY sequence DESC LIMIT ?",
                 (MAX_STORED_ITEMS,),
@@ -73,6 +75,9 @@ def load_finalized_history() -> list[FinalizedHistoryItem]:
             current_text=row["current_text"],
             asr_text=row["asr_text"],
             polish_textbox_context=row["polish_textbox_context"],
+            polish_history_context=_decode_history_context(
+                row["polish_history_context_json"]
+            ),
             session_id=row["session_id"],
             tracking_status=row["tracking_status"],
             committed_at=row["committed_at"],
@@ -88,10 +93,7 @@ def _load_legacy_items() -> list[FinalizedHistoryItem]:
     except (OSError, json.JSONDecodeError):
         return []
 
-    if not isinstance(payload, dict) or payload.get("version") not in {
-        1,
-        STATE_VERSION,
-    }:
+    if not isinstance(payload, dict) or payload.get("version") not in {1, 2, 3}:
         return []
     items = payload.get("items")
     if not isinstance(items, list):
@@ -112,6 +114,7 @@ def _load_legacy_items() -> list[FinalizedHistoryItem]:
             continue
         asr_text = item.get("asr_text")
         polish_textbox_context = item.get("polish_textbox_context")
+        polish_history_context = item.get("polish_history_context")
         session_id = item.get("session_id")
         tracking_status = item.get("tracking_status")
         if not isinstance(tracking_status, str) or tracking_status not in {
@@ -132,6 +135,9 @@ def _load_legacy_items() -> list[FinalizedHistoryItem]:
                     if isinstance(polish_textbox_context, str)
                     and polish_textbox_context.strip()
                     else None
+                ),
+                polish_history_context=_normalize_history_context(
+                    polish_history_context
                 ),
                 session_id=session_id if isinstance(session_id, str) else None,
                 tracking_status=tracking_status,
@@ -201,13 +207,15 @@ def _replace_history(items: Sequence[FinalizedHistoryItem]) -> None:
         database.execute("DELETE FROM finalized_history")
         database.executemany(
             "INSERT INTO finalized_history(session_id, asr_text, "
-            "polish_textbox_context, original_text, current_text, tracking_status, "
-            "committed_at, modified_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            "polish_textbox_context, polish_history_context_json, original_text, "
+            "current_text, tracking_status, committed_at, modified_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
                     item.session_id,
                     item.asr_text,
                     item.polish_textbox_context,
+                    _encode_history_context(item.polish_history_context),
                     item.original_text,
                     item.current_text,
                     item.tracking_status,
@@ -218,3 +226,27 @@ def _replace_history(items: Sequence[FinalizedHistoryItem]) -> None:
             ],
         )
         database.commit()
+
+
+def _normalize_history_context(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(
+        text for item in value if isinstance(item, str) and (text := item.strip())
+    )
+
+
+def _decode_history_context(value: object) -> tuple[str, ...]:
+    if not isinstance(value, str) or not value.strip():
+        return ()
+    try:
+        return _normalize_history_context(json.loads(value))
+    except json.JSONDecodeError:
+        return ()
+
+
+def _encode_history_context(value: object) -> str | None:
+    normalized = _normalize_history_context(value)
+    if not normalized:
+        return None
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))

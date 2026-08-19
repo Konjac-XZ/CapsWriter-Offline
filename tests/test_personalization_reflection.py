@@ -116,6 +116,7 @@ def test_reflection_payload_includes_asr_only_for_source_diagnosis():
         _event(),
         asr_text="Type Strip",
         polish_textbox_context="已有段落<|caret|>",
+        polish_history_context=("更早的上屏", "最近的上屏"),
     )
 
     messages = _build_reflection_messages([event], 1000)
@@ -123,13 +124,25 @@ def test_reflection_payload_includes_asr_only_for_source_diagnosis():
 
     assert payload[0]["asr_text"] == "Type Strip"
     assert payload[0]["polish_textbox_context"] == "已有段落<|caret|>"
+    assert payload[0]["polish_history_context"] == ["更早的上屏", "最近的上屏"]
     assert payload[0]["committed_text"] == "Type Script"
     assert payload[0]["corrected_text"] == "TypeScript"
     assert "asr_text 仅用于诊断" in messages[0]["content"]
     assert "它本身不是用户偏好证据" in messages[0]["content"]
     assert "不得根据 asr_text 到 committed_text" in messages[0]["content"]
     assert "不得从上下文本身提取偏好" in messages[0]["content"]
+    assert "实际提供给润色 LLM 的最近上屏历史快照" in messages[0]["content"]
+    assert (
+        "不得直接从 polish_history_context 中提取 preference" in messages[0]["content"]
+    )
     assert "必须返回 content_revision" in messages[0]["content"]
+    assert "直接差异只用于定位编辑位置" in messages[0]["content"]
+    assert "最短但语义完整、作用域安全" in messages[0]["content"]
+    assert "必要语义锚点是偏好规则本体的一部分" in messages[0]["content"]
+    assert "preferred_value 与每个 avoid_value 必须结构对齐" in messages[0]["content"]
+    assert "不能用来弥补过宽" in messages[0]["content"]
+    assert "非空的 keywords（retrieval keywords）数组" in messages[0]["content"]
+    assert "不得遗漏，也不得返回空数组" in messages[0]["content"]
     assert "不要输出confidence" in messages[0]["content"].replace(" ", "")
     assert "单纯的标点变化不应形成学习偏好" in messages[0]["content"]
     assert "casing|punctuation" not in messages[0]["content"]
@@ -185,6 +198,127 @@ def test_reflection_response_discards_punctuation_preference():
     assert outcomes[0].proposal is None
 
 
+@pytest.mark.parametrize(
+    ("committed_text", "corrected_text", "expected"),
+    [
+        (
+            "在本轮任务当中，涉及到数学关系的表示应当自觉使用 LaTeX 分隔符。",
+            "在本轮任务当中，涉及到数学关系的表示应当自觉使用 LaTeX",
+            True,
+        ),
+        ("Type Script", "TypeScript", False),
+        ("完整文本", "完整文本", False),
+        ("完整文本", "", True),
+    ],
+)
+def test_tip_prefix_truncation_detection(
+    committed_text: str, corrected_text: str, expected: bool
+) -> None:
+    event = replace(
+        _event(),
+        committed_text=committed_text,
+        corrected_text=corrected_text,
+    )
+
+    assert reflection._is_tip_prefix_truncation(event) is expected
+
+
+def test_process_batch_discards_tip_prefix_truncation_without_provider(monkeypatch):
+    committed_text = "在本轮任务当中，涉及到数学关系的表示应当自觉使用 LaTeX 分隔符。"
+    corrected_text = "在本轮任务当中，涉及到数学关系的表示应当自觉使用 LaTeX"
+    record_correction(
+        session_id="session-tip-prefix-truncation",
+        asr_text=committed_text,
+        committed_text=committed_text,
+        corrected_text=corrected_text,
+        observed_at=1,
+    )
+    events = lease_due_corrections(now=2, settle_seconds=0)
+
+    def fail_if_provider_is_prepared():
+        pytest.fail("TIP prefix truncation must be discarded before provider setup")
+
+    monkeypatch.setattr(
+        reflection,
+        "_prepare_background_context",
+        fail_if_provider_is_prepared,
+    )
+
+    asyncio.run(_process_reflection_batch(events, ReflectionSettings()))
+
+    with state_db.connection() as database:
+        correction = database.execute(
+            "SELECT event_revision, processed_revision, attempt_count, last_error "
+            "FROM correction_events"
+        ).fetchone()
+        preference_count = database.execute(
+            "SELECT COUNT(*) AS count FROM learned_preferences"
+        ).fetchone()["count"]
+        run = database.execute(
+            "SELECT provider, model, event_count, outcome FROM reflection_runs"
+        ).fetchone()
+    assert tuple(correction) == (1, 1, 0, None)
+    assert preference_count == 0
+    assert tuple(run) == (
+        "local",
+        "tip-prefix-truncation-filter",
+        1,
+        "success",
+    )
+
+
+def test_process_batch_sends_only_non_truncated_events_to_provider(monkeypatch):
+    truncated = replace(
+        _event(),
+        id=1,
+        session_id="session-truncated",
+        committed_text="应当自觉使用 LaTeX 分隔符。",
+        corrected_text="应当自觉使用 LaTeX",
+    )
+    regular = replace(
+        _event(),
+        id=2,
+        session_id="session-regular",
+    )
+    requested_event_ids: list[int] = []
+    applied_event_ids: list[list[int]] = []
+
+    class FakeProvider:
+        async def complete(self, request):
+            payload = json.loads(request.messages[1]["content"].split("\n", 1)[1])
+            requested_event_ids.append(payload[0]["event_id"])
+            return PolishCompletionResult(
+                _response(payload[0]["event_id"], payload[0]["event_revision"]),
+                200,
+            )
+
+    async def fake_get_provider(config):
+        return FakeProvider()
+
+    def fake_apply(events, outcomes):
+        applied_event_ids.append([event.id for event in events])
+        return len(outcomes), 0
+
+    context = SimpleNamespace(
+        provider_name="openai_compatible",
+        api_key="test-key",
+        base_url="https://example.test",
+        model="test-model",
+        timeout_s=5.0,
+        provider_options={"reuse_client": True},
+    )
+    monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
+    monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
+    monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(reflection, "apply_reflection_outcomes", fake_apply)
+    monkeypatch.setattr(reflection, "record_reflection_run", lambda **_kwargs: None)
+
+    asyncio.run(_process_reflection_batch([truncated, regular], ReflectionSettings()))
+
+    assert applied_event_ids == [[truncated.id], [regular.id]]
+    assert requested_event_ids == [regular.id]
+
+
 def test_reflection_response_format_defaults_off_and_reads_config(monkeypatch):
     monkeypatch.setattr(
         "src.polish.llm_polish._cfg",
@@ -211,6 +345,43 @@ def test_reflection_settle_seconds_defaults_to_30(monkeypatch):
     )
 
     assert reflection.get_reflection_settings().settle_seconds == 30.0
+
+
+def test_reflection_max_concurrency_defaults_to_eight_and_is_capped(monkeypatch):
+    monkeypatch.setattr(
+        "src.polish.llm_polish._cfg",
+        lambda: {
+            "personalization": {
+                "enabled": True,
+                "reflection": {"max_concurrency": 99},
+            }
+        },
+    )
+
+    settings = reflection.get_reflection_settings()
+
+    assert settings.max_concurrency == 8
+    assert reflection.get_reflection_status_snapshot()["max_concurrency"] == 8
+
+
+def test_reflection_timeout_defaults_to_600_and_is_independent(monkeypatch):
+    monkeypatch.setattr(
+        "src.polish.llm_polish._cfg",
+        lambda: {
+            "timeout": 90,
+            "personalization": {
+                "enabled": True,
+                "reflection": {},
+            },
+        },
+    )
+
+    settings = reflection.get_reflection_settings()
+
+    assert settings.timeout_seconds == 600.0
+    assert settings.lease_seconds == 900.0
+    assert settings.lease_seconds > settings.timeout_seconds
+    assert reflection.get_reflection_status_snapshot()["timeout_seconds"] == 600.0
 
 
 def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
@@ -247,10 +418,10 @@ def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
         return result
 
     assert asyncio.run(exercise()) == {"accepted": True, "queued": False}
-    assert lease_options == [(30.0, 1, False), (0.0, 1, True)]
+    assert lease_options == [(30.0, 8, False), (0.0, 8, True)]
 
 
-def test_process_batch_persists_valid_provider_response(monkeypatch):
+def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
     record_correction(
         session_id="session-1",
         asr_text="Type Script",
@@ -270,7 +441,10 @@ def test_process_batch_persists_valid_provider_response(monkeypatch):
                 200,
             )
 
+    provider_configs = []
+
     async def fake_get_provider(config):
+        provider_configs.append(config)
         return FakeProvider()
 
     context = SimpleNamespace(
@@ -284,16 +458,17 @@ def test_process_batch_persists_valid_provider_response(monkeypatch):
     monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
     monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
 
-    asyncio.run(
-        _process_reflection_batch(
-            events,
-            ReflectionSettings(
-                settle_seconds=0,
-                retry_base_seconds=1,
-                response_format_enabled=True,
-            ),
+    with caplog.at_level(logging.INFO):
+        asyncio.run(
+            _process_reflection_batch(
+                events,
+                ReflectionSettings(
+                    settle_seconds=0,
+                    retry_base_seconds=1,
+                    response_format_enabled=True,
+                ),
+            )
         )
-    )
 
     with state_db.connection() as database:
         correction = database.execute(
@@ -310,7 +485,160 @@ def test_process_batch_persists_valid_provider_response(monkeypatch):
     assert requests[0].stream is True
     assert requests[0].response_format == {"type": "json_object"}
     assert requests[0].temperature == ReflectionSettings().temperature
+    assert requests[0].max_output_tokens is None
     assert requests[0].extra_body == {"thinking": {"type": "enabled"}}
+    assert provider_configs[0].timeout_s == 600.0
+    learned = next(
+        record
+        for record in caplog.records
+        if getattr(record, "diagnostic_event", None)
+        == "personalization.reflection.preference_learned"
+    )
+    assert learned.levelno == logging.INFO
+    assert learned.getMessage() == "个性化反思学习到新偏好：TypeScript"
+    assert learned.diagnostic_fields == {
+        "correction_event_id": events[0].id,
+        "preference_kind": "spelling",
+        "preferred_value": "TypeScript",
+        "avoid_value_count": 1,
+        "keyword_count": 0,
+    }
+
+
+def test_process_batch_runs_eight_single_event_requests_concurrently(monkeypatch):
+    events = [
+        replace(_event(), id=index, session_id=f"session-{index}")
+        for index in range(1, 9)
+    ]
+    requests = []
+    provider_factory_calls = 0
+    active_requests = 0
+    max_active_requests = 0
+    all_started = asyncio.Event()
+    release_requests = asyncio.Event()
+
+    class FakeProvider:
+        async def complete(self, request):
+            nonlocal active_requests, max_active_requests
+            requests.append(request)
+            active_requests += 1
+            max_active_requests = max(max_active_requests, active_requests)
+            if active_requests == 8:
+                all_started.set()
+            try:
+                await release_requests.wait()
+                payload = json.loads(request.messages[1]["content"].split("\n", 1)[1])
+                event = payload[0]
+                return PolishCompletionResult(
+                    json.dumps(
+                        {
+                            "event_id": event["event_id"],
+                            "event_revision": event["event_revision"],
+                            "classification": "discard",
+                            "preference": None,
+                        }
+                    ),
+                    200,
+                )
+            finally:
+                active_requests -= 1
+
+    async def fake_get_provider(config):
+        nonlocal provider_factory_calls
+        provider_factory_calls += 1
+        return FakeProvider()
+
+    context = SimpleNamespace(
+        provider_name="openai_compatible",
+        api_key="test-key",
+        base_url="https://example.test",
+        model="test-model",
+        timeout_s=5.0,
+        provider_options={"reuse_client": True},
+    )
+    monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
+    monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
+    monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(reflection, "apply_reflection_outcomes", lambda *_args: (1, 0))
+    monkeypatch.setattr(reflection, "record_reflection_run", lambda **_kwargs: None)
+
+    async def exercise() -> None:
+        batch = asyncio.create_task(
+            _process_reflection_batch(events, ReflectionSettings())
+        )
+        await asyncio.wait_for(all_started.wait(), timeout=1)
+        release_requests.set()
+        await batch
+
+    asyncio.run(exercise())
+
+    assert provider_factory_calls == 1
+    assert len(requests) == 8
+    assert max_active_requests == 8
+    assert all(
+        len(json.loads(request.messages[1]["content"].split("\n", 1)[1])) == 1
+        for request in requests
+    )
+
+
+def test_process_batch_rejects_more_than_eight_events():
+    events = [
+        replace(_event(), id=index, session_id=f"session-{index}")
+        for index in range(1, 10)
+    ]
+
+    with pytest.raises(ValueError, match="exceeds max_concurrency"):
+        asyncio.run(_process_reflection_batch(events, ReflectionSettings()))
+
+
+def test_cancelling_concurrent_batch_releases_every_event(monkeypatch):
+    events = [
+        replace(_event(), id=index, session_id=f"session-{index}")
+        for index in range(1, 9)
+    ]
+    started_count = 0
+    all_started = asyncio.Event()
+    released_event_ids: set[int] = set()
+
+    class BlockingProvider:
+        async def complete(self, request):
+            nonlocal started_count
+            started_count += 1
+            if started_count == 8:
+                all_started.set()
+            await asyncio.Future()
+
+    async def fake_get_provider(config):
+        return BlockingProvider()
+
+    def fake_release(leased_events):
+        released_event_ids.update(event.id for event in leased_events)
+
+    context = SimpleNamespace(
+        provider_name="openai_compatible",
+        api_key="test-key",
+        base_url="https://example.test",
+        model="test-model",
+        timeout_s=5.0,
+        provider_options={"reuse_client": True},
+    )
+    monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
+    monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
+    monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(reflection, "release_correction_leases", fake_release)
+
+    async def exercise() -> None:
+        batch = asyncio.create_task(
+            _process_reflection_batch(events, ReflectionSettings())
+        )
+        await asyncio.wait_for(all_started.wait(), timeout=1)
+        batch.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await batch
+
+    asyncio.run(exercise())
+
+    assert released_event_ids == {event.id for event in events}
 
 
 def test_process_batch_omits_response_format_when_disabled(monkeypatch):
@@ -432,7 +760,7 @@ def test_process_batch_keeps_invalid_response_retryable(monkeypatch, caplog):
     assert "not json" not in caplog.text
 
 
-def test_foreground_cancellation_of_request_does_not_stop_worker(monkeypatch):
+def test_request_cancellation_does_not_stop_worker(monkeypatch):
     event = _event()
     monkeypatch.setattr(
         reflection,

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -9,7 +11,7 @@ import httpx
 from httpx_sse import aconnect_sse
 
 from src.infra.response_parse import extract_text_from_body
-from src.infra.runtime_logging import log_event
+from src.infra.runtime_logging import log_event, log_exception
 from src.polish.providers.base import (
     PolishCompletionRequest,
     PolishCompletionResult,
@@ -113,6 +115,9 @@ class OpenAICompatiblePolishProvider:
                 body,
                 termination_reason=PolishTerminationReason.PROVIDER_DONE,
             )
+        request_id = uuid.uuid4().hex[:8]
+        stream_started_at = time.perf_counter()
+        stream_failed = False
         try:
             result = await self._stream(
                 url,
@@ -122,11 +127,97 @@ class OpenAICompatiblePolishProvider:
                 on_text=on_text,
                 source_text=request.source_text,
             )
-        except Exception:
+        except Exception as exc:
+            stream_failed = True
+            log_exception(
+                _LOGGER,
+                "ERROR",
+                "polish.stream_failed",
+                "润色流式请求失败，将回退到非流式请求",
+                exc,
+                request_id=request_id,
+                provider="openai_compatible",
+                model=request.model,
+                elapsed_ms=round((time.perf_counter() - stream_started_at) * 1000, 1),
+            )
             result = PolishCompletionResult(None, 0)
         if result.text is not None:
             return result
-        return await self._nonstream(url, headers, body)
+        if result.status_code:
+            log_event(
+                _LOGGER,
+                "WARNING",
+                "polish.stream_unusable",
+                "润色流式响应未返回可用文本，将回退到非流式请求",
+                request_id=request_id,
+                provider="openai_compatible",
+                model=request.model,
+                status_code=result.status_code,
+                elapsed_ms=round((time.perf_counter() - stream_started_at) * 1000, 1),
+            )
+        elif not stream_failed and not isinstance(result.text, str):
+            log_event(
+                _LOGGER,
+                "WARNING",
+                "polish.stream_empty",
+                "润色流式响应为空，将回退到非流式请求",
+                request_id=request_id,
+                provider="openai_compatible",
+                model=request.model,
+                elapsed_ms=round((time.perf_counter() - stream_started_at) * 1000, 1),
+            )
+
+        fallback_started_at = time.perf_counter()
+        log_event(
+            _LOGGER,
+            "DEBUG",
+            "polish.nonstream_fallback_started",
+            "开始润色非流式回退请求",
+            request_id=request_id,
+            provider="openai_compatible",
+            model=request.model,
+        )
+        try:
+            fallback_result = await self._nonstream(url, headers, body)
+        except Exception as exc:
+            log_exception(
+                _LOGGER,
+                "ERROR",
+                "polish.nonstream_fallback_failed",
+                "润色非流式回退请求失败",
+                exc,
+                request_id=request_id,
+                provider="openai_compatible",
+                model=request.model,
+                elapsed_ms=round((time.perf_counter() - fallback_started_at) * 1000, 1),
+            )
+            raise
+
+        fallback_fields = {
+            "request_id": request_id,
+            "provider": "openai_compatible",
+            "model": request.model,
+            "status_code": fallback_result.status_code,
+            "elapsed_ms": round((time.perf_counter() - fallback_started_at) * 1000, 1),
+        }
+        if fallback_result.text is None:
+            log_event(
+                _LOGGER,
+                "ERROR",
+                "polish.nonstream_fallback_unusable",
+                "润色非流式回退响应未返回可用文本",
+                **fallback_fields,
+            )
+        else:
+            log_event(
+                _LOGGER,
+                "INFO",
+                "polish.nonstream_fallback_succeeded",
+                "润色非流式回退请求成功",
+                chars=len(fallback_result.text),
+                **fallback_fields,
+            )
+        return fallback_result
 
     def _build_body(self, request: PolishCompletionRequest) -> dict[str, Any]:
         extra_body = self._config.options.get("extra_body", {})

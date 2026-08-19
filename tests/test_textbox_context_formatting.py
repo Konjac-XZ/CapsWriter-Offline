@@ -418,7 +418,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
         _MockAsyncClient.sent_json = None
         _MockAsyncClient.sent_stream_json = None
         _MockAsyncClient.stream_lines = []
-        _MockAsyncClient.stream_status_code = 400
+        _MockAsyncClient.stream_status_code = 200
         _MockAsyncClient.stream_error = None
         _MockAsyncClient.post_response = httpx.Response(
             200,
@@ -433,26 +433,37 @@ class TextboxContextFormattingTest(unittest.TestCase):
             "smart_quotes": {"enabled": False},
         }
 
-        with (
-            patch("src.polish.llm_polish._cfg", return_value=cfg),
-            patch("src.polish.llm_polish._get_env") as get_env,
-            patch(
-                "src.polish.providers.openai_compatible.httpx.AsyncClient",
-                _MockAsyncClient,
-            ),
-            patch(
-                "src.polish.llm_polish.get_recent_vision_context_summary",
-                return_value=None,
-            ),
-            patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
-            patch("src.infra.user_lexicon.get_lexicon_user_message", return_value=None),
-        ):
-            get_env.side_effect = lambda name, default=None: {
-                "LLM_POLISH_BASE_URL": "https://example.test",
-                "LLM_POLISH_API_KEY": "test-key",
-            }.get(name, default)
+        with self.assertLogs(
+            "capswriter.polish.openai_compatible", level="DEBUG"
+        ) as captured:
+            with (
+                patch("src.polish.llm_polish._cfg", return_value=cfg),
+                patch("src.polish.llm_polish._get_env") as get_env,
+                patch(
+                    "src.polish.providers.openai_compatible.httpx.AsyncClient",
+                    _MockAsyncClient,
+                ),
+                patch.object(
+                    _MockAsyncClient,
+                    "stream_error",
+                    RuntimeError("stream closed unexpectedly"),
+                ),
+                patch(
+                    "src.polish.llm_polish.get_recent_vision_context_summary",
+                    return_value=None,
+                ),
+                patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
+                patch(
+                    "src.infra.user_lexicon.get_lexicon_user_message",
+                    return_value=None,
+                ),
+            ):
+                get_env.side_effect = lambda name, default=None: {
+                    "LLM_POLISH_BASE_URL": "https://example.test",
+                    "LLM_POLISH_API_KEY": "test-key",
+                }.get(name, default)
 
-            result = asyncio.run(polish_text("原文"))
+                result = asyncio.run(polish_text("原文"))
 
         self.assertEqual(result, "回退文本")
         stream_json = _MockAsyncClient.sent_stream_json
@@ -461,6 +472,23 @@ class TextboxContextFormattingTest(unittest.TestCase):
         assert fallback_json is not None
         self.assertTrue(stream_json.get("stream"))
         self.assertFalse(fallback_json.get("stream"))
+        events = [record.diagnostic_event for record in captured.records]
+        self.assertEqual(
+            events,
+            [
+                "polish.stream_failed",
+                "polish.nonstream_fallback_started",
+                "polish.nonstream_fallback_succeeded",
+            ],
+        )
+        request_ids = {
+            record.diagnostic_fields["request_id"] for record in captured.records
+        }
+        self.assertEqual(len(request_ids), 1)
+        self.assertIsInstance(captured.records[0].diagnostic_exception, RuntimeError)
+        self.assertIn("elapsed_ms", captured.records[0].diagnostic_fields)
+        self.assertEqual(captured.records[-1].diagnostic_fields["status_code"], 200)
+        self.assertEqual(captured.records[-1].diagnostic_fields["chars"], 4)
 
     def test_polish_stream_accepts_simple_delta_shape(self) -> None:
         import asyncio

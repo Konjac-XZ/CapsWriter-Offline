@@ -26,6 +26,8 @@ def test_app_state_round_trip_and_schema_initialization(monkeypatch, tmp_path: P
         }
     assert "polish_textbox_context" in finalized_columns
     assert "polish_textbox_context" in correction_columns
+    assert "polish_history_context_json" in finalized_columns
+    assert "polish_history_context_json" in correction_columns
 
 
 def test_migration_marker_is_persistent(monkeypatch, tmp_path: Path):

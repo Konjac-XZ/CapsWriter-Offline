@@ -139,6 +139,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     polish_requested = should_polish_text(text)
     polish_succeeded = False
     polish_textbox_context: str | None = None
+    polish_history_context: list[str] | None = None
     if polish_requested:
         from src.audio.send_audio import _cancel_warmup_before_request
 
@@ -179,8 +180,9 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 await asyncio.sleep(0)
 
         def capture_polish_context(context: PolishRequestContext) -> None:
-            nonlocal polish_textbox_context
+            nonlocal polish_textbox_context, polish_history_context
             polish_textbox_context = context.textbox_context
+            polish_history_context = list(context.history)
 
         polish_task = asyncio.create_task(
             polish_text(
@@ -289,6 +291,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         tracked_session_id,
         asr_text=raw_asr,
         polish_textbox_context=polish_textbox_context,
+        polish_history_context=polish_history_context,
     )
     from src.keyboard.play_music import play_completion_sound
 

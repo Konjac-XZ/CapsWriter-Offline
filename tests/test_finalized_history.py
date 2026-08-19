@@ -28,6 +28,23 @@ def test_history_round_trip_is_bounded_and_versioned(monkeypatch, tmp_path: Path
     assert schema_version == str(state_db.SCHEMA_VERSION)
 
 
+def test_history_round_trip_preserves_polish_context_snapshot():
+    item = finalized_history.FinalizedHistoryItem(
+        original_text="当前上屏",
+        current_text="当前上屏",
+        asr_text="当前识别",
+        polish_textbox_context="前文<|caret|>后文",
+        polish_history_context=("更早上屏", "最近上屏"),
+        session_id="session-context",
+    )
+
+    assert finalized_history.save_finalized_history([item]) is True
+
+    loaded = finalized_history.load_finalized_history()
+    assert loaded[0].polish_textbox_context == "前文<|caret|>后文"
+    assert loaded[0].polish_history_context == ("更早上屏", "最近上屏")
+
+
 def test_invalid_history_state_is_treated_as_empty(monkeypatch, tmp_path: Path):
     state_path = tmp_path / "finalized_history.json"
     state_path.write_text("not json", encoding="utf-8")
@@ -335,6 +352,7 @@ def test_tsf_edit_survives_short_history_eviction_in_correction_journal(
         "session-1",
         asr_text="泰普斯克瑞普特",
         polish_textbox_context="前文<|caret|>后文",
+        polish_history_context=["第一条上屏", "第二条上屏"],
     )
     assert llm_polish.update_finalized_text("session-1", "TypeScript")
     with state_db.connection() as database:
@@ -348,12 +366,14 @@ def test_tsf_edit_survives_short_history_eviction_in_correction_journal(
     assert len(llm_polish.get_finalized_history()) == 2
     with state_db.connection() as database:
         correction = database.execute(
-            "SELECT asr_text, polish_textbox_context, committed_text, corrected_text "
+            "SELECT asr_text, polish_textbox_context, "
+            "polish_history_context_json, committed_text, corrected_text "
             "FROM correction_events"
         ).fetchone()
     assert tuple(correction) == (
         "泰普斯克瑞普特",
         "前文<|caret|>后文",
+        '["第一条上屏","第二条上屏"]',
         "Type Script",
         "TypeScript",
     )

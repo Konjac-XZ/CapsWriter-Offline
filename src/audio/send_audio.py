@@ -116,7 +116,11 @@ async def _warm_polish_transport(
             options=context.provider_options,
         )
     )
-    return await provider.warm_transport()
+    try:
+        return await provider.warm_transport()
+    finally:
+        if not bool(context.provider_options.get("reuse_client", True)):
+            await provider.close()
 
 
 def _emit_status_overlay(action: str, state: str | None = None) -> None:
@@ -721,9 +725,6 @@ async def send_audio():
     wav_cache_task: asyncio.Task[None] | None = None
     upload_cache_task: asyncio.Task[None] | None = None
     try:
-        from src.personalization.reflection import cancel_active_reflection
-
-        cancel_active_reflection()
         Cosmic.transcribe_busy = True
         Cosmic.active_task_id = task_id
         current_task = asyncio.current_task()
@@ -952,9 +953,6 @@ async def retry_latest_audio() -> None:
         return
 
     try:
-        from src.personalization.reflection import cancel_active_reflection
-
-        cancel_active_reflection()
         Cosmic.transcribe_busy = True
         payload_bytes = latest_path.read_bytes()
         if not payload_bytes:

@@ -155,6 +155,38 @@ def test_learned_preferences_snapshot_rejects_unknown_query_options(field, value
         get_learned_preferences_snapshot(**{field: value})
 
 
+def test_learned_preferences_snapshot_searches_visible_preference_fields():
+    create_learned_preference(
+        kind="terminology",
+        preferred_value="TypeScript",
+        avoid_values=("Type Script",),
+        keywords=("前端项目",),
+        status="active",
+    )
+    create_learned_preference(
+        kind="style",
+        preferred_value="使用简短句子",
+        avoid_values=("冗长表达",),
+        keywords=("行政报告",),
+        status="candidate",
+    )
+
+    by_preferred = get_learned_preferences_snapshot(query="typescript")
+    by_avoid = get_learned_preferences_snapshot(query="冗长")
+    by_keyword = get_learned_preferences_snapshot(query="行政报告")
+    active_keyword = get_learned_preferences_snapshot(
+        query="行政报告",
+        status="active",
+    )
+    literal_wildcard = get_learned_preferences_snapshot(query="%")
+
+    assert by_preferred["filtered_total"] == 1
+    assert by_avoid["filtered_total"] == 1
+    assert by_keyword["filtered_total"] == 1
+    assert active_keyword["filtered_total"] == 0
+    assert literal_wildcard["filtered_total"] == 0
+
+
 def test_manual_preference_can_be_created_and_retrieved():
     preference_id = create_learned_preference(
         kind="terminology",
@@ -296,6 +328,7 @@ def test_correction_is_durable_and_multiple_edits_coalesce():
     assert record_correction(
         session_id="session-1",
         asr_text="Type Script",
+        polish_history_context=["更早上屏", "最近上屏"],
         committed_text="Type Script",
         corrected_text="TypeScript",
         observed_at=10,
@@ -318,6 +351,7 @@ def test_correction_is_durable_and_multiple_edits_coalesce():
     assert len(events) == 1
     assert events[0].event_revision == 2
     assert events[0].corrected_text == "TypeScript 代码"
+    assert events[0].polish_history_context == ("更早上屏", "最近上屏")
     with state_db.connection() as database:
         assert (
             database.execute("SELECT COUNT(*) FROM correction_events").fetchone()[0]

@@ -69,6 +69,7 @@ class CorrectionEvent:
     last_observed_at: float
     attempt_count: int
     polish_textbox_context: str | None = None
+    polish_history_context: tuple[str, ...] = ()
     last_error: str | None = None
 
 
@@ -148,6 +149,7 @@ def record_correction(
     session_id: str,
     asr_text: str,
     polish_textbox_context: str | None = None,
+    polish_history_context: Sequence[str] | None = None,
     committed_text: str,
     corrected_text: str,
     observed_at: float | None = None,
@@ -158,6 +160,7 @@ def record_correction(
     if not session_id or not committed or not corrected:
         return False
     now = time.time() if observed_at is None else float(observed_at)
+    history_context_json = _encode_history_context(polish_history_context)
     try:
         with state_db.connection() as database:
             database.execute("BEGIN IMMEDIATE")
@@ -172,15 +175,17 @@ def record_correction(
                     return False
                 database.execute(
                     "INSERT INTO correction_events("
-                    "session_id, asr_text, polish_textbox_context, committed_text, "
+                    "session_id, asr_text, polish_textbox_context, "
+                    "polish_history_context_json, committed_text, "
                     "corrected_text, "
                     "event_revision, processed_revision, first_observed_at, "
                     "last_observed_at, attempt_count, next_attempt_at, lease_until"
-                    ") VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?, 0, 0, 0)",
+                    ") VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 0, 0, 0)",
                     (
                         session_id,
                         asr_text.strip(),
                         polish_textbox_context,
+                        history_context_json,
                         committed,
                         corrected,
                         0 if is_learnable_correction(committed, corrected) else 1,
@@ -194,6 +199,8 @@ def record_correction(
                 database.execute(
                     "UPDATE correction_events SET asr_text = ?, "
                     "polish_textbox_context = COALESCE(?, polish_textbox_context), "
+                    "polish_history_context_json = COALESCE(?, "
+                    "polish_history_context_json), "
                     "committed_text = ?, corrected_text = ?, event_revision = ?, "
                     "last_observed_at = ?, "
                     "attempt_count = 0, next_attempt_at = 0, lease_until = 0, "
@@ -202,6 +209,7 @@ def record_correction(
                     (
                         asr_text.strip(),
                         polish_textbox_context,
+                        history_context_json,
                         committed,
                         corrected,
                         revision,
@@ -245,7 +253,8 @@ def lease_due_corrections(
             else (cutoff, current_time, current_time, limit)
         )
         rows = database.execute(
-            "SELECT id, session_id, asr_text, polish_textbox_context, committed_text, "
+            "SELECT id, session_id, asr_text, polish_textbox_context, "
+            "polish_history_context_json, committed_text, "
             "corrected_text, event_revision, processed_revision, first_observed_at, "
             "last_observed_at, attempt_count, last_error FROM correction_events "
             "WHERE event_revision > processed_revision "
@@ -280,6 +289,9 @@ def _event_from_row(row: sqlite3.Row) -> CorrectionEvent:
             if row["polish_textbox_context"] is not None
             else None
         ),
+        polish_history_context=_decode_history_context(
+            row["polish_history_context_json"]
+        ),
         committed_text=str(row["committed_text"]),
         corrected_text=str(row["corrected_text"]),
         event_revision=int(row["event_revision"]),
@@ -288,6 +300,27 @@ def _event_from_row(row: sqlite3.Row) -> CorrectionEvent:
         last_observed_at=float(row["last_observed_at"]),
         attempt_count=int(row["attempt_count"]),
         last_error=(str(row["last_error"]) if row["last_error"] is not None else None),
+    )
+
+
+def _encode_history_context(values: Sequence[str] | None) -> str | None:
+    normalized = [value.strip() for value in values or () if value.strip()]
+    if not normalized:
+        return None
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+
+
+def _decode_history_context(value: object) -> tuple[str, ...]:
+    if not isinstance(value, str) or not value.strip():
+        return ()
+    try:
+        payload = json.loads(value)
+    except json.JSONDecodeError:
+        return ()
+    if not isinstance(payload, list):
+        return ()
+    return tuple(
+        text for item in payload if isinstance(item, str) and (text := item.strip())
     )
 
 
@@ -901,6 +934,7 @@ def get_learned_preferences_snapshot(
     offset: int = 0,
     status: str = "all",
     sort: str = "usage_desc",
+    query: str = "",
 ) -> dict[str, object]:
     """Return learned preference details for the private, on-demand GUI view."""
     safe_limit = max(1, min(500, int(limit)))
@@ -915,10 +949,28 @@ def get_learned_preferences_snapshot(
     }.get(sort.strip().lower())
     if order_by is None:
         raise ValueError("unsupported preference sort")
-    where_clause = "" if safe_status == "all" else "WHERE status = ?"
-    query_parameters: tuple[object, ...] = (
-        () if safe_status == "all" else (safe_status,)
-    )
+    conditions: list[str] = []
+    query_parameters: list[object] = []
+    if safe_status != "all":
+        conditions.append("status = ?")
+        query_parameters.append(safe_status)
+    safe_query = query.strip()[:200]
+    if safe_query:
+        escaped_query = (
+            safe_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        query_pattern = f"%{escaped_query}%"
+        conditions.append(
+            "(preferred_value LIKE ? ESCAPE '\\' COLLATE NOCASE "
+            "OR avoid_values_json LIKE ? ESCAPE '\\' COLLATE NOCASE "
+            "OR EXISTS ("
+            "SELECT 1 FROM preference_keywords "
+            "WHERE preference_id = learned_preferences.id "
+            "AND keyword LIKE ? ESCAPE '\\' COLLATE NOCASE"
+            "))"
+        )
+        query_parameters.extend((query_pattern, query_pattern, query_pattern))
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     with state_db.connection() as database:
         total = int(
             database.execute("SELECT COUNT(*) FROM learned_preferences").fetchone()[0]
@@ -926,7 +978,7 @@ def get_learned_preferences_snapshot(
         filtered_total = int(
             database.execute(
                 f"SELECT COUNT(*) FROM learned_preferences {where_clause}",
-                query_parameters,
+                tuple(query_parameters),
             ).fetchone()[0]
         )
         rows = database.execute(
