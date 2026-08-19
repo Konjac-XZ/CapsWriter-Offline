@@ -170,24 +170,8 @@ def _bounded_int(value: object, default: int, minimum: int, maximum: int) -> int
     return max(minimum, min(maximum, parsed))
 
 
-def _is_foreground_idle() -> bool:
-    if Cosmic.on or bool(getattr(Cosmic, "transcribe_busy", False)):
-        return False
-    if getattr(Cosmic, "active_task_id", None):
-        return False
-    for attribute in ("active_send_task", "active_polish_task"):
-        task = getattr(Cosmic, attribute, None)
-        if isinstance(task, asyncio.Task) and not task.done():
-            return False
-    for attribute in ("queue_in", "queue_out"):
-        queue = getattr(Cosmic, attribute, None)
-        if queue is not None and not queue.empty():
-            return False
-    return True
-
-
 def request_manual_reflection() -> dict[str, object]:
-    """Wake the worker and process settled or fresh corrections once idle."""
+    """Wake the worker and process settled or fresh corrections."""
     global _MANUAL_REFLECTION_REQUESTED
     settings = get_reflection_settings()
     if not settings.enabled:
@@ -198,14 +182,12 @@ def request_manual_reflection() -> dict[str, object]:
     _MANUAL_REFLECTION_REQUESTED = True
     wake_event.set()
     active_task = getattr(Cosmic, "active_reflection_task", None)
-    queued = not _is_foreground_idle() or (
-        isinstance(active_task, asyncio.Task) and not active_task.done()
-    )
+    queued = isinstance(active_task, asyncio.Task) and not active_task.done()
     return {"accepted": True, "queued": queued}
 
 
 async def run_reflection_worker() -> None:
-    """Periodically process settled corrections without delaying foreground work."""
+    """Periodically process settled corrections in the background."""
     global _MANUAL_REFLECTION_REQUESTED, _REFLECTION_WAKE_EVENT
     wake_event = asyncio.Event()
     _REFLECTION_WAKE_EVENT = wake_event
@@ -216,10 +198,6 @@ async def run_reflection_worker() -> None:
             try:
                 if not settings.enabled:
                     _update_runtime_state(phase="disabled", active_event_count=0)
-                elif not _is_foreground_idle():
-                    _update_runtime_state(
-                        phase="waiting_for_idle", active_event_count=0
-                    )
                 else:
                     manual_requested = _MANUAL_REFLECTION_REQUESTED
                     if manual_requested:
@@ -302,10 +280,6 @@ async def _process_reflection_batch(
             last_error_type=None,
         )
         return
-    if not _is_foreground_idle():
-        _update_runtime_state(phase="waiting_for_idle", active_event_count=0)
-        await asyncio.to_thread(release_correction_leases, events)
-        return
     context = _prepare_background_context()
     if (
         context is None
@@ -350,7 +324,7 @@ async def _process_reflection_batch(
         if request_tasks:
             await asyncio.gather(*request_tasks, return_exceptions=True)
         await asyncio.to_thread(release_correction_leases, events)
-        _update_runtime_state(phase="waiting_for_idle", active_event_count=0)
+        _update_runtime_state(phase="idle", active_event_count=0)
         raise
     except Exception as exc:  # noqa: BLE001 - setup failure leaves events retryable
         error_type = type(exc).__name__

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.infra import state_db
+from src.infra.cosmic import Cosmic
 from src.personalization import reflection
 from src.personalization.reflection import (
     ReflectionSettings,
@@ -307,7 +308,6 @@ def test_process_batch_sends_only_non_truncated_events_to_provider(monkeypatch):
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
-    monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
     monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
     monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(reflection, "apply_reflection_outcomes", fake_apply)
@@ -386,12 +386,14 @@ def test_reflection_timeout_defaults_to_600_and_is_independent(monkeypatch):
 
 def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
     lease_options: list[tuple[float, int, bool]] = []
+    monkeypatch.setattr(Cosmic, "on", True)
+    monkeypatch.setattr(Cosmic, "transcribe_busy", True, raising=False)
+    monkeypatch.setattr(Cosmic, "active_task_id", "foreground-task", raising=False)
     monkeypatch.setattr(
         reflection,
         "get_reflection_settings",
         lambda: ReflectionSettings(enabled=True, poll_seconds=60),
     )
-    monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
 
     def fake_lease_due_corrections(**kwargs):
         lease_options.append(
@@ -422,6 +424,8 @@ def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
 
 
 def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
+    monkeypatch.setattr(Cosmic, "on", True)
+    monkeypatch.setattr(Cosmic, "transcribe_busy", True, raising=False)
     record_correction(
         session_id="session-1",
         asr_text="Type Script",
@@ -556,7 +560,6 @@ def test_process_batch_runs_eight_single_event_requests_concurrently(monkeypatch
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
-    monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
     monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
     monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(reflection, "apply_reflection_outcomes", lambda *_args: (1, 0))
@@ -622,7 +625,6 @@ def test_cancelling_concurrent_batch_releases_every_event(monkeypatch):
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
-    monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
     monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
     monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(reflection, "release_correction_leases", fake_release)
@@ -767,7 +769,6 @@ def test_request_cancellation_does_not_stop_worker(monkeypatch):
         "get_reflection_settings",
         lambda: ReflectionSettings(enabled=True, poll_seconds=60),
     )
-    monkeypatch.setattr(reflection, "_is_foreground_idle", lambda: True)
     monkeypatch.setattr(reflection, "lease_due_corrections", lambda **_kwargs: [event])
 
     async def cancelled_batch(events, settings):

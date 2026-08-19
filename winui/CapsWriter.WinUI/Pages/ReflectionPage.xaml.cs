@@ -220,7 +220,7 @@ public sealed partial class ReflectionPage : Page
             }
             bool queued = result.TryGetProperty("queued", out System.Text.Json.JsonElement queuedValue)
                 && queuedValue.ValueKind is System.Text.Json.JsonValueKind.True;
-            PhaseText.Text = queued ? "等待前台空闲" : "正在检查";
+            PhaseText.Text = queued ? "等待当前学习完成" : "正在检查";
         }
         catch (Exception exception)
         {
@@ -803,7 +803,6 @@ public sealed partial class ReflectionPage : Page
     {
         "starting" => "正在启动",
         "disabled" => "已关闭",
-        "waiting_for_idle" => "等待空闲",
         "checking" => "检查修正",
         "processing" => "正在学习",
         "waiting_for_provider" => "等待模型",
