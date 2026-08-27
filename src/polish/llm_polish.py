@@ -38,7 +38,7 @@ from src.polish.providers import (
     PolishProviderConfig,
     close_polish_provider,
     get_polish_provider,
-    normalize_provider_name,
+    provider_name_from_model,
 )
 from src.polish.providers.base import PolishCompletionRequest, PolishStreamCallback
 
@@ -554,7 +554,7 @@ def get_polish_model_name() -> str:
 
 def update_polish_model_name(model_name: str) -> bool:
     model_name = model_name.strip()
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}", model_name):
+    if not _is_litellm_model_name(model_name):
         return False
 
     config_path = _get_polish_config_path()
@@ -619,6 +619,15 @@ def update_polish_model_name(model_name: str) -> bool:
         return False
 
     return reload_polish_config() and get_polish_model_name() == model_name
+
+
+def _is_litellm_model_name(model_name: object) -> bool:
+    if not isinstance(model_name, str):
+        return False
+    value = model_name.strip()
+    return bool(
+        "/" in value and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{1,199}", value)
+    )
 
 
 def update_polish_prompt_text(prompt_text: str) -> bool:
@@ -1033,37 +1042,17 @@ def _prepare_polish_request_context(
     timings: dict[str, float] = {}
 
     t0 = time.perf_counter()
-    provider_name = normalize_provider_name(cfg.get("provider"))
-    raw_provider_cfg = cfg.get(provider_name, {})
-    provider_cfg = (
-        dict(raw_provider_cfg) if isinstance(raw_provider_cfg, Mapping) else {}
-    )
-    if provider_name == "openrouter":
-        base_url = (
-            provider_cfg.get("base_url")
-            or _get_env("OPENROUTER_BASE_URL")
-            or _get_env("LLM_POLISH_BASE_URL")
-            or "https://openrouter.ai/api/v1"
-        )
-        api_key = _get_env("OPENROUTER_API_KEY") or _get_env("LLM_POLISH_API_KEY")
-    else:
-        base_url = provider_cfg.get("base_url") or _get_env("LLM_POLISH_BASE_URL")
-        api_key = _get_env("LLM_POLISH_API_KEY")
-
-    provider_options = dict(provider_cfg)
-    provider_options.pop("base_url", None)
+    model: str | None = cfg.get("model") or None
+    provider_name = provider_name_from_model(model)
+    raw_litellm_cfg = cfg.get("litellm", {})
+    litellm_cfg = dict(raw_litellm_cfg) if isinstance(raw_litellm_cfg, Mapping) else {}
+    base_url = litellm_cfg.pop("api_base", None) or _get_env("LLM_POLISH_BASE_URL")
+    api_key = _get_env("LLM_POLISH_API_KEY")
+    provider_options = litellm_cfg
     provider_options.setdefault(
         "reuse_client",
         _get_bool_env("LLM_POLISH_REUSE_HTTP_CLIENT", True),
     )
-    provider_options.setdefault("http2", _get_bool_env("LLM_POLISH_HTTP2", True))
-    provider_options.setdefault(
-        "keepalive_expiry",
-        float(_get_env("LLM_POLISH_KEEPALIVE_EXPIRY", "90") or "90"),
-    )
-    if provider_name == "openai_compatible":
-        provider_options.setdefault("extra_body", {"thinking": {"type": "disabled"}})
-    model: str | None = cfg.get("model") or None
     timeout_s: float = float(cfg.get("timeout", 30.0))
     temperature = cfg.get("temperature")
     max_output_tokens = cfg.get("max_output_tokens")
@@ -1392,6 +1381,22 @@ def _build_messages(
     return messages
 
 
+def _foreground_reasoning_options(
+    model: str,
+) -> tuple[str | None, dict[str, object] | None]:
+    model_name = model.rsplit("/", 1)[-1].casefold()
+    if model_name in {"mimo-v2.5", "mimo-v2.5-pro"}:
+        return None, {"thinking": {"type": "disabled"}}
+    try:
+        from litellm import supports_reasoning
+
+        if supports_reasoning(model=model):
+            return "none", None
+    except Exception:
+        pass
+    return None, None
+
+
 async def polish_text(
     text: str,
     *,
@@ -1437,7 +1442,7 @@ async def polish_text(
     if live_model:
         context.model = live_model
 
-    if not context.base_url or not context.api_key or not context.model:
+    if not context.model or not _is_litellm_model_name(context.model):
         if not _missing_config_warned:
             _missing_config_warned = True
         return text
@@ -1492,6 +1497,7 @@ async def polish_text(
             else "none"
         ),
     )
+    reasoning_effort, extra_body = _foreground_reasoning_options(context.model)
     request = PolishCompletionRequest(
         model=context.model,
         messages=messages,
@@ -1504,6 +1510,8 @@ async def polish_text(
             else None
         ),
         source_text=text,
+        reasoning_effort=reasoning_effort,
+        extra_body=extra_body,
     )
 
     try:

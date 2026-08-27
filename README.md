@@ -52,7 +52,7 @@ IPC, and validation details.
   Qwen ASR context is independently configurable under `asr_context`: by default it reuses the shared capture task to send up to four finalized input-history messages plus one caret-local textbox excerpt before the audio message. Each message is capped at 400 characters; vision summaries and LLM polish instructions are never sent. The upload waits at most `capture_timeout_ms` for capture, then continues without context.
   To inspect the outgoing HTTP payload or streaming SDK construction parameters, set both `debug: true` and `log_request_payload: true` in the provider YAML. The debug copy keeps model, context, vocabulary, and parameters, but omits all audio content and never includes request headers or the API key.
 - Client settings: Edit `config.toml`
-- Optional LLM polishing: select the LLM backend with `provider` in `config/polish/polish.yaml`. Existing configurations that omit it remain compatible and default to `openai_compatible`. For a generic OpenAI-compatible endpoint, set these credentials in `.env` or `.env.local`:
+- Optional LLM polishing: text and multimodal LLM requests use the in-process LiteLLM SDK. Set a LiteLLM-native `provider/model` identifier in `config/polish/polish.yaml`. For a custom OpenAI-compatible endpoint, keep the endpoint and credential in `.env` or `.env.local`:
    ```env
    LLM_POLISH_BASE_URL=https://api.openai.com
    LLM_POLISH_API_KEY=your_key_here
@@ -64,32 +64,25 @@ IPC, and validation details.
    `.migrated.bak`; configuration, credentials, and audio caches remain outside
    the database.
    ```yaml
-   provider: openai_compatible
-   model: gpt-4.1-mini
-   openai_compatible:
-     extra_body: {}
+   model: openai/gpt-4.1-mini
+   litellm:
+     request_options: {}
    ```
-   To use OpenRouter's official Python SDK, set `OPENROUTER_API_KEY`, select `openrouter`, and use OpenRouter's `author/model` model slug. `LLM_POLISH_API_KEY` remains a fallback for migration:
+   When these workload-specific overrides are absent, LiteLLM reads the standard environment variables and default endpoint for the model's provider. To use OpenRouter, set `OPENROUTER_API_KEY` and prefix the complete OpenRouter model slug with `openrouter/`:
    ```env
    OPENROUTER_API_KEY=your_openrouter_key_here
    ```
    ```yaml
-   provider: openrouter
-   model: deepseek/deepseek-v3.2
-   openrouter:
-     base_url: https://openrouter.ai/api/v1
-     site_name: CapsWriter-Offline
-     site_url: ''
-     routing:
-       only: [friendli]
-       allow_fallbacks: false
-       require_parameters: true
-       data_collection: deny
-     reasoning:
-       enabled: false
+   model: openrouter/deepseek/deepseek-v3.2
+   litellm:
+     request_options:
+       provider:
+         only: [friendli]
+         allow_fallbacks: false
+         require_parameters: true
+         data_collection: deny
    ```
-   The `openrouter.routing` mapping is passed to OpenRouter's `provider` request parameter. It supports OpenRouter routing fields such as `order`, `only`, `ignore`, `allow_fallbacks`, `require_parameters`, `data_collection`, `zdr`, `quantizations`, `sort`, and `max_price`; use exact provider slugs from OpenRouter. `order` prioritizes providers, while `only` restricts requests to them. Setting `allow_fallbacks: false` prevents routing to providers outside the selected route.
-   The provider layer streams by default and falls back to one non-streaming request when streaming is unavailable. Polishing runs before regex replacement and whitespace reformatting in the live microphone pipeline.
+   `litellm.request_options` is forwarded to LiteLLM except for application-owned fields such as model, messages, stream, credentials, endpoint, and timeout. The provider layer streams by default and falls back to one non-streaming request when streaming is unavailable. Foreground polishing disables reasoning when the selected model exposes that capability; MiMo uses its native `thinking.type: disabled` request field. Polishing still runs before regex replacement and whitespace reformatting in the live microphone pipeline.
    Correction-based personalization is opt-in. When the following section is
    present, trusted TSF post-commit edits are retained in the local SQLite state
    database, summarized with the configured polish LLM while the client is idle,
@@ -106,6 +99,10 @@ IPC, and validation details.
        max_input_chars: 8000
        max_output_tokens: 2048
        temperature: 0.2
+       # Configure exactly one of the following forms:
+       reasoning_effort: high
+       # thinking:
+       #   type: enabled
        retry_base_seconds: 60
        retry_max_seconds: 3600
      retrieval:
@@ -117,7 +114,7 @@ IPC, and validation details.
    ```
    Clearing recent-output history does not erase queued corrections or learned
    preferences. Each settled reflection batch sends the committed and
-   user-corrected text to the same provider/model used for polishing. Remove or
+   user-corrected text to the same LiteLLM provider/model used for polishing. Remove or
    disable the section if durable correction records and background requests are
    not desired.
    Preference reflection only learns from the direct committed-to-corrected edit;

@@ -149,11 +149,11 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
 
     context = PolishRequestContext(
         cfg={"enabled": True, "personalization": {"enabled": True}},
-        provider_name="openai_compatible",
+        provider_name="openai",
         provider_options={"reuse_client": True},
         base_url="https://example.test",
         api_key="test-key",
-        model="test-model",
+        model="openai/test-model",
         timeout_s=5,
         temperature=0,
         max_output_tokens=100,

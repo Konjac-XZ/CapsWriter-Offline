@@ -154,11 +154,11 @@ def test_polish_request_attaches_state_message_and_logs_outcome(monkeypatch, cap
     )
     context = PolishRequestContext(
         cfg={"enabled": True, "active_textbox_state": {"enabled": True}},
-        provider_name="openai_compatible",
+        provider_name="openai",
         provider_options={"reuse_client": True},
         base_url="https://example.test",
         api_key="test-key",
-        model="test-model",
+        model="openai/test-model",
         timeout_s=5,
         temperature=0,
         max_output_tokens=100,

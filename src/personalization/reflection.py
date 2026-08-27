@@ -40,7 +40,9 @@ _CLASSIFICATIONS = {
     "ambiguous",
 }
 _REFLECTION_PREFERENCE_KINDS = ALLOWED_PREFERENCE_KINDS - {"punctuation"}
-_MIMO_REFLECTION_THINKING_MODELS = frozenset({"mimo-v2.5", "mimo-v2.5-pro"})
+_REASONING_EFFORTS = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "default"}
+)
 _RUNTIME_LOCK = threading.Lock()
 _REFLECTION_WAKE_EVENT: asyncio.Event | None = None
 _MANUAL_REFLECTION_REQUESTED = False
@@ -65,15 +67,11 @@ class ReflectionSettings:
     max_input_chars: int = 8000
     temperature: float = 0.2
     response_format_enabled: bool = False
+    reasoning_effort: str | None = None
+    thinking: Mapping[str, Any] | None = None
+    configuration_error: str | None = None
     retry_base_seconds: float = 60.0
     retry_max_seconds: float = 3600.0
-
-
-def _reflection_request_extra_body(model: str) -> dict[str, object] | None:
-    model_name = model.rsplit("/", 1)[-1].casefold()
-    if model_name not in _MIMO_REFLECTION_THINKING_MODELS:
-        return None
-    return {"thinking": {"type": "enabled"}}
 
 
 def _update_runtime_state(**changes: object) -> None:
@@ -115,6 +113,9 @@ def get_reflection_settings() -> ReflectionSettings:
     reflection = personalization.get("reflection", {})
     if not isinstance(reflection, Mapping):
         reflection = {}
+    reasoning_effort, thinking, configuration_error = _reflection_reasoning_settings(
+        reflection
+    )
     return ReflectionSettings(
         enabled=bool(personalization.get("enabled", False))
         and bool(reflection.get("enabled", True)),
@@ -134,6 +135,9 @@ def get_reflection_settings() -> ReflectionSettings:
         ),
         temperature=_bounded_float(reflection.get("temperature"), 0.2, 0.0, 2.0),
         response_format_enabled=bool(reflection.get("response_format_enabled", False)),
+        reasoning_effort=reasoning_effort,
+        thinking=thinking,
+        configuration_error=configuration_error,
         retry_base_seconds=_bounded_float(
             reflection.get("retry_base_seconds"), 60.0, 1.0, 3600.0
         ),
@@ -141,6 +145,26 @@ def get_reflection_settings() -> ReflectionSettings:
             reflection.get("retry_max_seconds"), 3600.0, 10.0, 86400.0
         ),
     )
+
+
+def _reflection_reasoning_settings(
+    reflection: Mapping[str, Any],
+) -> tuple[str | None, Mapping[str, Any] | None, str | None]:
+    raw_effort = reflection.get("reasoning_effort")
+    reasoning_effort = (
+        raw_effort.strip().casefold()
+        if isinstance(raw_effort, str) and raw_effort.strip()
+        else None
+    )
+    raw_thinking = reflection.get("thinking")
+    thinking = dict(raw_thinking) if isinstance(raw_thinking, Mapping) else None
+    if reasoning_effort is not None and reasoning_effort not in _REASONING_EFFORTS:
+        return None, thinking, "invalid_reasoning_effort"
+    if raw_thinking is not None and not thinking:
+        return reasoning_effort, None, "invalid_thinking"
+    if reasoning_effort is not None and thinking is not None:
+        return None, None, "reasoning_effort_and_thinking_are_mutually_exclusive"
+    return reasoning_effort, thinking, None
 
 
 def _bounded_float(
@@ -176,6 +200,8 @@ def request_manual_reflection() -> dict[str, object]:
     settings = get_reflection_settings()
     if not settings.enabled:
         return {"accepted": False, "reason": "disabled"}
+    if settings.configuration_error is not None:
+        return {"accepted": False, "reason": "invalid_config"}
     wake_event = _REFLECTION_WAKE_EVENT
     if wake_event is None:
         return {"accepted": False, "reason": "worker_unavailable"}
@@ -198,6 +224,12 @@ async def run_reflection_worker() -> None:
             try:
                 if not settings.enabled:
                     _update_runtime_state(phase="disabled", active_event_count=0)
+                elif settings.configuration_error is not None:
+                    _update_runtime_state(
+                        phase="configuration_error",
+                        active_event_count=0,
+                        last_error_type=settings.configuration_error,
+                    )
                 else:
                     manual_requested = _MANUAL_REFLECTION_REQUESTED
                     if manual_requested:
@@ -281,12 +313,7 @@ async def _process_reflection_batch(
         )
         return
     context = _prepare_background_context()
-    if (
-        context is None
-        or not context.api_key
-        or not context.base_url
-        or not context.model
-    ):
+    if context is None or not context.model or "/" not in context.model:
         _update_runtime_state(phase="waiting_for_provider", active_event_count=0)
         await asyncio.to_thread(release_correction_leases, events)
         return
@@ -462,7 +489,8 @@ async def _process_reflection_event(
             response_format=(
                 {"type": "json_object"} if settings.response_format_enabled else None
             ),
-            extra_body=_reflection_request_extra_body(context.model),
+            reasoning_effort=settings.reasoning_effort,
+            thinking=settings.thinking,
         )
         result = await provider.complete(request)
         response_status_code = result.status_code

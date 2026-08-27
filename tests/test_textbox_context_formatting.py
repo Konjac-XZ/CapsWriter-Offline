@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -70,6 +71,45 @@ class _MockStreamResponse:
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         return None
+
+
+class _MockLiteLLMStream:
+    def __init__(self, lines, error=None) -> None:
+        self._lines = iter(lines)
+        self._error = error
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._error is not None:
+            error = self._error
+            self._error = None
+            raise error
+        while True:
+            try:
+                line = next(self._lines)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+            data = line.removeprefix("data: ")
+            if data == "[DONE]":
+                raise StopAsyncIteration
+            return json.loads(data)
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _mock_acompletion(**kwargs):
+    _MockAsyncClient.created_count += 1
+    if kwargs["stream"]:
+        _MockAsyncClient.sent_stream_json = kwargs
+        return _MockLiteLLMStream(
+            _MockAsyncClient.stream_lines,
+            _MockAsyncClient.stream_error,
+        )
+    _MockAsyncClient.sent_json = kwargs
+    return _MockAsyncClient.post_response.json()
 
     async def aiter_lines(self):
         for line in self._lines:
@@ -259,7 +299,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
         )
         cfg = {
             "enabled": True,
-            "model": "test-model",
+            "model": "openai/mimo-v2.5",
             "timeout": 1,
             "prompt": "",
             "textbox_context": {"enabled": False},
@@ -270,8 +310,8 @@ class TextboxContextFormattingTest(unittest.TestCase):
             patch("src.polish.llm_polish._cfg", return_value=cfg),
             patch("src.polish.llm_polish._get_env") as get_env,
             patch(
-                "src.polish.providers.openai_compatible.httpx.AsyncClient",
-                _MockAsyncClient,
+                "src.polish.providers.litellm_provider.acompletion",
+                _mock_acompletion,
             ),
             patch(
                 "src.polish.llm_polish.get_recent_vision_context_summary",
@@ -293,8 +333,8 @@ class TextboxContextFormattingTest(unittest.TestCase):
         self.assertIsNone(_MockAsyncClient.sent_json)
         self.assertTrue(stream_json.get("stream"))
         self.assertEqual(
-            stream_json.get("thinking"),
-            {"type": "disabled"},
+            stream_json.get("extra_body"),
+            {"thinking": {"type": "disabled"}},
         )
 
     def test_polish_text_keeps_duplicate_prefix_while_removal_is_disabled(self) -> None:
@@ -313,7 +353,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
         _MockAsyncClient.stream_error = None
         cfg = {
             "enabled": True,
-            "model": "test-model",
+            "model": "openai/test-model",
             "timeout": 1,
             "prompt": "",
             "textbox_context": {"enabled": True, "max_chars": 200, "max_tokens": 200},
@@ -331,8 +371,8 @@ class TextboxContextFormattingTest(unittest.TestCase):
             patch("src.polish.llm_polish._cfg", return_value=cfg),
             patch("src.polish.llm_polish._get_env") as get_env,
             patch(
-                "src.polish.providers.openai_compatible.httpx.AsyncClient",
-                _MockAsyncClient,
+                "src.polish.providers.litellm_provider.acompletion",
+                _mock_acompletion,
             ),
             patch(
                 "src.polish.llm_polish.get_recent_vision_context_summary",
@@ -370,7 +410,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
         _MockAsyncClient.stream_error = None
         cfg = {
             "enabled": True,
-            "model": "test-model",
+            "model": "openai/test-model",
             "timeout": 1,
             "prompt": "",
             "textbox_context": {"enabled": False},
@@ -383,8 +423,8 @@ class TextboxContextFormattingTest(unittest.TestCase):
             patch("src.polish.llm_polish._cfg", return_value=cfg),
             patch("src.polish.llm_polish._get_env") as get_env,
             patch(
-                "src.polish.providers.openai_compatible.httpx.AsyncClient",
-                _MockAsyncClient,
+                "src.polish.providers.litellm_provider.acompletion",
+                _mock_acompletion,
             ),
             patch(
                 "src.polish.llm_polish.get_recent_vision_context_summary",
@@ -426,22 +466,20 @@ class TextboxContextFormattingTest(unittest.TestCase):
         )
         cfg = {
             "enabled": True,
-            "model": "test-model",
+            "model": "openai/test-model",
             "timeout": 1,
             "prompt": "",
             "textbox_context": {"enabled": False},
             "smart_quotes": {"enabled": False},
         }
 
-        with self.assertLogs(
-            "capswriter.polish.openai_compatible", level="DEBUG"
-        ) as captured:
+        with self.assertLogs("capswriter.polish.litellm", level="DEBUG") as captured:
             with (
                 patch("src.polish.llm_polish._cfg", return_value=cfg),
                 patch("src.polish.llm_polish._get_env") as get_env,
                 patch(
-                    "src.polish.providers.openai_compatible.httpx.AsyncClient",
-                    _MockAsyncClient,
+                    "src.polish.providers.litellm_provider.acompletion",
+                    _mock_acompletion,
                 ),
                 patch.object(
                     _MockAsyncClient,
@@ -485,7 +523,10 @@ class TextboxContextFormattingTest(unittest.TestCase):
             record.diagnostic_fields["request_id"] for record in captured.records
         }
         self.assertEqual(len(request_ids), 1)
-        self.assertIsInstance(captured.records[0].diagnostic_exception, RuntimeError)
+        self.assertIn(
+            "RuntimeError: stream closed unexpectedly",
+            captured.records[0].diagnostic_fields["error_detail"],
+        )
         self.assertIn("elapsed_ms", captured.records[0].diagnostic_fields)
         self.assertEqual(captured.records[-1].diagnostic_fields["status_code"], 200)
         self.assertEqual(captured.records[-1].diagnostic_fields["chars"], 4)
@@ -498,15 +539,15 @@ class TextboxContextFormattingTest(unittest.TestCase):
         _MockAsyncClient.sent_json = None
         _MockAsyncClient.sent_stream_json = None
         _MockAsyncClient.stream_lines = [
-            'data: {"delta":"片段"}',
-            'data: {"delta":"文本"}',
+            'data: {"choices":[{"delta":{"content":"片段"}}]}',
+            'data: {"choices":[{"delta":{"content":"文本"}}]}',
             "data: [DONE]",
         ]
         _MockAsyncClient.stream_status_code = 200
         _MockAsyncClient.stream_error = None
         cfg = {
             "enabled": True,
-            "model": "test-model",
+            "model": "openai/test-model",
             "timeout": 1,
             "prompt": "",
             "textbox_context": {"enabled": False},
@@ -517,8 +558,8 @@ class TextboxContextFormattingTest(unittest.TestCase):
             patch("src.polish.llm_polish._cfg", return_value=cfg),
             patch("src.polish.llm_polish._get_env") as get_env,
             patch(
-                "src.polish.providers.openai_compatible.httpx.AsyncClient",
-                _MockAsyncClient,
+                "src.polish.providers.litellm_provider.acompletion",
+                _mock_acompletion,
             ),
             patch(
                 "src.polish.llm_polish.get_recent_vision_context_summary",
@@ -555,7 +596,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
         _MockAsyncClient.stream_error = None
         cfg = {
             "enabled": True,
-            "model": "test-model",
+            "model": "openai/test-model",
             "timeout": 1,
             "prompt": "",
             "textbox_context": {"enabled": False},
@@ -566,8 +607,8 @@ class TextboxContextFormattingTest(unittest.TestCase):
             patch("src.polish.llm_polish._cfg", return_value=cfg),
             patch("src.polish.llm_polish._get_env") as get_env,
             patch(
-                "src.polish.providers.openai_compatible.httpx.AsyncClient",
-                _MockAsyncClient,
+                "src.polish.providers.litellm_provider.acompletion",
+                _mock_acompletion,
             ),
             patch(
                 "src.polish.llm_polish.get_recent_vision_context_summary",
@@ -610,7 +651,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
         _MockAsyncClient.stream_error = None
         cfg = {
             "enabled": True,
-            "model": "test-model",
+            "model": "openai/test-model",
             "timeout": 1,
             "prompt": "",
             "textbox_context": {"enabled": False},
@@ -621,8 +662,8 @@ class TextboxContextFormattingTest(unittest.TestCase):
             patch("src.polish.llm_polish._cfg", return_value=cfg),
             patch("src.polish.llm_polish._get_env") as get_env,
             patch(
-                "src.polish.providers.openai_compatible.httpx.AsyncClient",
-                _MockAsyncClient,
+                "src.polish.providers.litellm_provider.acompletion",
+                _mock_acompletion,
             ),
             patch(
                 "src.polish.llm_polish.get_recent_vision_context_summary",
@@ -640,8 +681,8 @@ class TextboxContextFormattingTest(unittest.TestCase):
 
         self.assertEqual(first, "润色后文本")
         self.assertEqual(second, "润色后文本")
-        self.assertEqual(_MockAsyncClient.created_count, 1)
-        self.assertEqual(_MockAsyncClient.closed_count, 1)
+        self.assertEqual(_MockAsyncClient.created_count, 2)
+        self.assertEqual(_MockAsyncClient.closed_count, 0)
 
 
 if __name__ == "__main__":

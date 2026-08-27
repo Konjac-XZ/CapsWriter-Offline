@@ -5,8 +5,10 @@ import threading
 from typing import Any
 
 from src.polish.providers.base import PolishProvider, PolishProviderConfig
-from src.polish.providers.openai_compatible import OpenAICompatiblePolishProvider
-from src.polish.providers.openrouter import OpenRouterPolishProvider
+from src.polish.providers.litellm_provider import (
+    LiteLLMPolishProvider,
+    provider_name_from_model,
+)
 
 
 _PROVIDERS: dict[tuple[Any, ...], PolishProvider] = {}
@@ -14,13 +16,7 @@ _PROVIDERS_LOCK = threading.Lock()
 
 
 def normalize_provider_name(value: object) -> str:
-    name = str(value or "openai_compatible").strip().lower().replace("-", "_")
-    aliases = {
-        "openai": "openai_compatible",
-        "openai_compat": "openai_compatible",
-        "openrouter_sdk": "openrouter",
-    }
-    return aliases.get(name, name)
+    return str(value or "litellm").strip().lower().replace("-", "_")
 
 
 def _freeze(value: Any) -> Any:
@@ -36,7 +32,7 @@ async def get_polish_provider(config: PolishProviderConfig) -> PolishProvider:
     key = (
         normalize_provider_name(config.name),
         config.api_key,
-        config.base_url.rstrip("/"),
+        (config.base_url or "").rstrip("/"),
         float(config.timeout_s),
         _freeze(dict(config.options)),
         loop_id,
@@ -58,12 +54,7 @@ async def get_polish_provider(config: PolishProviderConfig) -> PolishProvider:
 
 
 def _create_provider(config: PolishProviderConfig) -> PolishProvider:
-    provider_name = normalize_provider_name(config.name)
-    if provider_name == "openrouter":
-        return OpenRouterPolishProvider(config)
-    if provider_name == "openai_compatible":
-        return OpenAICompatiblePolishProvider(config)
-    raise ValueError(f"Unsupported LLM polish provider: {config.name}")
+    return LiteLLMPolishProvider(config)
 
 
 async def close_polish_provider() -> None:
@@ -82,4 +73,5 @@ __all__ = [
     "close_polish_provider",
     "get_polish_provider",
     "normalize_provider_name",
+    "provider_name_from_model",
 ]

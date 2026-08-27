@@ -16,7 +16,7 @@ dependencies = [
     "srt==3.5.3",
     "httpx[http2]>=0.28.1,<0.29",
     "httpx-sse>=0.4.0,<0.5",
-    "openrouter>=1.1.24,<2",
+    "litellm==1.98.0",
     "comtypes==1.4.13",
     "pycaw==20240210",
     "pywin32==308",

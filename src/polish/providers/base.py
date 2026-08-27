@@ -17,8 +17,8 @@ class PolishProviderConfig:
     """Connection and provider-specific settings for one polish backend."""
 
     name: str
-    api_key: str
-    base_url: str
+    api_key: str | None
+    base_url: str | None
     timeout_s: float
     options: Mapping[str, Any] = field(default_factory=dict)
 
@@ -33,6 +33,8 @@ class PolishCompletionRequest:
     stream: bool = True
     response_format: Mapping[str, Any] | None = None
     extra_body: Mapping[str, Any] | None = None
+    reasoning_effort: str | None = None
+    thinking: Mapping[str, Any] | None = None
 
 
 class PolishTerminationReason(StrEnum):

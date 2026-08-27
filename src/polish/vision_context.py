@@ -4,7 +4,6 @@ import asyncio
 import base64
 import binascii
 import ctypes
-import json
 import logging
 import os
 import platform
@@ -15,13 +14,18 @@ import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, cast
 
-import httpx
 import yaml
 
 from src.infra.cosmic import Cosmic
-from src.infra.response_parse import extract_text_from_body
+from src.polish.providers import (
+    PolishProviderConfig,
+    get_polish_provider,
+    provider_name_from_model,
+)
+from src.polish.providers.base import PolishCompletionRequest
 
 
 _LOGGER = logging.getLogger("capswriter.polish.vision_context")
@@ -252,17 +256,9 @@ async def _refresh_vision_context_once() -> None:
     model: str | None = cfg.get("model") or None
     timeout_s = float(cfg.get("timeout", 30.0))
 
-    if not base_url or not api_key or not model:
+    if not model or "/" not in model:
         if not _missing_config_warned:
-            missing = [
-                label
-                for label, value in (
-                    ("LLM_VISION_BASE_URL (env)", base_url),
-                    ("LLM_VISION_API_KEY (env)", api_key),
-                    ("model (config/polish/vision.yaml)", model),
-                )
-                if not value
-            ]
+            missing = ["LiteLLM-native model (config/polish/vision.yaml)"]
             _LOGGER.warning("视觉上下文配置不完整，跳过视觉摘要 missing=%s", missing)
             _missing_config_warned = True
         return
@@ -302,40 +298,10 @@ async def _refresh_vision_context_once() -> None:
     _LOGGER.debug("视觉摘要已更新 length=%s", len(summary))
 
 
-# ---------------------------------------------------------------------------
-# Vision request
-# ---------------------------------------------------------------------------
-
-
-def _build_url(base_url: str) -> str:
-    base = base_url.rstrip("/")
-    if base.endswith("/chat/completions"):
-        return base
-    if base.endswith("/chat"):
-        return f"{base}/completions"
-    if base.endswith("/v1"):
-        return f"{base}/chat/completions"
-    return f"{base}/v1/chat/completions"
-
-
-def _extract_error_message(payload: Any) -> str | None:
-    if not isinstance(payload, dict):
-        return None
-    err = payload.get("error")
-    if isinstance(err, dict):
-        for key in ("message", "code", "type"):
-            value = err.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-    if isinstance(err, str) and err.strip():
-        return err.strip()
-    return None
-
-
 async def _request_vision_summary(
     capture: ActiveWindowCapture,
-    base_url: str,
-    api_key: str,
+    base_url: str | None,
+    api_key: str | None,
     model: str,
     timeout_s: float,
 ) -> str | None:
@@ -371,70 +337,59 @@ async def _request_vision_summary(
         }
     )
 
-    body: dict[str, Any] = {
-        "model": model,
-        "stream": False,
-        "messages": messages,
-    }
-    if temperature is not None:
-        body["temperature"] = float(temperature)
-    if max_output_tokens is not None:
-        body["max_tokens"] = int(max_output_tokens)
-
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    url = _build_url(base_url)
-
     _LOGGER.debug(
-        "发送视觉摘要请求 url=%s model=%s image_bytes=%s",
-        url,
+        "发送视觉摘要请求 provider=%s model=%s image_bytes=%s",
+        provider_name_from_model(model),
         model,
         len(capture.image_bytes),
     )
 
+    raw_litellm_cfg = cfg.get("litellm", {})
+    provider_options = (
+        dict(raw_litellm_cfg) if isinstance(raw_litellm_cfg, Mapping) else {}
+    )
+    provider_options.pop("api_base", None)
+    provider = None
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s)) as client:
-            response = await client.post(url, headers=headers, json=body)
-
-        if response.status_code >= 400:
-            detail_text = None
-            try:
-                detail_text = _extract_error_message(response.json())
-            except Exception:
-                detail_text = response.text.strip() or None
-            Cosmic.vision_context_last_error = (
-                f"HTTP {response.status_code}: {detail_text or ''}".strip()
+        provider = await get_polish_provider(
+            PolishProviderConfig(
+                name=provider_name_from_model(model),
+                api_key=api_key or "",
+                base_url=base_url or "",
+                timeout_s=timeout_s,
+                options=provider_options,
             )
-            _LOGGER.warning(
-                "视觉摘要请求失败 status=%s detail=%s",
-                response.status_code,
-                detail_text,
+        )
+        result = await provider.complete(
+            PolishCompletionRequest(
+                model=model,
+                messages=messages,
+                temperature=(float(temperature) if temperature is not None else None),
+                max_output_tokens=(
+                    int(max_output_tokens) if max_output_tokens is not None else None
+                ),
+                stream=False,
             )
-            return None
-
-        try:
-            payload = response.json()
-            body_text = json.dumps(payload, ensure_ascii=False)
-        except Exception:
-            body_text = response.text
-
-        summary = extract_text_from_body(body_text)
+        )
+        summary = result.text
         if isinstance(summary, str) and summary.strip():
             return summary.strip()
 
-        _LOGGER.warning("视觉摘要响应未提取到摘要 response_length=%s", len(body_text))
-        return None
-    except httpx.TimeoutException as exc:
-        Cosmic.vision_context_last_error = f"timeout: {exc}"
-        _LOGGER.warning("视觉摘要请求超时 timeout_s=%s error=%s", timeout_s, exc)
+        _LOGGER.warning("视觉摘要响应未提取到摘要")
         return None
     except Exception as exc:
-        Cosmic.vision_context_last_error = f"{type(exc).__name__}: {exc}"
-        _LOGGER.exception("视觉摘要请求异常")
+        Cosmic.vision_context_last_error = type(exc).__name__
+        _LOGGER.warning(
+            "视觉摘要请求异常 error_type=%s timeout_s=%s",
+            type(exc).__name__,
+            timeout_s,
+        )
         return None
+    finally:
+        if provider is not None and not bool(
+            provider_options.get("reuse_client", True)
+        ):
+            await provider.close()
 
 
 # ---------------------------------------------------------------------------

@@ -125,8 +125,8 @@ def test_native_gui_updates_polish_model_without_reformatting_config(
 ):
     config_path = tmp_path / "polish.yaml"
     config_path.write_text(
-        "# keep this comment\nenabled: true\nprovider: openai_compatible\n"
-        "model: mimo-v2.5-pro\nprompt: keep me\n",
+        "# keep this comment\nenabled: true\n"
+        "model: openai/mimo-v2.5-pro\nprompt: keep me\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(llm_polish, "_get_polish_config_path", lambda: config_path)
@@ -135,10 +135,9 @@ def test_native_gui_updates_polish_model_without_reformatting_config(
     monkeypatch.setattr(llm_polish, "_polish_config_has_last_known_good", False)
     monkeypatch.setattr(llm_polish, "_polish_config_degraded", False)
 
-    result = configuration.update_llm_model("mimo-v2.5")
+    result = configuration.update_llm_model("openai/mimo-v2.5")
 
-    assert result == {"model": "mimo-v2.5", "apply_mode": "immediate"}
+    assert result == {"model": "openai/mimo-v2.5", "apply_mode": "immediate"}
     assert config_path.read_text(encoding="utf-8") == (
-        "# keep this comment\nenabled: true\nprovider: openai_compatible\n"
-        "model: mimo-v2.5\nprompt: keep me\n"
+        "# keep this comment\nenabled: true\nmodel: openai/mimo-v2.5\nprompt: keep me\n"
     )

@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import struct
 import zlib
 
-from src.polish.vision_context import _bitmap_to_png
+import pytest
+
+from src.polish.providers.base import PolishCompletionResult
+from src.polish.vision_context import (
+    ActiveWindowCapture,
+    _bitmap_to_png,
+    _request_vision_summary,
+)
 
 
 def _png_payload(png: bytes) -> tuple[tuple[int, int], bytes]:
@@ -89,3 +97,115 @@ def test_bitmap_to_png_flips_bottom_up_bgra_to_top_down_rgba() -> None:
 
 def test_bitmap_to_png_rejects_incomplete_bitmap() -> None:
     assert _bitmap_to_png(b"\0" * 7, width=2, height=1, bytes_per_line=8) is None
+
+
+def test_vision_summary_uses_shared_litellm_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.polish.vision_context as vision_context
+
+    requests = []
+    configs = []
+
+    class FakeProvider:
+        async def complete(self, request):
+            requests.append(request)
+            return PolishCompletionResult("视觉摘要", 200)
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_get_provider(config):
+        configs.append(config)
+        return FakeProvider()
+
+    monkeypatch.setattr(vision_context, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(
+        vision_context,
+        "_cfg",
+        lambda: {
+            "prompt": "系统提示",
+            "temperature": 0.1,
+            "max_output_tokens": 512,
+            "image_detail": "high",
+            "litellm": {
+                "request_options": {"extra_headers": {"X-Title": "CapsWriter"}}
+            },
+        },
+    )
+    capture = ActiveWindowCapture(
+        hwnd=1,
+        title="文档",
+        class_name="Editor",
+        process_id=2,
+        process_name="editor.exe",
+        width=100,
+        height=80,
+        image_bytes=b"png-data",
+    )
+
+    result = asyncio.run(
+        _request_vision_summary(
+            capture,
+            "https://example.test/v1",
+            "test-key",
+            "openai/gpt-4.1-mini",
+            30.0,
+        )
+    )
+
+    assert result == "视觉摘要"
+    assert configs[0].name == "openai"
+    assert configs[0].options == {
+        "request_options": {"extra_headers": {"X-Title": "CapsWriter"}}
+    }
+    request = requests[0]
+    assert request.model == "openai/gpt-4.1-mini"
+    assert request.stream is False
+    assert request.temperature == 0.1
+    assert request.max_output_tokens == 512
+    content = request.messages[-1]["content"]
+    assert isinstance(content, list)
+    assert content[-1]["image_url"]["detail"] == "high"
+
+
+def test_vision_summary_records_only_safe_error_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.polish.vision_context as vision_context
+
+    class FakeProvider:
+        async def complete(self, _request):
+            raise RuntimeError("Bearer sk-sensitive-value")
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_get_provider(_config):
+        return FakeProvider()
+
+    monkeypatch.setattr(vision_context, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(vision_context, "_cfg", lambda: {})
+    capture = ActiveWindowCapture(
+        hwnd=1,
+        title="",
+        class_name=None,
+        process_id=None,
+        process_name=None,
+        width=1,
+        height=1,
+        image_bytes=b"png",
+    )
+
+    result = asyncio.run(
+        _request_vision_summary(
+            capture,
+            None,
+            None,
+            "openai/gpt-4.1-mini",
+            1.0,
+        )
+    )
+
+    assert result is None
+    assert vision_context.Cosmic.vision_context_last_error == "RuntimeError"

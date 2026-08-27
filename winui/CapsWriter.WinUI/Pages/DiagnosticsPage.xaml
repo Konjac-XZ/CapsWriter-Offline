@@ -69,8 +69,8 @@
                         <ProgressRing x:Name="PolishModelProgress" Width="20" Height="20" HorizontalAlignment="Right" IsActive="False" Visibility="Collapsed" />
                     </Grid>
                     <ComboBox x:Name="PolishModelComboBox" HorizontalAlignment="Stretch" IsEnabled="False" SelectionChanged="PolishModelComboBox_SelectionChanged">
-                        <ComboBoxItem Content="mimo-v2.5-pro" Tag="mimo-v2.5-pro" />
-                        <ComboBoxItem Content="mimo-v2.5" Tag="mimo-v2.5" />
+                        <ComboBoxItem Content="openai/mimo-v2.5-pro" Tag="openai/mimo-v2.5-pro" />
+                        <ComboBoxItem Content="openai/mimo-v2.5" Tag="openai/mimo-v2.5" />
                     </ComboBox>
                 </StackPanel>
             </Border>

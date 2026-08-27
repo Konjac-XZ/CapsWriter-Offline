@@ -172,20 +172,21 @@ def test_reflection_request_rejects_multiple_correction_events():
         _build_reflection_messages(events, 1000)
 
 
-@pytest.mark.parametrize(
-    ("model", "expected"),
-    [
-        ("mimo-v2.5", {"thinking": {"type": "enabled"}}),
-        ("Mimo-V2.5-Pro", {"thinking": {"type": "enabled"}}),
-        ("xiaomi/Mimo-V2.5", {"thinking": {"type": "enabled"}}),
-        ("mimo-v2.6", None),
-        ("not-mimo-v2.5", None),
-    ],
-)
-def test_reflection_enables_thinking_only_for_supported_mimo_models(
-    model: str, expected: dict[str, object] | None
-) -> None:
-    assert reflection._reflection_request_extra_body(model) == expected
+def test_reflection_reasoning_settings_support_both_litellm_forms() -> None:
+    assert reflection._reflection_reasoning_settings({"reasoning_effort": "HIGH"}) == (
+        "high",
+        None,
+        None,
+    )
+    assert reflection._reflection_reasoning_settings(
+        {"thinking": {"type": "enabled"}}
+    ) == (None, {"type": "enabled"}, None)
+    assert reflection._reflection_reasoning_settings(
+        {"reasoning_effort": "high", "thinking": {"type": "enabled"}}
+    ) == (None, None, "reasoning_effort_and_thinking_are_mutually_exclusive")
+    assert reflection._reflection_reasoning_settings(
+        {"reasoning_effort": "extreme"}
+    ) == (None, None, "invalid_reasoning_effort")
 
 
 def test_reflection_response_discards_punctuation_preference():
@@ -301,10 +302,10 @@ def test_process_batch_sends_only_non_truncated_events_to_provider(monkeypatch):
         return len(outcomes), 0
 
     context = SimpleNamespace(
-        provider_name="openai_compatible",
+        provider_name="openai",
         api_key="test-key",
         base_url="https://example.test",
-        model="test-model",
+        model="openai/test-model",
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
@@ -455,7 +456,7 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
         provider_name="openai_compatible",
         api_key="test-key",
         base_url="https://example.test",
-        model="Mimo-V2.5-Pro",
+        model="openai/mimo-v2.5-pro",
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
@@ -470,6 +471,7 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
                     settle_seconds=0,
                     retry_base_seconds=1,
                     response_format_enabled=True,
+                    thinking={"type": "enabled"},
                 ),
             )
         )
@@ -490,7 +492,7 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
     assert requests[0].response_format == {"type": "json_object"}
     assert requests[0].temperature == ReflectionSettings().temperature
     assert requests[0].max_output_tokens is None
-    assert requests[0].extra_body == {"thinking": {"type": "enabled"}}
+    assert requests[0].thinking == {"type": "enabled"}
     assert provider_configs[0].timeout_s == 600.0
     learned = next(
         record
@@ -556,7 +558,7 @@ def test_process_batch_runs_eight_single_event_requests_concurrently(monkeypatch
         provider_name="openai_compatible",
         api_key="test-key",
         base_url="https://example.test",
-        model="test-model",
+        model="openai/test-model",
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
@@ -621,7 +623,7 @@ def test_cancelling_concurrent_batch_releases_every_event(monkeypatch):
         provider_name="openai_compatible",
         api_key="test-key",
         base_url="https://example.test",
-        model="test-model",
+        model="openai/test-model",
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
@@ -669,7 +671,7 @@ def test_process_batch_omits_response_format_when_disabled(monkeypatch):
         provider_name="openai_compatible",
         api_key="test-key",
         base_url="https://example.test",
-        model="test-model",
+        model="openai/test-model",
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
@@ -709,7 +711,7 @@ def test_process_batch_keeps_invalid_response_retryable(monkeypatch, caplog):
         provider_name="openai_compatible",
         api_key="test-key",
         base_url="https://example.test",
-        model="test-model",
+        model="openai/test-model",
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
@@ -750,7 +752,7 @@ def test_process_batch_keeps_invalid_response_retryable(monkeypatch, caplog):
     assert failure.getMessage() == "个性化反思处理失败"
     assert failure.diagnostic_fields == {
         "provider": "openai_compatible",
-        "model": "test-model",
+        "model": "openai/test-model",
         "event_count": 1,
         "error_type": "JSONDecodeError",
         "error_detail": "Expecting value at line 1 column 1",
