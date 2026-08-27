@@ -318,6 +318,35 @@ class OpenAIProvider(TranscriptionProvider):
         )
 
 
+class OAIProProvider(TranscriptionProvider):
+    def name(self) -> str:
+        return "oaipro"
+
+    def create_streaming_session(
+        self,
+        task_id: str,
+        time_start: float,
+    ) -> StreamingTranscriptionSession:
+        from src.transcribe.oaipro.transport import OAIProStreamingSession
+
+        return OAIProStreamingSession(task_id, time_start)
+
+    def create_prepared_streaming_session(
+        self,
+        request: StreamingTranscriptionRequest,
+    ) -> StreamingTranscriptionSession:
+        from src.transcribe.oaipro.transport import OAIProStreamingSession
+
+        return OAIProStreamingSession.from_request(request)
+
+    async def _transcribe_prepared(
+        self, request: TranscriptionRequest
+    ) -> TranscriptionResult:
+        from src.transcribe.oaipro.transport import transcribe_file
+
+        return await transcribe_file(request)
+
+
 class CloudflareAIGatewayProvider(OpenAIProvider):
     """Cloudflare's provider-native OpenAI gateway surface."""
 
@@ -808,6 +837,7 @@ class TencentProvider(TranscriptionProvider):
 
 _PROVIDER_REGISTRY: dict[str, Type[TranscriptionProvider]] = {
     "openai": OpenAIProvider,
+    "oaipro": OAIProProvider,
     "cloudflare-ai-gateway": CloudflareAIGatewayProvider,
     "vercel-ai-gateway": VercelAIGatewayProvider,
     "replicate": ReplicateProvider,
@@ -824,6 +854,7 @@ _PROVIDER_REGISTRY: dict[str, Type[TranscriptionProvider]] = {
 
 _PROVIDER_ALIASES = {
     "oai": "openai",
+    "oai-pro": "oaipro",
     "cloudflare": "cloudflare-ai-gateway",
     "cloudflare-ai": "cloudflare-ai-gateway",
     "vercel": "vercel-ai-gateway",

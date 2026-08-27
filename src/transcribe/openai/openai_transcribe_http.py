@@ -30,7 +30,6 @@ from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_float as ps_get_float,
 )
-from src.transcribe.openai.compatibility import adjust_transcription_form
 from src.transcribe.openai.outcomes import (
     failure_for_exception,
     failure_for_http_status,
@@ -149,7 +148,7 @@ def apply_request_extensions(
         for projection in extensions.backend_projections:
             if projection.target.profile_id.strip().lower() == "openai":
                 prepared.update(projection.payload)
-    return adjust_transcription_form(prepared)
+    return prepared
 
 
 def is_incremental_results_enabled() -> bool:

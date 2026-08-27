@@ -30,10 +30,6 @@ from src.provider.provider_settings import (
     get_str as ps_get_str,
 )
 from src.transcribe.openai.openai_transcribe_http import get_api_base, get_api_key
-from src.transcribe.openai.compatibility import (
-    realtime_delay,
-    realtime_route_model,
-)
 from src.transcribe.openai.request_headers import get_openai_gateway_headers
 from src.transcribe.openai.outcomes import (
     failure_for_exception,
@@ -86,8 +82,7 @@ def get_model() -> str:
 
 
 def get_realtime_route_model() -> str:
-    """Return the route model after any explicit compatibility behavior."""
-    return realtime_route_model(get_model())
+    return get_model()
 
 
 def _websocket_scheme(value: str) -> str:
@@ -164,7 +159,7 @@ def get_delay() -> str | None:
         default="low",
     )
     normalized = str(value or "").strip().lower()
-    return realtime_delay(get_model(), normalized or None)
+    return normalized or None
 
 
 def should_emit_deltas() -> bool:

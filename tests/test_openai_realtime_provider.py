@@ -32,7 +32,6 @@ from src.transcribe.contracts import (
 )
 from src.transcribe.openai import openai_transcribe_http as openai_http
 from src.transcribe.openai import openai_transcribe_ws as openai_ws
-from src.transcribe.openai.compatibility import OAIPRO_GPT_TRANSCRIBE_BRIDGE_V1
 from src.transcribe.providers import OpenAIProvider
 
 
@@ -81,27 +80,6 @@ def test_realtime_url_derives_from_openai_compatible_http_base() -> None:
         openai_http.build_transcriptions_url("https://gateway.example/openai/v1")
         == "https://gateway.example/openai/v1/audio/transcriptions"
     )
-
-
-def test_oaipro_compatibility_bridges_gpt_transcribe_realtime_route() -> None:
-    model = _resolved_model(
-        "gpt-transcribe",
-        InputMode.LIVE_AUDIO,
-        settings_extra={
-            "openai_compatibility_behavior": OAIPRO_GPT_TRANSCRIBE_BRIDGE_V1
-        },
-    )
-
-    with use_resolved_model(model):
-        assert openai_ws.get_realtime_url() == (
-            "wss://api.openai.com/v1/realtime?model=gpt-live-transcribe"
-        )
-        assert openai_ws.get_model() == "gpt-transcribe"
-        assert openai_ws.get_delay() is None
-        assert openai_ws.build_session_update(
-            openai_ws.get_model(),
-            delay=openai_ws.get_delay(),
-        )["session"]["audio"]["input"]["transcription"] == {"model": "gpt-transcribe"}
 
 
 def test_normal_gpt_transcribe_realtime_path_has_no_oaipro_adjustments() -> None:
@@ -159,13 +137,7 @@ def test_gpt_transcribe_file_request_uses_current_context_fields(
         "transcribe_with_retries",
         fake_transcribe_with_retries,
     )
-    model = _resolved_model(
-        "gpt-transcribe",
-        InputMode.FILE_UPLOAD,
-        settings_extra={
-            "openai_compatibility_behavior": OAIPRO_GPT_TRANSCRIBE_BRIDGE_V1
-        },
-    )
+    model = _resolved_model("gpt-transcribe", InputMode.FILE_UPLOAD)
     request = TranscriptionRequest(
         payload_buf=io.BytesIO(b"audio"),
         payload_mime="audio/wav",
@@ -191,40 +163,8 @@ def test_gpt_transcribe_file_request_uses_current_context_fields(
         "prompt": "A CapsWriter dictation.",
         "keywords": ["CapsWriter"],
         "languages": ["zh-cn", "en"],
-        "response_format": "json",
     }
     assert "language" not in captured["form"]
-
-
-def test_oaipro_compatibility_replaces_verbose_json_at_request_boundary() -> None:
-    extensions = PreparedRequestExtensions(
-        backend_projections=(
-            BackendProjection(
-                target=BackendTarget(
-                    gateway="direct",
-                    endpoint="file_upload",
-                    provider_slug="openai",
-                    profile_id="openai",
-                ),
-                payload={"response_format": "verbose_json"},
-            ),
-        )
-    )
-    model = _resolved_model(
-        "gpt-transcribe",
-        InputMode.FILE_UPLOAD,
-        settings_extra={
-            "openai_compatibility_behavior": OAIPRO_GPT_TRANSCRIBE_BRIDGE_V1
-        },
-    )
-    with use_resolved_model(model):
-        assert openai_http.apply_request_extensions(
-            {"model": "gpt-transcribe"},
-            extensions,
-        ) == {
-            "model": "gpt-transcribe",
-            "response_format": "json",
-        }
 
 
 def test_normal_gpt_transcribe_request_preserves_projected_response_format() -> None:
