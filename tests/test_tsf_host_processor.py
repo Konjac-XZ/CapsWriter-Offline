@@ -117,7 +117,10 @@ def test_obsidian_processor_normalizes_only_proven_inline_code_markers(
 ):
     processor = ObsidianHostProcessor()
 
-    assert processor.normalize_tracked_text(previous, observed) == expected
+    result = processor.normalize_tracked_text(previous, observed)
+
+    assert result.text == expected
+    assert result.tail_extension_characters == 0
 
 
 @pytest.mark.parametrize(
@@ -165,12 +168,40 @@ def test_obsidian_processor_repairs_only_a_bounded_tail_replacement(
 ):
     processor = ObsidianHostProcessor()
 
+    result = processor.normalize_tracked_text(
+        committed,
+        observed,
+        committed_text=committed,
+        following_text=following,
+    )
+
+    assert result.text == expected
+    assert result.tail_extension_characters == (
+        len("筛选。") if expected == "上一句需要完成筛选。" else 0
+    )
+
+
+def test_obsidian_tail_rebase_keeps_physical_object_markers_out_of_logical_text():
+    processor = ObsidianHostProcessor()
+    committed = "请在 `src` 下完成复查。"
+    observed = "请在 \ufffc\ufffcsrc\ufffc\ufffc 下完成"
+
+    result = processor.normalize_tracked_text(
+        committed,
+        observed,
+        committed_text=committed,
+        following_text="筛选。\n",
+        tail_replacement_open=True,
+    )
+
+    assert result.text == "请在 `src` 下完成筛选。"
+    assert result.tail_extension_characters == len("筛选。")
+
+
+def test_obsidian_colon_only_replacement_does_not_open_tail_replacement():
+    processor = ObsidianHostProcessor()
+
     assert (
-        processor.normalize_tracked_text(
-            committed,
-            observed,
-            committed_text=committed,
-            following_text=following,
-        )
-        == expected
+        processor.opens_tail_replacement("筛出来了一些 CVE。", "筛出来了一些 CVE：")
+        is False
     )

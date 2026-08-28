@@ -13,6 +13,7 @@ MINIMUM_CONFIDENCE = 0.72
 INCREMENTAL_MINIMUM_CONFIDENCE = 0.55
 MINIMUM_TEXT_CONTINUITY = 0.5
 MINIMUM_LENGTH_CONTINUITY = 0.4
+MAXIMUM_NATIVE_RANGE_EXTENSION_UTF16_UNITS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,9 @@ class IncrementalTextTracker:
     snapshot: TsfContextSnapshot
 
     def advance(self, current: TsfContextSnapshot) -> ReconciledText | None:
+        native_extension = self._accept_bounded_native_range_extension(current)
+        if native_extension is not None:
+            return native_extension
         result = reconcile_tracked_text(
             self.snapshot,
             current,
@@ -46,6 +50,40 @@ class IncrementalTextTracker:
             process_name=current.process_name,
         )
         return result
+
+    def _accept_bounded_native_range_extension(
+        self, current: TsfContextSnapshot
+    ) -> ReconciledText | None:
+        """Trust a selection-only extension confirmed by the native tracker.
+
+        TRACKING_REBASE changes the owned ITfRange without changing document
+        text or its revision.  A normal document diff therefore maps the old
+        end and can incorrectly discard the expanded native interval.  Accept
+        only a strict, bounded, same-line extension with an unchanged start.
+        """
+        previous = self.snapshot
+        if (
+            current.text != previous.text
+            or current.selection_start != previous.selection_start
+            or current.selection_end <= previous.selection_end
+            or current.selection_end > len(current.text)
+        ):
+            return None
+        extension = current.text[previous.selection_end : current.selection_end]
+        extension_units = len(extension.encode("utf-16-le")) // 2
+        if (
+            not 1 <= extension_units <= MAXIMUM_NATIVE_RANGE_EXTENSION_UTF16_UNITS
+            or "\r" in extension
+            or "\n" in extension
+        ):
+            return None
+        self.snapshot = current
+        return ReconciledText(
+            current.text[current.selection_start : current.selection_end],
+            1.0,
+            current.selection_start,
+            current.selection_end,
+        )
 
     def recover(self, current: TsfContextSnapshot, result: ReconciledText) -> None:
         """Restart the incremental chain after baseline-based recovery."""

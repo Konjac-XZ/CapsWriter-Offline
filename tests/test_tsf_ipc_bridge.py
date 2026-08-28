@@ -536,6 +536,146 @@ def test_unanchored_local_edit_still_updates_history(enable_bridge, monkeypatch)
     assert bridge.get_tracked_text(session_id) == corrected
 
 
+def test_obsidian_tail_replacement_requests_one_physical_rebase(
+    enable_bridge, monkeypatch
+):
+    broker = FakeBroker(process_name="Obsidian.exe")
+    bridge = TsfSpeechTipBridge(broker)
+    updates = []
+    monkeypatch.setattr(
+        "src.polish.llm_polish.update_finalized_text",
+        lambda session_id, text: updates.append((session_id, text)) or True,
+    )
+
+    async def exercise():
+        original = "请在 `src` 下完成复查。"
+        physical_original = "请在 \ufffc\ufffcsrc\ufffc\ufffc 下完成复查。"
+        corrected = "请在 `src` 下完成筛选。"
+        physical_corrected = "请在 \ufffc\ufffcsrc\ufffc\ufffc 下完成筛选。"
+        await bridge.begin_or_revise("task-1", original)
+        await bridge.commit("task-1", original)
+        session_id = bridge.take_committed_session_id("task-1")
+        assert session_id is not None
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                4,
+                encode_context_snapshot("前文\n", physical_original, "\n"),
+                TrackingSnapshotKind.BASELINE,
+            )
+        )
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                5,
+                encode_context_snapshot(
+                    "前文\n", "请在 \ufffc\ufffcsrc\ufffc\ufffc 下完成", "筛选。\n"
+                ),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        await asyncio.sleep(0.45)
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                5,
+                encode_context_snapshot("前文\n", physical_corrected, "\n"),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        await asyncio.sleep(0.45)
+        return session_id, corrected, physical_corrected
+
+    session_id, corrected, physical_corrected = asyncio.run(exercise())
+    rebases = [
+        frame for frame in broker.frames if frame.operation == Operation.TRACKING_REBASE
+    ]
+
+    assert updates[-1] == (session_id, corrected)
+    assert [(frame.revision, frame.text) for frame in rebases] == [
+        (5, physical_corrected)
+    ]
+
+
+def test_rebase_confirmation_advances_selection_and_terminal_replacement_updates_once(
+    enable_bridge, monkeypatch
+):
+    broker = FakeBroker(process_name="Obsidian.exe")
+    bridge = TsfSpeechTipBridge(broker)
+    updates = []
+    monkeypatch.setattr(
+        "src.polish.llm_polish.update_finalized_text",
+        lambda session_id, text: updates.append((session_id, text)) or True,
+    )
+
+    async def exercise():
+        original = "这是一次测试。"
+        replacement_body = "这是一次尝试"
+        replacement_final = f"{replacement_body}。"
+        await bridge.begin_or_revise("task-1", original)
+        await bridge.commit("task-1", original)
+        session_id = bridge.take_committed_session_id("task-1")
+        assert session_id is not None
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                3,
+                encode_context_snapshot("前文\n", original, "\n"),
+                TrackingSnapshotKind.BASELINE,
+            )
+        )
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                4,
+                encode_context_snapshot("前文\n", "这是一次", "尝试，\n"),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        await asyncio.sleep(0.45)
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                4,
+                encode_context_snapshot("前文\n", replacement_body, "，\n"),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        await asyncio.sleep(0.45)
+        tracker = bridge._tracking_incremental[session_id]
+        assert tracker.snapshot.selection_end - tracker.snapshot.selection_start == len(
+            replacement_body
+        )
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                5,
+                encode_context_snapshot("前文\n", replacement_final, "\n"),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        await asyncio.sleep(0.45)
+        return session_id, replacement_body, replacement_final
+
+    session_id, replacement_body, replacement_final = asyncio.run(exercise())
+    rebases = [
+        frame for frame in broker.frames if frame.operation == Operation.TRACKING_REBASE
+    ]
+
+    assert updates[-2:] == [
+        (session_id, replacement_body),
+        (session_id, replacement_final),
+    ]
+    assert len(rebases) == 1
+
+
 def test_tracking_lifetime_expiry_rejects_late_snapshot(enable_bridge, monkeypatch):
     broker = FakeBroker()
     bridge = TsfSpeechTipBridge(broker)

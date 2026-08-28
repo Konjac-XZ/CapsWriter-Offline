@@ -169,6 +169,7 @@ def test_tsf_edit_updates_history_and_exposes_before_after(monkeypatch, tmp_path
         ("把句号换成问号。", "把句号换成问号？"),
         ("保留正文。”", "保留正文"),
         ("原本没有标点", "原本没有标点！"),
+        ("筛出来了一些 CVE。", "筛出来了一些 CVE："),
     ],
 )
 def test_trailing_punctuation_only_edit_is_not_captured(

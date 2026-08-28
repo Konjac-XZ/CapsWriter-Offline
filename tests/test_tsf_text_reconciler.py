@@ -84,6 +84,31 @@ def test_incremental_tracker_does_not_advance_after_rejected_snapshot():
     assert result.text == "用户改写。"
 
 
+def test_incremental_tracker_accepts_bounded_selection_only_rebase_confirmation():
+    text = "前文\n这是一次尝试。\n后文"
+    start = text.index("这是一次尝试")
+    old_end = start + len("这是一次尝试")
+    tracker = IncrementalTextTracker(TsfContextSnapshot(text, old_end, start, old_end))
+    current = TsfContextSnapshot(text, old_end + 1, start, old_end + 1)
+
+    result = tracker.advance(current)
+
+    assert result is not None
+    assert result.text == "这是一次尝试。"
+    assert tracker.snapshot.selection_end == old_end + 1
+
+
+def test_incremental_tracker_rejects_selection_only_rebase_across_line():
+    text = "目标文本\n下一行"
+    tracker = IncrementalTextTracker(TsfContextSnapshot(text, 4, 0, 4))
+
+    result = tracker.advance(TsfContextSnapshot(text, 5, 0, 5))
+
+    assert result is not None
+    assert result.text == "目标文本"
+    assert tracker.snapshot.selection_end == 4
+
+
 def test_diff_candidate_repairs_native_range_missing_replacement_prefix():
     baseline = _snapshot("前文\n你好，测试。\n后文", "你好，测试。")
     current_text = "前文\n您好，测试。\n后文"

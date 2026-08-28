@@ -30,6 +30,7 @@ from .protocol import (
 )
 from .text_reconciler import (
     IncrementalTextTracker,
+    ReconciledText,
     has_meaningful_tracking_anchor,
     is_plausible_tracking_edit,
     reconcile_tracked_text,
@@ -39,6 +40,7 @@ from .windows_pipe import BrokerReply, WindowsNamedPipeBroker
 
 _LOGGER = logging.getLogger("capswriter.tsf.bridge")
 TRACKING_MAX_LIFETIME_SECONDS = 120.0
+TRACKING_REBASE_MAXIMUM_UTF16_UNITS = 16
 
 
 class SpeechTipBroker(Protocol):
@@ -71,6 +73,13 @@ class _CompositionState:
     defer_final: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _TrackingRebaseRequest:
+    session_id: str
+    revision: int
+    physical_text: str
+
+
 class TsfSpeechTipBridge:
     def __init__(
         self,
@@ -93,7 +102,10 @@ class TsfSpeechTipBridge:
         self._tracking_baselines: dict[str, TsfContextSnapshot] = {}
         self._tracking_incremental: dict[str, IncrementalTextTracker] = {}
         self._tracking_current: dict[str, TsfContextSnapshot] = {}
+        self._tracking_snapshot_revisions: dict[str, int] = {}
         self._tracking_flush_handle: asyncio.TimerHandle | None = None
+        self._tracking_rebase_pending: dict[str, _TrackingRebaseRequest] = {}
+        self._tracking_rebase_tasks: dict[str, asyncio.Task[None]] = {}
         set_event_handler = getattr(self._broker, "set_event_handler", None)
         if set_event_handler is not None:
             set_event_handler(self._handle_event)
@@ -223,6 +235,7 @@ class TsfSpeechTipBridge:
             self._tracking_baselines[session_id] = snapshot
             self._tracking_incremental.clear()
             self._tracking_incremental[session_id] = IncrementalTextTracker(snapshot)
+            self._tracking_snapshot_revisions[session_id] = frame.revision
             return
         if session_id != self._active_tracked_session_id:
             _LOGGER.warning(
@@ -257,6 +270,7 @@ class TsfSpeechTipBridge:
             self._stop_tracking(session_id, reason="content_discontinuity")
             return
         self._tracking_current[session_id] = snapshot
+        self._tracking_snapshot_revisions[session_id] = frame.revision
         if self._tracking_flush_handle is not None:
             self._tracking_flush_handle.cancel()
         try:
@@ -310,7 +324,7 @@ class TsfSpeechTipBridge:
                 "TSF tracking tail replacement opened session=%s",
                 session_id[:8],
             )
-        normalized_text = (
+        normalization = (
             processor.normalize_tracked_text(
                 previous,
                 result.text,
@@ -322,7 +336,10 @@ class TsfSpeechTipBridge:
                 ),
             )
             if processor is not None and previous is not None
-            else result.text
+            else None
+        )
+        normalized_text = (
+            normalization.text if normalization is not None else result.text
         )
         if normalized_text != result.text:
             trace(
@@ -364,6 +381,14 @@ class TsfSpeechTipBridge:
             )
         if matched:
             self._tracked_text[session_id] = normalized_text
+            if normalization is not None:
+                self._schedule_tracking_rebase(
+                    session_id,
+                    revision=self._tracking_snapshot_revisions.get(session_id, 0),
+                    current=current,
+                    result=result,
+                    extension_characters=normalization.tail_extension_characters,
+                )
         trace(
             _LOGGER,
             "TSF tracking reconciliation session=%s mode=%s alignment_score=%.3f "
@@ -375,6 +400,107 @@ class TsfSpeechTipBridge:
             normalized_text,
         )
 
+    def _schedule_tracking_rebase(
+        self,
+        session_id: str,
+        *,
+        revision: int,
+        current: TsfContextSnapshot,
+        result: ReconciledText,
+        extension_characters: int,
+    ) -> None:
+        if (
+            session_id != self._active_tracked_session_id
+            or session_id not in self._tracking_tail_replacement_open
+            or extension_characters <= 0
+            or revision <= 0
+        ):
+            return
+        following = current.text[result.end :]
+        extension = following[:extension_characters]
+        if (
+            len(extension) != extension_characters
+            or "\r" in extension
+            or "\n" in extension
+        ):
+            return
+        extension_units = len(extension.encode("utf-16-le")) // 2
+        if not 1 <= extension_units <= TRACKING_REBASE_MAXIMUM_UTF16_UNITS:
+            return
+        physical_text = current.text[result.start : result.end] + extension
+        if (
+            physical_text
+            != current.text[result.start : result.end + extension_characters]
+        ):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        request = _TrackingRebaseRequest(session_id, revision, physical_text)
+        pending = self._tracking_rebase_pending.get(session_id)
+        if pending is not None and revision <= pending.revision:
+            return
+        self._tracking_rebase_pending[session_id] = request
+        task = self._tracking_rebase_tasks.get(session_id)
+        if task is None or task.done():
+            self._tracking_rebase_tasks[session_id] = loop.create_task(
+                self._run_tracking_rebase_worker(session_id)
+            )
+
+    async def _run_tracking_rebase_worker(self, session_id: str) -> None:
+        try:
+            while session_id == self._active_tracked_session_id:
+                request = self._tracking_rebase_pending.pop(session_id, None)
+                if request is None:
+                    return
+                trace(
+                    _LOGGER,
+                    "TSF tracking rebase requested session=%s revision=%d chars=%d",
+                    session_id[:8],
+                    request.revision,
+                    len(request.physical_text),
+                )
+                ack = await self._request_applied(
+                    Frame(
+                        Operation.TRACKING_REBASE,
+                        uuid.UUID(session_id),
+                        request.revision,
+                        request.physical_text,
+                    )
+                )
+                if ack is None:
+                    _LOGGER.debug(
+                        "TSF tracking rebase not applied session=%s revision=%d",
+                        session_id[:8],
+                        request.revision,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - tracking recovery is best-effort
+            _LOGGER.exception(
+                "TSF tracking rebase worker failed session=%s", session_id[:8]
+            )
+        finally:
+            current_task = asyncio.current_task()
+            if self._tracking_rebase_tasks.get(session_id) is current_task:
+                self._tracking_rebase_tasks.pop(session_id, None)
+            if (
+                session_id == self._active_tracked_session_id
+                and session_id in self._tracking_rebase_pending
+            ):
+                loop = asyncio.get_running_loop()
+                self._tracking_rebase_tasks[session_id] = loop.create_task(
+                    self._run_tracking_rebase_worker(session_id)
+                )
+
+    def _cancel_tracking_rebases(self) -> None:
+        self._tracking_rebase_pending.clear()
+        tasks = tuple(self._tracking_rebase_tasks.values())
+        self._tracking_rebase_tasks.clear()
+        for task in tasks:
+            task.cancel()
+
     def _stop_tracking(self, session_id: str, *, reason: str) -> None:
         if session_id != self._active_tracked_session_id:
             return
@@ -382,6 +508,7 @@ class TsfSpeechTipBridge:
             self._tracking_flush_handle.cancel()
             self._tracking_flush_handle = None
         self._active_tracked_session_id = None
+        self._cancel_tracking_rebases()
         self._tracking_started_at = 0.0
         self._tracked_text.clear()
         self._tracking_committed_text.clear()
@@ -390,6 +517,7 @@ class TsfSpeechTipBridge:
         self._tracking_baselines.clear()
         self._tracking_incremental.clear()
         self._tracking_current.clear()
+        self._tracking_snapshot_revisions.clear()
         trace(
             _LOGGER, "TSF tracking stopped session=%s reason=%s", session_id[:8], reason
         )
@@ -427,6 +555,12 @@ class TsfSpeechTipBridge:
         return self._broker.startup_error
 
     def stop(self) -> None:
+        if self._active_tracked_session_id is not None:
+            self._stop_tracking(
+                self._active_tracked_session_id, reason="bridge_stopped"
+            )
+        else:
+            self._cancel_tracking_rebases()
         self._broker.stop()
 
     async def wait_until_stopped(self) -> None:
@@ -623,9 +757,15 @@ class TsfSpeechTipBridge:
         )
         if result == Status.APPLIED.name.lower():
             trace(_LOGGER, message, *args)
+        elif int(frame.operation) == int(Operation.TRACKING_REBASE):
+            _LOGGER.debug(message, *args)
         else:
             _LOGGER.warning(message, *args)
-        if frame.text and _LOGGER.isEnabledFor(TRACE_LEVEL):
+        if (
+            frame.text
+            and int(frame.operation) != int(Operation.TRACKING_REBASE)
+            and _LOGGER.isEnabledFor(TRACE_LEVEL)
+        ):
             trace(
                 _LOGGER,
                 "TSF request payload op=%s session=%s revision=%d text_hash=%s text=%r",
@@ -805,6 +945,7 @@ class TsfSpeechTipBridge:
             self._tracking_committed_text.clear()
             self._tracking_committed_text[session_id] = state.text
             self._tracking_tail_replacement_open.clear()
+            self._cancel_tracking_rebases()
             self._tracking_processors.clear()
             self._tracking_processors[session_id] = state.processor
             committed = await self._request_applied(

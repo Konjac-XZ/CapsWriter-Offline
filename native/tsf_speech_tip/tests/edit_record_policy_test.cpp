@@ -6,6 +6,8 @@
 #include <iostream>
 
 #include "edit_record_policy.h"
+#include "tracking_rebase_policy.h"
+#include "tracking_tail_policy.h"
 
 namespace {
 
@@ -372,5 +374,73 @@ int main() {
             TextUpdateRelevance::Unknown,
         "failed edit records must be processed conservatively");
     failed->Release();
+
+    using caps_writer::tsf::TrackingRebaseValidation;
+    using caps_writer::tsf::ValidateTrackingRebase;
+    Check(
+        ValidateTrackingRebase(L"done", L"done-filtered.") ==
+            TrackingRebaseValidation::Extend,
+        "a bounded same-line suffix should be accepted for rebase");
+    Check(
+        ValidateTrackingRebase(L"done", L"done") ==
+            TrackingRebaseValidation::Idempotent,
+        "an identical rebase target should be idempotent");
+    Check(
+        ValidateTrackingRebase(L"done", L"filtered-done") ==
+            TrackingRebaseValidation::NotExtension,
+        "a non-prefix target must be rejected");
+    Check(
+        ValidateTrackingRebase(L"done", L"done\nnext-line") ==
+            TrackingRebaseValidation::CrossesLine,
+        "a cross-line extension must be rejected");
+    Check(
+        ValidateTrackingRebase(L"done", L"done12345678901234567") ==
+            TrackingRebaseValidation::TooLong,
+        "an extension beyond sixteen UTF-16 units must be rejected");
+
+    using caps_writer::tsf::IsTrackingTailPunctuationDeletion;
+    using caps_writer::tsf::SelectTrackingTailPunctuationExtension;
+    Check(
+        IsTrackingTailPunctuationDeletion(
+            L"\u5c1d\u8bd5\uff0c", L"\u5c1d\u8bd5"),
+        "deleting the owned terminal punctuation should open a pending slot");
+    Check(
+        SelectTrackingTailPunctuationExtension(
+            L"\u5c1d\u8bd5\uff0c",
+            L"\u5c1d\u8bd5",
+            L"\u3002\u4e0b\u4e00\u53e5") == 1,
+        "an adjacent replacement period should fill the pending slot");
+    Check(
+        SelectTrackingTailPunctuationExtension(
+            L"\u5c1d\u8bd5\u3002",
+            L"\u5c1d\u8bd5",
+            L"\uff01\u201d\u4e0b\u4e00\u53e5") == 2,
+        "a terminal and its closing quote should be recovered together");
+    Check(
+        SelectTrackingTailPunctuationExtension(
+            L"\u5c1d\u8bd5\u3002",
+            L"\u5c1d\u8bd5",
+            L"\u4e0b\u4e00\u53e5") == 0,
+        "ordinary following text must not fill the punctuation slot");
+    Check(
+        SelectTrackingTailPunctuationExtension(
+            L"\u5c1d\u8bd5\u3002",
+            L"\u522b\u7684\u6b63\u6587",
+            L"\u3002") == 0,
+        "a mismatched range body must not be rebound");
+    Check(
+        SelectTrackingTailPunctuationExtension(
+            L"\u5c1d\u8bd5\u3002",
+            L"\u5c1d\u8bd5",
+            L"\n\u3002") == 0,
+        "a punctuation slot must not cross a line boundary");
+    Check(
+        SelectTrackingTailPunctuationExtension(
+            L"CVE", L"CVE", L"\uff1a\n") == 1,
+        "an adjacent colon should be observed without a prior rebase");
+    Check(
+        SelectTrackingTailPunctuationExtension(
+            L"CVE.", L"CVE", L"\uff1a\n") == 1,
+        "a replacement colon should be observed without a prior rebase");
     return 0;
 }

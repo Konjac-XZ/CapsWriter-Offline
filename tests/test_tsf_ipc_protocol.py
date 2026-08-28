@@ -31,6 +31,20 @@ def test_tsf_frame_round_trip_preserves_utf16_and_uuid_byte_order():
     assert decoded == frame
 
 
+def test_tracking_rebase_round_trip_preserves_physical_target():
+    frame = Frame(
+        Operation.TRACKING_REBASE,
+        uuid.uuid4(),
+        revision=23,
+        text="完成筛选。",
+    )
+
+    encoded = encode_frame(frame)
+    decoded = decode_frame(encoded[: HEADER.size], encoded[HEADER.size :])
+
+    assert decoded == frame
+
+
 @pytest.mark.parametrize(
     "mutator, message",
     [

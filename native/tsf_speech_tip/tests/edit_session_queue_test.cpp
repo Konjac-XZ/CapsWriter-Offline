@@ -136,6 +136,21 @@ void TestCancelAndBeginRemainOrderingBoundaries() {
     }
 }
 
+void TestTrackingRebaseRemainsAControlBoundary() {
+    constexpr std::array<std::uint8_t, 16> session{1};
+    EditSessionQueue queue;
+    queue.Push(MakeFrame(Operation::TrackingRebase, session, 8));
+    queue.Push(MakeFrame(Operation::TrackingRebase, session, 9));
+
+    auto first = queue.StartNext();
+    Check(first.has_value(), "first tracking rebase should start");
+    Check(first->header.revision == 8, "tracking rebase order changed");
+    queue.Complete();
+    auto second = queue.StartNext();
+    Check(second.has_value(), "second tracking rebase was coalesced");
+    Check(second->header.revision == 9, "wrong tracking rebase followed");
+}
+
 void TestWatchdogMakesLateCallbacksStale() {
     EditSessionWatchdogState watchdog;
     const std::uint64_t first = watchdog.Begin();
@@ -188,6 +203,7 @@ int main() {
     TestCoalescesOnlyConsecutiveSameSessionRevisions();
     TestCommitIsAFenceForPendingRevision();
     TestCancelAndBeginRemainOrderingBoundaries();
+    TestTrackingRebaseRemainsAControlBoundary();
     TestWatchdogMakesLateCallbacksStale();
     TestAbandonDrainsPendingFrames();
     TestCancellationEndsOnlyAfterTextAndSelectionRestore();

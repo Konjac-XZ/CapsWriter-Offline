@@ -27,6 +27,8 @@
 #include "edit_session_watchdog.h"
 #include "outgoing_frame_queue.h"
 #include "protocol.h"
+#include "tracking_rebase_policy.h"
+#include "tracking_tail_policy.h"
 
 using caps_writer::tsf::CompositionStyle;
 using caps_writer::tsf::DisplayAttributeGuid;
@@ -688,6 +690,15 @@ public:
                 Status::Applied,
                 L"tracking_resumed foreign_composition_completed");
         }
+        const auto processing_started = std::chrono::steady_clock::now();
+        if ((resumed_foreign_composition ||
+             text_update_relevance !=
+                 caps_writer::tsf::TextUpdateRelevance::None) &&
+            TryRecoverTailPunctuation(context, read_cookie)) {
+            RecordTrackingProcessingTime(processing_started);
+            MaybeSendTrackingPerformanceSummary();
+            return S_OK;
+        }
         if (!resumed_foreign_composition &&
             (text_update_relevance ==
                  caps_writer::tsf::TextUpdateRelevance::None ||
@@ -702,7 +713,6 @@ public:
             MaybeSendTrackingPerformanceSummary();
             return S_OK;
         }
-        const auto processing_started = std::chrono::steady_clock::now();
         std::wstring text;
         if (FAILED(ReadRangeText(tracked_range_, read_cookie, &text))) {
             SendTrackingDiagnostic(
@@ -810,6 +820,9 @@ public:
                 break;
             case Operation::QueryContext:
                 status = ApplyQueryContext(context, edit_cookie, &response_text);
+                break;
+            case Operation::TrackingRebase:
+                status = ApplyTrackingRebase(context, frame, edit_cookie);
                 break;
             default:
                 status = Status::InvalidFrame;
@@ -1266,7 +1279,16 @@ private:
             Frame frame = std::move(*next);
             const auto operation = static_cast<Operation>(frame.header.operation);
             ITfContext* context = nullptr;
-            if (operation == Operation::QueryContext &&
+            if (operation == Operation::TrackingRebase) {
+                if (tracked_context_ == nullptr || tracked_range_ == nullptr ||
+                    !SameSession(tracked_session_, frame.header.session_id)) {
+                    SendAck(frame, Status::InactiveSession);
+                    edit_queue_.Complete();
+                    continue;
+                }
+                context = tracked_context_;
+                context->AddRef();
+            } else if (operation == Operation::QueryContext &&
                 composition_ != nullptr && context_ != nullptr) {
                 context = context_;
                 context->AddRef();
@@ -1463,6 +1485,215 @@ private:
         SafeRelease(tracked_range);
         SafeRelease(range);
         return SUCCEEDED(result) ? Status::Applied : Status::EditSessionFailed;
+    }
+
+    Status ApplyTrackingRebase(
+        ITfContext* context,
+        const Frame& frame,
+        TfEditCookie edit_cookie) {
+        if (tracked_context_ == nullptr || tracked_range_ == nullptr ||
+            !SameComIdentity(context, tracked_context_) ||
+            !SameSession(tracked_session_, frame.header.session_id)) {
+            return Status::InactiveSession;
+        }
+        if (frame.header.revision != tracked_revision_) {
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::StaleRevision,
+                L"tracking_rebase rejected reason=stale_revision requested=" +
+                    std::to_wstring(frame.header.revision));
+            return Status::StaleRevision;
+        }
+
+        const auto validation = caps_writer::tsf::ValidateTrackingRebase(
+            tracked_text_, frame.text);
+        if (validation ==
+            caps_writer::tsf::TrackingRebaseValidation::Idempotent) {
+            SendTrackingSnapshot(
+                context, tracked_range_, edit_cookie, false, &tracked_text_);
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"tracking_rebase idempotent chars=" +
+                    std::to_wstring(tracked_text_.size()));
+            return Status::Applied;
+        }
+        if (validation != caps_writer::tsf::TrackingRebaseValidation::Extend) {
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::InvalidFrame,
+                L"tracking_rebase rejected reason=boundary_validation");
+            return Status::InvalidFrame;
+        }
+
+        const std::size_t extension_size =
+            frame.text.size() - tracked_text_.size();
+        ITfRange* expanded = nullptr;
+        HRESULT result = tracked_range_->Clone(&expanded);
+        LONG shifted = 0;
+        if (SUCCEEDED(result) && expanded != nullptr) {
+            result = expanded->ShiftEnd(
+                edit_cookie,
+                static_cast<LONG>(extension_size),
+                &shifted,
+                nullptr);
+        }
+        if (FAILED(result) || expanded == nullptr ||
+            shifted != static_cast<LONG>(extension_size)) {
+            SafeRelease(expanded);
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::EditSessionFailed,
+                L"tracking_rebase rejected reason=shift_failed delta=" +
+                    std::to_wstring(extension_size));
+            return Status::EditSessionFailed;
+        }
+
+        std::wstring observed;
+        result = ReadRangeText(expanded, edit_cookie, &observed);
+        if (FAILED(result) || observed != frame.text) {
+            SafeRelease(expanded);
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::EditSessionFailed,
+                L"tracking_rebase rejected reason=payload_mismatch old_chars=" +
+                    std::to_wstring(tracked_text_.size()) +
+                    L" requested_chars=" + std::to_wstring(frame.text.size()));
+            return Status::EditSessionFailed;
+        }
+        result = expanded->SetGravity(
+            edit_cookie, TF_GRAVITY_FORWARD, TF_GRAVITY_BACKWARD);
+        if (FAILED(result)) {
+            SafeRelease(expanded);
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::EditSessionFailed,
+                L"tracking_rebase rejected reason=gravity_failed");
+            return Status::EditSessionFailed;
+        }
+
+        const std::size_t previous_size = tracked_text_.size();
+        SafeRelease(tracked_range_);
+        tracked_range_ = expanded;
+        tracked_text_ = frame.text;
+        SendTrackingSnapshot(
+            context, tracked_range_, edit_cookie, false, &tracked_text_);
+        SendTrackingDiagnostic(
+            tracked_session_,
+            tracked_revision_,
+            Status::Applied,
+            L"tracking_rebase applied old_chars=" +
+                std::to_wstring(previous_size) +
+                L" new_chars=" + std::to_wstring(tracked_text_.size()) +
+                L" delta=" + std::to_wstring(extension_size));
+        return Status::Applied;
+    }
+
+    bool TryRecoverTailPunctuation(
+        ITfContext* context,
+        TfEditCookie edit_cookie) {
+        if (tracked_range_ == nullptr) {
+            return false;
+        }
+
+        std::wstring current_text;
+        if (FAILED(ReadRangeText(tracked_range_, edit_cookie, &current_text)) ||
+            current_text.empty()) {
+            return false;
+        }
+        ITfRange* lookahead_range = nullptr;
+        HRESULT result = tracked_range_->Clone(&lookahead_range);
+        LONG shifted = 0;
+        if (SUCCEEDED(result) && lookahead_range != nullptr) {
+            result = lookahead_range->ShiftEnd(
+                edit_cookie,
+                static_cast<LONG>(
+                    caps_writer::tsf::kMaximumTrackingTailPunctuationUnits),
+                &shifted,
+                nullptr);
+        }
+        std::wstring lookahead_text;
+        if (SUCCEEDED(result) && shifted > 0) {
+            result = ReadRangeText(
+                lookahead_range, edit_cookie, &lookahead_text);
+        }
+        SafeRelease(lookahead_range);
+        if (FAILED(result) || lookahead_text.size() <= current_text.size() ||
+            !lookahead_text.starts_with(current_text)) {
+            return false;
+        }
+
+        const std::wstring_view following(
+            lookahead_text.data() + current_text.size(),
+            lookahead_text.size() - current_text.size());
+        const std::size_t extension =
+            caps_writer::tsf::SelectTrackingTailPunctuationExtension(
+                tracked_text_, current_text, following);
+        if (extension == 0) {
+            return false;
+        }
+
+        ITfRange* recovered = nullptr;
+        result = tracked_range_->Clone(&recovered);
+        shifted = 0;
+        if (SUCCEEDED(result) && recovered != nullptr) {
+            result = recovered->ShiftEnd(
+                edit_cookie,
+                static_cast<LONG>(extension),
+                &shifted,
+                nullptr);
+        }
+        std::wstring candidate;
+        if (SUCCEEDED(result) &&
+            shifted == static_cast<LONG>(extension)) {
+            result = ReadRangeText(recovered, edit_cookie, &candidate);
+        }
+        const std::wstring expected =
+            current_text + std::wstring(following.substr(0, extension));
+        if (FAILED(result) || candidate != expected) {
+            SafeRelease(recovered);
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::EditSessionFailed,
+                L"tracking_tail punctuation_rejected reason=shift_or_read");
+            return false;
+        }
+        result = recovered->SetGravity(
+            edit_cookie, TF_GRAVITY_FORWARD, TF_GRAVITY_BACKWARD);
+        if (FAILED(result)) {
+            SafeRelease(recovered);
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::EditSessionFailed,
+                L"tracking_tail punctuation_rejected reason=gravity");
+            return false;
+        }
+
+        const std::size_t previous_size = tracked_text_.size();
+        SafeRelease(tracked_range_);
+        tracked_range_ = recovered;
+        tracked_text_ = std::move(candidate);
+        ++tracked_revision_;
+        SendTrackingSnapshot(
+            context, tracked_range_, edit_cookie, false, &tracked_text_);
+        SendTrackingDiagnostic(
+            tracked_session_,
+            tracked_revision_,
+            Status::Applied,
+            L"tracking_tail punctuation_applied old_chars=" +
+                std::to_wstring(previous_size) +
+                L" new_chars=" + std::to_wstring(tracked_text_.size()) +
+                L" delta=" + std::to_wstring(extension));
+        SendTrackedTextChanged();
+        return true;
     }
 
     Status ApplyCancel(ITfContext* context, const Frame& frame, TfEditCookie edit_cookie) {

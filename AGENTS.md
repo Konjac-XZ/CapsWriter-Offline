@@ -11,6 +11,7 @@
 - `uv run python core_server.py` starts the offline ASR server using the model selected in `config.toml` (note: server functionality has been removed).
 - `uv run python core_client.py` launches the microphone listener; pass a media path to transcribe a file instead of live input.
 - `winui\deploy-local.cmd -Launch` builds, registers, and launches the native WinUI GUI.
+- TSF TIP side-by-side installation changes system TSF categories and must run through Windows `sudo`, for example `sudo.exe --inline --chdir <repo> <repo>\.venv\Scripts\python.exe <repo>\native\tsf_speech_tip\manage_registration.py install --skip-build`; restart host applications afterward so they load the newly registered DLL.
 
 ## Coding Style & Naming Conventions
 - Follow PEP 8 with 4-space indentation and snake_case for Python functions/modules; use standard .NET naming conventions for WinUI code.

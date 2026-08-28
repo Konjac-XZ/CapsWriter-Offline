@@ -22,6 +22,12 @@ class RevisionDecision(Enum):
     DEFER_FINAL = "defer_final"
 
 
+@dataclass(frozen=True, slots=True)
+class TrackedTextNormalization:
+    text: str
+    tail_extension_characters: int = 0
+
+
 class HostProcessor(Protocol):
     name: str
     trust_external_termination_rollback: bool
@@ -43,7 +49,7 @@ class HostProcessor(Protocol):
         preceding_text: str = "",
         following_text: str = "",
         tail_replacement_open: bool = False,
-    ) -> str: ...
+    ) -> TrackedTextNormalization: ...
 
     def opens_tail_replacement(
         self, previous_text: str, observed_text: str
@@ -73,10 +79,12 @@ class DefaultHostProcessor:
         preceding_text: str = "",
         following_text: str = "",
         tail_replacement_open: bool = False,
-    ) -> str:
-        return _trim_followup_after_new_terminal(
-            committed_text or previous_text,
-            observed_text,
+    ) -> TrackedTextNormalization:
+        return TrackedTextNormalization(
+            _trim_followup_after_new_terminal(
+                committed_text or previous_text,
+                observed_text,
+            )
         )
 
     def opens_tail_replacement(self, previous_text: str, observed_text: str) -> bool:
@@ -103,7 +111,9 @@ class ChatGptHostProcessor(DefaultHostProcessor):
 _OBSIDIAN_INLINE_CODE_MARKER = re.compile(r"(?<!\ufffc)\ufffc{2}(?!\ufffc)")
 _BACKTICK_RUN = re.compile(r"`+")
 _SENTENCE_TERMINATOR = re.compile(r"[。！？!?…]+[\"'”’」』】）》]*")
-_NON_SUBSTANTIVE_TAIL = re.compile(r"^[\s。！？!?…\"'“”‘’「」『』【】（）《》]*$")
+_NON_SUBSTANTIVE_TAIL = re.compile(
+    r"^[\s.,:;，。！？：；!?…\"'“”‘’「」『』【】（）《》]*$"
+)
 _MAXIMUM_TRAILING_REPAIR_CHARACTERS = 16
 
 
@@ -134,7 +144,7 @@ class ObsidianHostProcessor(DefaultHostProcessor):
         preceding_text: str = "",
         following_text: str = "",
         tail_replacement_open: bool = False,
-    ) -> str:
+    ) -> TrackedTextNormalization:
         """Restore Obsidian projections without trusting a drifted live range.
 
         Obsidian Live Preview exposes each single-backtick inline-code delimiter
@@ -151,12 +161,13 @@ class ObsidianHostProcessor(DefaultHostProcessor):
         terminal boundary.
         """
         candidate = _OBSIDIAN_INLINE_CODE_MARKER.sub("`", observed_text)
+        range_candidate = candidate
         previous_signature = _backtick_run_signature(committed_text or previous_text)
         if candidate != observed_text and (
             not previous_signature
             or _backtick_run_signature(candidate) != previous_signature
         ):
-            return observed_text
+            return TrackedTextNormalization(observed_text)
 
         reference = (committed_text or previous_text).strip()
         candidate = _repair_obsidian_line_boundary(
@@ -167,13 +178,25 @@ class ObsidianHostProcessor(DefaultHostProcessor):
         )
         if reference and not reference.startswith(("\r", "\n")):
             candidate = candidate.lstrip("\r\n")
-        return _repair_obsidian_sentence_boundary(
+        repaired, extension = _repair_obsidian_sentence_boundary(
             reference,
             previous_text,
             candidate,
             following_text,
             tail_replacement_open=tail_replacement_open,
         )
+        if repaired.startswith(range_candidate) and (
+            tail_replacement_open
+            or _has_substantive_trailing_deletion(previous_text, range_candidate)
+        ):
+            logical_extension = repaired[len(range_candidate) :]
+            physical_extension = _physical_prefix_characters_for_logical_suffix(
+                following_text,
+                logical_extension,
+            )
+            if physical_extension is not None:
+                extension = physical_extension
+        return TrackedTextNormalization(repaired, extension)
 
     def opens_tail_replacement(self, previous_text: str, observed_text: str) -> bool:
         candidate = _OBSIDIAN_INLINE_CODE_MARKER.sub("`", observed_text)
@@ -182,6 +205,20 @@ class ObsidianHostProcessor(DefaultHostProcessor):
 
 def _backtick_run_signature(text: str) -> tuple[int, ...]:
     return tuple(len(match.group()) for match in _BACKTICK_RUN.finditer(text))
+
+
+def _physical_prefix_characters_for_logical_suffix(
+    following: str,
+    logical_suffix: str,
+) -> int | None:
+    if not logical_suffix:
+        return None
+    maximum = min(len(following), _MAXIMUM_TRAILING_REPAIR_CHARACTERS)
+    for characters in range(1, maximum + 1):
+        physical_prefix = following[:characters]
+        if _OBSIDIAN_INLINE_CODE_MARKER.sub("`", physical_prefix) == logical_suffix:
+            return characters
+    return None
 
 
 def _repair_obsidian_line_boundary(
@@ -228,31 +265,33 @@ def _repair_obsidian_sentence_boundary(
     following: str,
     *,
     tail_replacement_open: bool,
-) -> str:
+) -> tuple[str, int]:
     expected_boundaries = len(_SENTENCE_TERMINATOR.findall(reference))
     if expected_boundaries == 0:
-        return observed
+        return observed, 0
 
     local_following = following.splitlines(keepends=False)[0] if following else ""
     combined = observed + local_following
     boundaries = list(_SENTENCE_TERMINATOR.finditer(combined))
     if len(boundaries) < expected_boundaries:
-        return observed
+        return observed, 0
 
     repaired_end = boundaries[expected_boundaries - 1].end()
     if (
         repaired_end < len(observed)
         and len(observed) - repaired_end > _MAXIMUM_TRAILING_REPAIR_CHARACTERS
     ):
-        return observed
+        return observed, 0
+    tail_extension_characters = 0
     if repaired_end > len(observed):
         appended_characters = repaired_end - len(observed)
         if appended_characters > _MAXIMUM_TRAILING_REPAIR_CHARACTERS or not (
             tail_replacement_open
             or _has_substantive_trailing_deletion(previous, observed)
         ):
-            return observed
-    return combined[:repaired_end]
+            return observed, 0
+        tail_extension_characters = appended_characters
+    return combined[:repaired_end], tail_extension_characters
 
 
 def _has_substantive_trailing_deletion(previous: str, observed: str) -> bool:
