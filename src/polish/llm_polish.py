@@ -1250,15 +1250,6 @@ def _format_active_textbox_state_message(
         if value:
             fields.append((label, value))
 
-    for label, value in (
-        ("控件已启用", state.is_enabled),
-        ("控件可接收键盘焦点", state.is_keyboard_focusable),
-        ("控件当前拥有键盘焦点", state.has_keyboard_focus),
-        ("密码控件", state.is_password),
-    ):
-        if value is not None:
-            fields.append((label, "是" if value else "否"))
-
     if not fields:
         return None
     details = "\n".join(f"- {label}：{value}" for label, value in fields)
