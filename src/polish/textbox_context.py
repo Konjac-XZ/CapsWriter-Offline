@@ -115,6 +115,21 @@ def get_active_textbox_context(
         process_id = process_id or _get_window_process_id(hwnd)
         process_name = process_name or _safe_process_name(process_id)
     if result and has_meaningful_textbox_text(result.text):
+        _LOGGER.debug(
+            "UIA textbox context captured source=%s process=%s pid=%s "
+            "hwnd=%s class=%s chars=%d caret=%s selection_start=%s "
+            "selection_end=%s text=%r",
+            result.source,
+            process_name or "unknown",
+            process_id or "unknown",
+            _format_hwnd(hwnd),
+            class_name or "unknown",
+            len(result.text),
+            result.caret_offset,
+            result.selection_start,
+            result.selection_end,
+            result.text,
+        )
         _debug_log(
             debug,
             (
@@ -137,9 +152,19 @@ def get_active_textbox_context(
         )
 
     if not is_password and clipboard_fallback_enabled:
+        _LOGGER.debug(
+            "UIA context unavailable fallback=clipboard reason=no_pattern_text"
+        )
         _debug_log(debug, "[文本框解析] UIA 未获得文本，尝试剪贴板回退")
         text = _read_text_via_clipboard_copy(debug=debug)
         if has_meaningful_textbox_text(text):
+            _LOGGER.debug(
+                "Clipboard textbox context captured process=%s pid=%s chars=%d text=%r",
+                process_name or "unknown",
+                process_id or "unknown",
+                len(text),
+                text,
+            )
             _debug_log(debug, f"[文本框解析] 剪贴板回退成功 len={len(text)}")
             return TextBoxContext(
                 text=text,
@@ -151,8 +176,14 @@ def get_active_textbox_context(
             )
         _debug_log(debug, "[文本框解析] 剪贴板回退未获得文本")
     elif is_password:
+        _LOGGER.debug(
+            "UIA context unavailable fallback=blocked reason=password_control"
+        )
         _debug_log(debug, "[文本框解析] 检测到密码控件，跳过剪贴板回退")
     else:
+        _LOGGER.debug(
+            "UIA context unavailable fallback=disabled reason=no_pattern_text"
+        )
         _debug_log(debug, "[文本框解析] 剪贴板回退已禁用")
 
     _debug_log(debug, "[文本框解析] 未能读取当前文本框内容")
@@ -307,11 +338,19 @@ def _read_text_via_uia(
                 ("uia_value", _read_text_via_value_pattern),
                 ("uia_legacy", _read_text_via_legacy_pattern),
             ):
+                _LOGGER.debug("UIA textbox reader attempt source=%s", source)
                 _debug_log(debug, f"[文本框解析] 尝试 {source}")
                 result = reader(element, uiac, debug=debug)
                 if result and has_meaningful_textbox_text(result.text):
+                    _LOGGER.debug(
+                        "UIA textbox reader selected source=%s chars=%d text=%r",
+                        result.source,
+                        len(result.text),
+                        result.text,
+                    )
                     return result, hwnd, class_name, False
 
+            _LOGGER.debug("UIA textbox readers exhausted reason=no_pattern_text")
             _debug_log(debug, "[文本框解析] 所有 UIA 模式均未返回可用文本")
         finally:
             comtypes.CoUninitialize()

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include <msctf.h>
 
 namespace caps_writer::tsf {
@@ -22,6 +24,18 @@ enum class TextUpdateRelevance {
     Related,
     Unknown,
 };
+
+struct TextUpdateInspection {
+    TextUpdateRelevance relevance = TextUpdateRelevance::Unknown;
+    ULONG changed_range_count = 0;
+    std::uint32_t relation_mask = 0;
+    HRESULT query_result = E_FAIL;
+    HRESULT enumeration_result = S_OK;
+};
+
+constexpr std::uint32_t RangeRelationBit(RangeRelation relation) noexcept {
+    return 1U << static_cast<unsigned int>(relation);
+}
 
 struct RangeAnchorComparisons {
     LONG start_to_tracked_start = 0;
@@ -108,22 +122,24 @@ inline RangeRelation CompareRangeToTracked(
 // Preserve the changed ranges long enough to decide whether this transaction
 // can affect the committed text. Unknown host behavior is processed
 // conservatively so a partial TSF implementation cannot disable tracking.
-inline TextUpdateRelevance InspectTextUpdates(
+inline TextUpdateInspection InspectTextUpdatesDetailed(
     ITfEditRecord* edit_record,
     ITfRange* tracked_range,
     TfEditCookie edit_cookie) noexcept {
+    TextUpdateInspection inspection{};
     if (edit_record == nullptr || tracked_range == nullptr) {
-        return TextUpdateRelevance::Unknown;
+        return inspection;
     }
 
     IEnumTfRanges* ranges = nullptr;
     const HRESULT result = edit_record->GetTextAndPropertyUpdates(
         TF_GTP_INCL_TEXT, nullptr, 0, &ranges);
+    inspection.query_result = result;
     if (FAILED(result) || ranges == nullptr) {
         if (ranges != nullptr) {
             ranges->Release();
         }
-        return TextUpdateRelevance::Unknown;
+        return inspection;
     }
 
     bool found_text_update = false;
@@ -138,30 +154,50 @@ inline TextUpdateRelevance InspectTextUpdates(
             }
             if (next_result == S_FALSE ||
                 (SUCCEEDED(next_result) && fetched == 0)) {
+                inspection.enumeration_result = next_result;
                 break;
             }
-            relevance = TextUpdateRelevance::Unknown;
+            if (relevance != TextUpdateRelevance::Related) {
+                relevance = TextUpdateRelevance::Unknown;
+            }
+            inspection.enumeration_result = next_result;
             break;
         }
 
         found_text_update = true;
+        ++inspection.changed_range_count;
         const RangeRelation relation = CompareRangeToTracked(
             changed, tracked_range, edit_cookie);
+        inspection.relation_mask |= RangeRelationBit(relation);
         changed->Release();
         if (relation == RangeRelation::Unknown) {
-            relevance = TextUpdateRelevance::Unknown;
-            break;
+            if (relevance != TextUpdateRelevance::Related) {
+                relevance = TextUpdateRelevance::Unknown;
+                break;
+            }
+            continue;
         }
         if (MayAffectTrackedRange(relation)) {
             relevance = TextUpdateRelevance::Related;
-            break;
         }
     }
     ranges->Release();
     if (relevance == TextUpdateRelevance::Unknown) {
-        return relevance;
+        inspection.relevance = relevance;
+        return inspection;
     }
-    return found_text_update ? relevance : TextUpdateRelevance::None;
+    inspection.relevance = found_text_update
+        ? relevance
+        : TextUpdateRelevance::None;
+    return inspection;
+}
+
+inline TextUpdateRelevance InspectTextUpdates(
+    ITfEditRecord* edit_record,
+    ITfRange* tracked_range,
+    TfEditCookie edit_cookie) noexcept {
+    return InspectTextUpdatesDetailed(
+        edit_record, tracked_range, edit_cookie).relevance;
 }
 
 }  // namespace caps_writer::tsf

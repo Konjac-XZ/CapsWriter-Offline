@@ -182,7 +182,7 @@ def test_shared_capture_keeps_asr_textbox_separate_from_polish_toggle(monkeypatc
         capture_options.update(kwargs)
         return captured
 
-    monkeypatch.setattr(llm_polish, "get_active_textbox_context", capture_textbox)
+    monkeypatch.setattr(llm_polish, "_capture_textbox_context_sync", capture_textbox)
     monkeypatch.setattr(llm_polish, "get_recent_vision_context_summary", lambda: None)
     monkeypatch.setattr(llm_polish, "get_finalized_history", lambda: [])
     monkeypatch.setattr(llm_polish, "get_asr_finalized_history", lambda: ["ASR 历史"])

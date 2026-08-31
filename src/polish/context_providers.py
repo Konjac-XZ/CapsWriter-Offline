@@ -73,6 +73,11 @@ class UiaContextProvider:
         self,
         options: ContextCaptureOptions,
     ) -> TextBoxContext | None:
+        trace(
+            _LOGGER,
+            "UIA context fallback started clipboard_fallback=%s",
+            options.clipboard_fallback_enabled,
+        )
         return await asyncio.to_thread(
             get_active_textbox_context,
             debug=options.debug,
@@ -89,27 +94,41 @@ class ContextProviderRegistry:
         self,
         options: ContextCaptureOptions,
     ) -> TextBoxContext | None:
-        for provider in self._providers:
+        for provider_index, provider in enumerate(self._providers):
             try:
                 captured = await provider.capture(options)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - context is best effort
                 _LOGGER.warning(
-                    "Context provider failed provider=%s error=%s",
+                    "Context provider failed provider=%s error=%s fallback_next=%s",
                     provider.name,
                     type(exc).__name__,
+                    provider_index + 1 < len(self._providers),
+                )
+                continue
+            if captured is None:
+                trace(
+                    _LOGGER,
+                    "Context provider unavailable provider=%s fallback_next=%s",
+                    provider.name,
+                    provider_index + 1 < len(self._providers),
                 )
                 continue
             if captured is not None:
                 trace(
                     _LOGGER,
-                    "Context captured provider=%s source=%s process=%s pid=%s chars=%d",
+                    "Context captured provider=%s source=%s process=%s pid=%s "
+                    "chars=%d caret=%s selection_start=%s selection_end=%s text=%r",
                     provider.name,
                     captured.source,
                     captured.process_name or "unknown",
                     captured.process_id or "unknown",
                     len(captured.text),
+                    captured.caret_offset,
+                    captured.selection_start,
+                    captured.selection_end,
+                    captured.text,
                 )
                 if has_meaningful_textbox_text(captured.text):
                     provider_label = _PROVIDER_LABELS.get(

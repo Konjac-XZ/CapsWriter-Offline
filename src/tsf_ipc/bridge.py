@@ -818,6 +818,7 @@ class TsfSpeechTipBridge:
 
     async def query_context(self) -> TsfContextSnapshot | None:
         if not self.enabled:
+            trace(_LOGGER, "TSF context query unavailable reason=bridge_disabled")
             return None
         timeout = self._context_timeout()
         started = time.monotonic()
@@ -826,10 +827,22 @@ class TsfSpeechTipBridge:
             if wait_for_client is not None:
                 try:
                     if not await wait_for_client(timeout):
+                        trace(
+                            _LOGGER,
+                            "TSF context query unavailable reason=no_tip_client "
+                            "timeout_ms=%.1f",
+                            timeout * 1000.0,
+                        )
                         return None
                 except asyncio.CancelledError:
                     raise
-                except Exception:  # noqa: BLE001 - UIA can still provide context
+                except Exception as exc:  # noqa: BLE001 - UIA can still provide context
+                    trace(
+                        _LOGGER,
+                        "TSF context query unavailable reason=client_wait_failed "
+                        "error=%s",
+                        type(exc).__name__,
+                    )
                     return None
         remaining = max(0.01, timeout - (time.monotonic() - started))
         async with self._lock:
@@ -838,19 +851,38 @@ class TsfSpeechTipBridge:
                 timeout=remaining,
             )
         if reply is None or not reply.frame.text:
+            trace(
+                _LOGGER,
+                "TSF context query unavailable reason=%s",
+                "request_failed" if reply is None else "empty_payload",
+            )
             return None
         try:
-            return decode_context_snapshot(
+            snapshot = decode_context_snapshot(
                 reply.frame.text,
                 process_id=reply.process_id,
                 process_name=reply.process_name,
             )
+            trace(
+                _LOGGER,
+                "TSF context decoded process=%s pid=%d chars=%d caret=%d "
+                "selection_start=%d selection_end=%d text=%r",
+                snapshot.process_name or "unknown",
+                snapshot.process_id,
+                len(snapshot.text),
+                snapshot.caret_offset,
+                snapshot.selection_start,
+                snapshot.selection_end,
+                snapshot.text,
+            )
+            return snapshot
         except ValueError as exc:
             _LOGGER.warning(
-                "TSF context response rejected process=%s pid=%d error=%s",
+                "TSF context response rejected process=%s pid=%d error=%s payload=%r",
                 reply.process_name or "unknown",
                 reply.process_id,
                 type(exc).__name__,
+                reply.frame.text,
             )
             return None
 

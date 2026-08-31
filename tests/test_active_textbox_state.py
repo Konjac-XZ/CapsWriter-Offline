@@ -7,6 +7,7 @@ from src.polish.active_textbox_state import ActiveTextBoxState
 from src.polish import llm_polish
 from src.polish.llm_polish import PolishRequestContext
 from src.polish.providers.base import PolishCompletionResult
+from src.polish.textbox_context import TextBoxContext
 
 
 def test_capture_prefers_uia_state(monkeypatch, caplog):
@@ -98,14 +99,41 @@ def test_capture_honors_existing_process_exclusions(monkeypatch):
     )
 
 
-def test_prefetch_captures_state_independently_of_textbox_content(monkeypatch):
-    state = ActiveTextBoxState(
-        source="uia",
+def test_state_from_tsf_context_uses_only_provider_metadata():
+    context = TextBoxContext(
+        text="TSF 正文",
+        source="tsf",
+        process_id=42,
         process_name="Code.exe",
-        window_title="project - Visual Studio Code",
+        class_name="Scintilla",
+    )
+
+    state = active_textbox_state.active_textbox_state_from_context(context)
+
+    assert state == ActiveTextBoxState(
+        source="tsf",
+        process_id=42,
+        process_name="Code.exe",
+        control_class_name="Scintilla",
+    )
+    assert state is not None
+    assert state.control_name is None
+
+
+def test_prefetch_derives_state_from_tsf_first_context_capture(monkeypatch):
+    captured = TextBoxContext(
+        text="TSF 正文",
+        source="tsf",
+        process_id=42,
+        process_name="Code.exe",
     )
     prepared = object()
     prepare_options = {}
+
+    class Registry:
+        async def capture(self, _options):
+            return captured
+
     monkeypatch.setattr(llm_polish, "is_llm_polish_enabled", lambda: True)
     monkeypatch.setattr(llm_polish, "_qwen_asr_context_enabled", lambda: False)
     monkeypatch.setattr(llm_polish, "_qwen_asr_textbox_enabled", lambda: False)
@@ -117,7 +145,10 @@ def test_prefetch_captures_state_independently_of_textbox_content(monkeypatch):
             "active_textbox_state": {"enabled": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "get_active_textbox_state", lambda **_kwargs: state)
+    monkeypatch.setattr(
+        "src.polish.context_providers.DEFAULT_CONTEXT_PROVIDER_REGISTRY",
+        Registry(),
+    )
 
     def prepare(**kwargs):
         prepare_options.update(kwargs)
@@ -126,8 +157,12 @@ def test_prefetch_captures_state_independently_of_textbox_content(monkeypatch):
     monkeypatch.setattr(llm_polish, "_prepare_polish_request_context", prepare)
 
     assert asyncio.run(llm_polish.prefetch_request_context()) is prepared
-    assert prepare_options["captured_textbox_context"] is None
-    assert prepare_options["active_textbox_state"] is state
+    assert prepare_options["captured_textbox_context"] is captured
+    assert prepare_options["active_textbox_state"] == ActiveTextBoxState(
+        source="tsf",
+        process_id=42,
+        process_name="Code.exe",
+    )
     assert prepare_options["active_textbox_state_prepared"] is True
 
 

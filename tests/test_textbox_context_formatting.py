@@ -380,7 +380,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
             ),
             patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
             patch(
-                "src.polish.llm_polish.get_active_textbox_context",
+                "src.polish.llm_polish._capture_textbox_context_sync",
                 return_value=captured,
             ),
             patch("src.infra.user_lexicon.get_lexicon_user_message", return_value=None),

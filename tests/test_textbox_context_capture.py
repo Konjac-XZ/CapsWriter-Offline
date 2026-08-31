@@ -1,3 +1,4 @@
+import logging
 from unittest.mock import patch
 
 from src.polish.textbox_context import (
@@ -92,3 +93,53 @@ def test_uia_does_not_return_invisible_only_context():
         context = get_active_textbox_context()
 
     assert context is None
+
+
+def test_uia_capture_log_includes_source_metadata_and_full_text(caplog):
+    patches = _capture_patches()
+    with (
+        patches[0],
+        patches[1],
+        patches[2],
+        patches[3],
+        patches[4],
+        patch(
+            "src.polish.textbox_context._read_text_via_uia",
+            return_value=(
+                _UiaTextResult(
+                    text="完整 UIA 正文",
+                    source="uia_text",
+                    caret_offset=4,
+                    selection_start=2,
+                    selection_end=4,
+                ),
+                123,
+                "Scintilla",
+                False,
+            ),
+        ),
+        caplog.at_level(logging.DEBUG, logger="src.polish.textbox_context"),
+    ):
+        context = get_active_textbox_context()
+
+    assert context is not None
+    assert "source=uia_text process=app.exe pid=456" in caplog.text
+    assert "class=Scintilla" in caplog.text
+    assert "caret=4 selection_start=2 selection_end=4" in caplog.text
+    assert "text='完整 UIA 正文'" in caplog.text
+
+
+def test_uia_failure_log_explains_disabled_clipboard_fallback(caplog):
+    patches = _capture_patches()
+    with (
+        patches[0],
+        patches[1],
+        patches[2],
+        patches[3],
+        patches[4],
+        patches[5],
+        caplog.at_level(logging.DEBUG, logger="src.polish.textbox_context"),
+    ):
+        assert get_active_textbox_context() is None
+
+    assert "fallback=disabled reason=no_pattern_text" in caplog.text

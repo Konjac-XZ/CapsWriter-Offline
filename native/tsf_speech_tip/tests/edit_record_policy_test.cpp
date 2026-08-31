@@ -234,6 +234,7 @@ void Check(bool condition, const char* message) {
 int main() {
     using caps_writer::tsf::ClassifyRangeRelation;
     using caps_writer::tsf::InspectTextUpdates;
+    using caps_writer::tsf::InspectTextUpdatesDetailed;
     using caps_writer::tsf::IntersectsTrackedInterior;
     using caps_writer::tsf::MayAffectTrackedRange;
     using caps_writer::tsf::RangeAnchorComparisons;
@@ -333,6 +334,21 @@ int main() {
 
     auto* internal_range = new Range(12, 13);
     auto* internal = new EditRecord(S_OK, S_OK, internal_range);
+    const auto internal_inspection = InspectTextUpdatesDetailed(
+        internal, tracked, 1);
+    Check(
+        internal_inspection.relevance == TextUpdateRelevance::Related,
+        "detailed inspection must retain the relevance decision");
+    Check(
+        internal_inspection.changed_range_count == 1,
+        "detailed inspection must count changed text ranges");
+    Check(
+        (internal_inspection.relation_mask &
+         caps_writer::tsf::RangeRelationBit(RangeRelation::Inside)) != 0,
+        "detailed inspection must report changed range relationships");
+    Check(
+        SUCCEEDED(internal_inspection.query_result),
+        "detailed inspection must expose a successful query HRESULT");
     Check(
         InspectTextUpdates(internal, tracked, 1) == TextUpdateRelevance::Related,
         "a concrete internal text update must wake the tracker");

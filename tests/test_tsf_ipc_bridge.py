@@ -977,7 +977,7 @@ def test_tracking_lifetime_expiry_rejects_late_snapshot(enable_bridge, monkeypat
     assert bridge.get_tracked_text(session_id) is None
 
 
-def test_bridge_queries_context_from_actual_applied_host(enable_bridge):
+def test_bridge_queries_context_from_actual_applied_host(enable_bridge, caplog):
     broker = FakeBroker(
         process_id=4321,
         process_name="ChatGPT.exe",
@@ -985,7 +985,8 @@ def test_bridge_queries_context_from_actual_applied_host(enable_bridge):
     )
     bridge = TsfSpeechTipBridge(broker)
 
-    snapshot = asyncio.run(bridge.query_context())
+    with caplog.at_level(TRACE_LEVEL, logger="capswriter.tsf.bridge"):
+        snapshot = asyncio.run(bridge.query_context())
 
     assert snapshot is not None
     assert snapshot.text == "前文😀选中后文"
@@ -995,6 +996,9 @@ def test_bridge_queries_context_from_actual_applied_host(enable_bridge):
     assert snapshot.process_id == 4321
     assert snapshot.process_name == "ChatGPT.exe"
     assert [frame.operation for frame in broker.frames] == [Operation.QUERY_CONTEXT]
+    assert "TSF context decoded process=ChatGPT.exe pid=4321 chars=7" in caplog.text
+    assert "caret=5 selection_start=3 selection_end=5" in caplog.text
+    assert "text='前文😀选中后文'" in caplog.text
 
 
 def test_bridge_rejects_invalid_context_payload(enable_bridge):

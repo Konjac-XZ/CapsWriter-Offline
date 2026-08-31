@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from src.infra.runtime_logging import trace
+from src.polish.textbox_context import TextBoxContext
 
 
 _LOGGER = logging.getLogger("capswriter.polish.active_textbox_state")
@@ -56,6 +57,20 @@ class ActiveTextBoxState:
     is_keyboard_focusable: bool | None = None
     has_keyboard_focus: bool | None = None
     is_password: bool | None = None
+
+
+def active_textbox_state_from_context(
+    context: TextBoxContext | None,
+) -> ActiveTextBoxState | None:
+    """Build metadata only from the context provider that already won capture."""
+    if context is None:
+        return None
+    return ActiveTextBoxState(
+        source=context.source,
+        process_id=context.process_id,
+        process_name=context.process_name,
+        control_class_name=context.class_name,
+    )
 
 
 def get_active_textbox_state(
@@ -205,7 +220,6 @@ def _capture_via_uia() -> ActiveTextBoxState | None:
             process_name=_safe_process_name(process_id),
             window_title=_get_window_text(window_hwnd),
             window_class_name=_get_class_name(window_hwnd),
-            control_name=_safe_string_property(element, "CurrentName"),
             control_class_name=(
                 _safe_string_property(element, "CurrentClassName")
                 or _get_class_name(control_hwnd or focus_hwnd)

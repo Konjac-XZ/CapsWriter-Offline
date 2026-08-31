@@ -91,12 +91,18 @@ def test_registry_treats_empty_tsf_snapshot_as_authoritative(monkeypatch):
 
 def test_registry_falls_back_to_uia_when_tsf_is_unavailable(monkeypatch):
     log_events = []
+    trace_messages = []
     monkeypatch.setattr(
         context_providers,
         "log_event",
         lambda _logger, level, event, message, **fields: log_events.append(
             (level, event, message, fields)
         ),
+    )
+    monkeypatch.setattr(
+        context_providers,
+        "trace",
+        lambda _logger, message, *args: trace_messages.append(message % args),
     )
     uia_context = TextBoxContext(text="UIA 上下文", source="uia")
     tsf = StubProvider("tsf", None)
@@ -116,6 +122,9 @@ def test_registry_falls_back_to_uia_when_tsf_is_unavailable(monkeypatch):
             {"provider": "uia", "source": "uia"},
         )
     ]
+    assert "provider=tsf fallback_next=True" in trace_messages[0]
+    assert "provider=uia source=uia" in trace_messages[1]
+    assert "text='UIA 上下文'" in trace_messages[1]
 
 
 def test_registry_reports_final_capture_failure(monkeypatch):

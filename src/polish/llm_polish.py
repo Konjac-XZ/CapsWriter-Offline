@@ -19,7 +19,7 @@ import yaml
 from src.infra.runtime_logging import log_event, log_exception, trace
 from src.polish.active_textbox_state import (
     ActiveTextBoxState,
-    get_active_textbox_state,
+    active_textbox_state_from_context,
 )
 from src.polish.postprocessors import (
     PolishPostprocessContext,
@@ -33,7 +33,6 @@ from src.infra.finalized_history import (
 )
 from src.polish.textbox_context import (
     TextBoxContext,
-    get_active_textbox_context,
     has_meaningful_textbox_text,
 )
 from src.polish.vision_context import get_recent_vision_context_summary
@@ -1021,6 +1020,29 @@ def _coerce_optional_positive_int(
     return number if number > 0 else None
 
 
+def _capture_textbox_context_sync(
+    *,
+    debug: bool,
+    excluded_process_names: tuple[str, ...],
+    clipboard_fallback_enabled: bool,
+) -> TextBoxContext | None:
+    """Use the shared TSF-first registry from synchronous preparation paths."""
+    from src.polish.context_providers import (
+        DEFAULT_CONTEXT_PROVIDER_REGISTRY,
+        ContextCaptureOptions,
+    )
+
+    return asyncio.run(
+        DEFAULT_CONTEXT_PROVIDER_REGISTRY.capture(
+            ContextCaptureOptions(
+                debug=debug,
+                excluded_process_names=excluded_process_names,
+                clipboard_fallback_enabled=clipboard_fallback_enabled,
+            )
+        )
+    )
+
+
 def _prepare_polish_request_context(
     *,
     captured_textbox_context: TextBoxContext | None = None,
@@ -1028,7 +1050,6 @@ def _prepare_polish_request_context(
     textbox_capture_ms: float | None = None,
     active_textbox_state: ActiveTextBoxState | None = None,
     active_textbox_state_prepared: bool = False,
-    active_textbox_state_capture_ms: float | None = None,
 ) -> PolishRequestContext:
     prepared_textbox_context = captured_textbox_context
     captured_textbox_context = None
@@ -1056,7 +1077,13 @@ def _prepare_polish_request_context(
     timings["config_env_ms"] = (time.perf_counter() - t0) * 1000.0
 
     textbox_context_enabled: bool = bool(tc_cfg.get("enabled", False))
-    capture_textbox_context = textbox_context_enabled or _qwen_asr_textbox_enabled()
+    active_state_cfg = cfg.get("active_textbox_state", {})
+    active_textbox_state_enabled = bool(active_state_cfg.get("enabled", False))
+    capture_textbox_context = (
+        textbox_context_enabled
+        or _qwen_asr_textbox_enabled()
+        or active_textbox_state_enabled
+    )
     textbox_context_max_chars: int = max(1, int(tc_cfg.get("max_chars", 4096)))
     textbox_context_max_tokens: int | None = _coerce_optional_positive_int(
         tc_cfg.get("max_tokens"),
@@ -1068,28 +1095,9 @@ def _prepare_polish_request_context(
         tc_cfg.get("excluded_process_names")
     )
 
-    active_state_cfg = cfg.get("active_textbox_state", {})
-    active_textbox_state_enabled = bool(active_state_cfg.get("enabled", False))
-    if active_textbox_state_enabled:
-        if active_textbox_state_prepared:
-            if active_textbox_state_capture_ms is not None:
-                timings["active_textbox_state_capture_ms"] = (
-                    active_textbox_state_capture_ms
-                )
-        else:
-            t0 = time.perf_counter()
-            active_textbox_state = get_active_textbox_state(
-                debug=bool(active_state_cfg.get("debug", False)),
-                excluded_process_names=textbox_context_excluded_process_names,
-            )
-            timings["active_textbox_state_capture_ms"] = (
-                time.perf_counter() - t0
-            ) * 1000.0
-    else:
-        active_textbox_state = None
-
     textbox_context: str | None = None
     textbox_context_has_position = False
+    captured: TextBoxContext | None = None
     if capture_textbox_context:
         if textbox_context_prepared:
             captured = prepared_textbox_context
@@ -1097,9 +1105,9 @@ def _prepare_polish_request_context(
                 timings["textbox_capture_ms"] = textbox_capture_ms
         else:
             t0 = time.perf_counter()
-            captured = get_active_textbox_context(
+            captured = _capture_textbox_context_sync(
                 debug=textbox_context_debug,
-                excluded_process_names=textbox_context_excluded_process_names,
+                excluded_process_names=tuple(textbox_context_excluded_process_names),
                 clipboard_fallback_enabled=clipboard_fallback_enabled,
             )
             timings["textbox_capture_ms"] = (time.perf_counter() - t0) * 1000.0
@@ -1115,6 +1123,12 @@ def _prepare_polish_request_context(
                     textbox_context_max_tokens,
                 )
                 timings["textbox_format_ms"] = (time.perf_counter() - t0) * 1000.0
+
+    if active_textbox_state_enabled:
+        if not active_textbox_state_prepared:
+            active_textbox_state = active_textbox_state_from_context(captured)
+    else:
+        active_textbox_state = None
 
     t0 = time.perf_counter()
     vision_context = get_recent_vision_context_summary()
@@ -1165,8 +1179,14 @@ async def prefetch_request_context() -> PolishRequestContext | None:
     try:
         cfg = _cfg()
         tc_cfg = cfg.get("textbox_context", {})
-        capture_textbox_context = bool(tc_cfg.get("enabled", False)) or (
-            _qwen_asr_textbox_enabled()
+        active_state_cfg = cfg.get("active_textbox_state", {})
+        active_textbox_state_enabled = is_llm_polish_enabled() and bool(
+            active_state_cfg.get("enabled", False)
+        )
+        capture_textbox_context = (
+            bool(tc_cfg.get("enabled", False))
+            or _qwen_asr_textbox_enabled()
+            or active_textbox_state_enabled
         )
         captured_textbox_context = None
         textbox_capture_ms = None
@@ -1192,19 +1212,11 @@ async def prefetch_request_context() -> PolishRequestContext | None:
             )
             textbox_capture_ms = (time.perf_counter() - started) * 1000.0
 
-        active_state_cfg = cfg.get("active_textbox_state", {})
-        active_textbox_state = None
-        active_textbox_state_capture_ms = None
-        if is_llm_polish_enabled() and bool(active_state_cfg.get("enabled", False)):
-            started = time.perf_counter()
-            active_textbox_state = await asyncio.to_thread(
-                get_active_textbox_state,
-                debug=bool(active_state_cfg.get("debug", False)),
-                excluded_process_names=tuple(
-                    _get_excluded_process_names(tc_cfg.get("excluded_process_names"))
-                ),
-            )
-            active_textbox_state_capture_ms = (time.perf_counter() - started) * 1000.0
+        active_textbox_state = (
+            active_textbox_state_from_context(captured_textbox_context)
+            if active_textbox_state_enabled
+            else None
+        )
         return await asyncio.to_thread(
             _prepare_polish_request_context,
             captured_textbox_context=captured_textbox_context,
@@ -1212,7 +1224,6 @@ async def prefetch_request_context() -> PolishRequestContext | None:
             textbox_capture_ms=textbox_capture_ms,
             active_textbox_state=active_textbox_state,
             active_textbox_state_prepared=True,
-            active_textbox_state_capture_ms=active_textbox_state_capture_ms,
         )
     except Exception as exc:
         _LOGGER.warning(
@@ -1238,7 +1249,6 @@ def _format_active_textbox_state_message(
         ("进程名", state.process_name),
         ("窗口标题", state.window_title),
         ("窗口类名", state.window_class_name),
-        ("控件名称", state.control_name),
         ("控件类型", state.control_type),
         ("控件类名", state.control_class_name),
         ("Automation ID", state.automation_id),

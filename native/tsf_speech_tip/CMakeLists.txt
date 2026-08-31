@@ -65,6 +65,17 @@ if(BUILD_TESTING)
     target_include_directories(ContextSnapshotTest PRIVATE src)
     add_test(NAME ContextSnapshotTest COMMAND ContextSnapshotTest)
 
+    add_executable(ScintillaTrackingTest
+        tests/scintilla_tracking_test.cpp
+    )
+    target_compile_features(ScintillaTrackingTest PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(ScintillaTrackingTest PRIVATE /W4 /WX /permissive-)
+    endif()
+    target_include_directories(ScintillaTrackingTest PRIVATE src)
+    target_link_libraries(ScintillaTrackingTest PRIVATE User32)
+    add_test(NAME ScintillaTrackingTest COMMAND ScintillaTrackingTest)
+
     add_executable(EditRecordPolicyTest
         tests/edit_record_policy_test.cpp
     )
