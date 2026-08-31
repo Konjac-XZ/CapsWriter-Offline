@@ -12,6 +12,8 @@ public sealed class DiagnosticLogSessionTests : IDisposable
     {
         using DiagnosticLogSession session = DiagnosticLogSession.Create("test", _root);
         InvalidOperationException exception = new(string.Empty, new IOException("inner"));
+        Assert.DoesNotContain("-", session.RunId);
+        Assert.EndsWith($"_r{session.RunId}", session.SessionDirectory, StringComparison.Ordinal);
 
         DiagnosticRecord first = session.Write(
             DiagnosticLevel.Error,

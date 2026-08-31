@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Levenshtein
@@ -22,6 +23,29 @@ class ReconciledText:
     alignment_score: float
     start: int
     end: int
+    source: Literal["mapped", "native", "native_rebase"]
+    left_anchor_score: float | None
+    right_anchor_score: float | None
+    text_score: float
+    mapped_interval: tuple[int, int]
+    native_interval: tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class TrackingProposal:
+    result: ReconciledText
+    next_snapshot: TsfContextSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class _IntervalEvidence:
+    confidence: float
+    start: int
+    end: int
+    source: Literal["mapped", "native"]
+    left_anchor_score: float | None
+    right_anchor_score: float | None
+    text_score: float
 
 
 @dataclass(slots=True)
@@ -30,7 +54,7 @@ class IncrementalTextTracker:
 
     snapshot: TsfContextSnapshot
 
-    def advance(self, current: TsfContextSnapshot) -> ReconciledText | None:
+    def propose(self, current: TsfContextSnapshot) -> TrackingProposal | None:
         native_extension = self._accept_bounded_native_range_extension(current)
         if native_extension is not None:
             return native_extension
@@ -41,20 +65,26 @@ class IncrementalTextTracker:
         )
         if result is None:
             return None
-        self.snapshot = TsfContextSnapshot(
-            text=current.text,
-            caret_offset=result.end,
-            selection_start=result.start,
-            selection_end=result.end,
-            process_id=current.process_id,
-            process_name=current.process_name,
+        return TrackingProposal(
+            result=result,
+            next_snapshot=TsfContextSnapshot(
+                text=current.text,
+                caret_offset=result.end,
+                selection_start=result.start,
+                selection_end=result.end,
+                process_id=current.process_id,
+                process_name=current.process_name,
+            ),
         )
-        return result
+
+    def accept(self, proposal: TrackingProposal) -> None:
+        """Advance only after the bridge validates a proposed association."""
+        self.snapshot = proposal.next_snapshot
 
     def _accept_bounded_native_range_extension(
         self, current: TsfContextSnapshot
-    ) -> ReconciledText | None:
-        """Trust a selection-only extension confirmed by the native tracker.
+    ) -> TrackingProposal | None:
+        """Propose a selection-only extension confirmed by the native tracker.
 
         TRACKING_REBASE changes the owned ITfRange without changing document
         text or its revision.  A normal document diff therefore maps the old
@@ -77,24 +107,23 @@ class IncrementalTextTracker:
             or "\n" in extension
         ):
             return None
-        self.snapshot = current
-        return ReconciledText(
-            current.text[current.selection_start : current.selection_end],
-            1.0,
-            current.selection_start,
-            current.selection_end,
+        result = ReconciledText(
+            text=current.text[current.selection_start : current.selection_end],
+            alignment_score=1.0,
+            start=current.selection_start,
+            end=current.selection_end,
+            source="native_rebase",
+            left_anchor_score=1.0,
+            right_anchor_score=1.0,
+            text_score=1.0,
+            mapped_interval=(previous.selection_start, previous.selection_end),
+            native_interval=(current.selection_start, current.selection_end),
         )
+        return TrackingProposal(result=result, next_snapshot=current)
 
-    def recover(self, current: TsfContextSnapshot, result: ReconciledText) -> None:
-        """Restart the incremental chain after baseline-based recovery."""
-        self.snapshot = TsfContextSnapshot(
-            text=current.text,
-            caret_offset=result.end,
-            selection_start=result.start,
-            selection_end=result.end,
-            process_id=current.process_id,
-            process_name=current.process_name,
-        )
+    def recover(self, proposal: TrackingProposal) -> None:
+        """Restart the incremental chain after validated baseline recovery."""
+        self.accept(proposal)
 
 
 def reconcile_tracked_text(
@@ -125,16 +154,24 @@ def reconcile_tracked_text(
     ]
     right = baseline.text[baseline.selection_end : baseline.selection_end + ANCHOR_SIZE]
     original = baseline.text[baseline.selection_start : baseline.selection_end]
-    scored: list[tuple[float, int, int]] = []
+    scored: list[_IntervalEvidence] = []
     for item_start, item_end in candidates:
-        score = _interval_confidence(
-            original, left, right, current.text, item_start, item_end
+        evidence = _interval_evidence(
+            original,
+            left,
+            right,
+            current.text,
+            item_start,
+            item_end,
+            source=(
+                "mapped" if (item_start, item_end) == mapped_interval else "native"
+            ),
         )
-        if score is not None:
-            scored.append((score, item_start, item_end))
+        if evidence is not None:
+            scored.append(evidence)
     if not scored:
         return None
-    confidence, start, end = _choose_interval(
+    chosen = _choose_interval(
         scored,
         mapped_interval=mapped_interval,
         native_interval=native_interval,
@@ -143,13 +180,24 @@ def reconcile_tracked_text(
     )
     accepted_confidence = (
         min(minimum_confidence, 0.4)
-        if (start, end) == native_interval
+        if (chosen.start, chosen.end) == native_interval
         else minimum_confidence
     )
-    if confidence < accepted_confidence:
+    if chosen.confidence < accepted_confidence:
         return None
-    candidate = current.text[start:end]
-    return ReconciledText(candidate, confidence, start, end)
+    candidate = current.text[chosen.start : chosen.end]
+    return ReconciledText(
+        text=candidate,
+        alignment_score=chosen.confidence,
+        start=chosen.start,
+        end=chosen.end,
+        source=chosen.source,
+        left_anchor_score=chosen.left_anchor_score,
+        right_anchor_score=chosen.right_anchor_score,
+        text_score=chosen.text_score,
+        mapped_interval=mapped_interval,
+        native_interval=native_interval,
+    )
 
 
 def has_meaningful_tracking_anchor(snapshot: TsfContextSnapshot) -> bool:
@@ -175,23 +223,23 @@ def is_plausible_tracking_edit(previous: str, candidate: str) -> bool:
 
 
 def _choose_interval(
-    scored: list[tuple[float, int, int]],
+    scored: list[_IntervalEvidence],
     *,
     mapped_interval: tuple[int, int],
     native_interval: tuple[int, int],
     current_text: str,
     minimum_confidence: float,
-) -> tuple[float, int, int]:
-    by_interval = {(start, end): score for score, start, end in scored}
+) -> _IntervalEvidence:
+    by_interval = {(item.start, item.end): item for item in scored}
     native_score = by_interval.get(native_interval)
     mapped_score = by_interval.get(mapped_interval)
     # The live TSF range is strong positional evidence even when the user has
     # rewritten both the target and one adjacent anchor in a single edit.
     native_minimum = min(minimum_confidence, 0.4)
-    if native_score is None or native_score < native_minimum:
-        return max(scored)
+    if native_score is None or native_score.confidence < native_minimum:
+        return max(scored, key=lambda item: item.confidence)
     if mapped_score is None:
-        return native_score, *native_interval
+        return native_score
 
     mapped_text = current_text[slice(*mapped_interval)]
     native_text = current_text[slice(*native_interval)]
@@ -208,38 +256,56 @@ def _choose_interval(
         and "\n" not in mapped_text
         and "\r" not in mapped_text
     )
-    if native_crosses_adjacent_line and mapped_score >= native_minimum:
-        return mapped_score, *mapped_interval
+    if native_crosses_adjacent_line and mapped_score.confidence >= native_minimum:
+        return mapped_score
     boundary_repair = abs(len(mapped_text) - len(native_text)) <= 2 and (
         mapped_text.endswith(native_text) or mapped_text.startswith(native_text)
     )
-    if boundary_repair and mapped_score > native_score:
-        return mapped_score, *mapped_interval
-    return native_score, *native_interval
+    if boundary_repair and mapped_score.confidence > native_score.confidence:
+        return mapped_score
+    return native_score
 
 
-def _interval_confidence(
+def _interval_evidence(
     original: str,
     left: str,
     right: str,
     current_text: str,
     start: int,
     end: int,
-) -> float | None:
+    *,
+    source: Literal["mapped", "native"],
+) -> _IntervalEvidence | None:
     candidate = current_text[start:end]
     current_left = current_text[max(0, start - len(left)) : start]
     current_right = current_text[end : end + len(right)]
     weighted_scores: list[tuple[float, float]] = []
+    left_score = fuzz.ratio(left, current_left) / 100.0 if left.strip() else None
+    right_score = fuzz.ratio(right, current_right) / 100.0 if right.strip() else None
+    text_score = (
+        fuzz.ratio(original, candidate) / 100.0 if original or candidate else 1.0
+    )
     if left.strip():
-        weighted_scores.append((fuzz.ratio(left, current_left) / 100.0, 0.4))
+        assert left_score is not None
+        weighted_scores.append((left_score, 0.4))
     if right.strip():
-        weighted_scores.append((fuzz.ratio(right, current_right) / 100.0, 0.4))
+        assert right_score is not None
+        weighted_scores.append((right_score, 0.4))
     if original or candidate:
-        weighted_scores.append((fuzz.ratio(original, candidate) / 100.0, 0.2))
+        weighted_scores.append((text_score, 0.2))
     if not weighted_scores:
         return None
-    return sum(score * weight for score, weight in weighted_scores) / sum(
+    confidence = sum(score * weight for score, weight in weighted_scores) / sum(
         weight for _, weight in weighted_scores
+    )
+    return _IntervalEvidence(
+        confidence=confidence,
+        start=start,
+        end=end,
+        source=source,
+        left_anchor_score=left_score,
+        right_anchor_score=right_score,
+        text_score=text_score,
     )
 
 

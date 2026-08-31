@@ -52,8 +52,8 @@
                                     <SymbolIcon Symbol="Document" />
                                     <TextBlock Style="{StaticResource BodyStrongTextBlockStyle}" Text="文件" />
                                 </StackPanel>
-                                <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="使用 Notepad++ 打开" />
-                                <Button HorizontalAlignment="Stretch" Click="OpenPolishConfigInNotepadPlusPlus_Click" Content="润色配置 polish.yaml" />
+                                <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="使用 Zed 打开" />
+                                <Button HorizontalAlignment="Stretch" Click="OpenPolishConfigInZed_Click" Content="润色配置 polish.yaml" />
                                 <Button HorizontalAlignment="Stretch" Click="OpenCoreTextLog_Click" Content="当前后端文本日志" />
                                 <Button HorizontalAlignment="Stretch" Click="OpenWinUiTextLog_Click" Content="当前 WinUI 文本日志" />
                             </StackPanel>

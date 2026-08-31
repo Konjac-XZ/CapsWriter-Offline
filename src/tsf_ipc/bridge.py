@@ -31,6 +31,7 @@ from .protocol import (
 from .text_reconciler import (
     IncrementalTextTracker,
     ReconciledText,
+    TrackingProposal,
     has_meaningful_tracking_anchor,
     is_plausible_tracking_edit,
     reconcile_tracked_text,
@@ -41,6 +42,10 @@ from .windows_pipe import BrokerReply, WindowsNamedPipeBroker
 _LOGGER = logging.getLogger("capswriter.tsf.bridge")
 TRACKING_MAX_LIFETIME_SECONDS = 120.0
 TRACKING_REBASE_MAXIMUM_UTF16_UNITS = 16
+TRACKING_MAXIMUM_CONSECUTIVE_REJECTIONS = 2
+TRACKING_ANCHOR_THRESHOLD = 0.85
+TRACKING_SINGLE_ANCHOR_THRESHOLD = 0.95
+TRACKING_INTERVAL_AGREEMENT_CHARACTERS = 2
 
 
 class SpeechTipBroker(Protocol):
@@ -103,6 +108,7 @@ class TsfSpeechTipBridge:
         self._tracking_incremental: dict[str, IncrementalTextTracker] = {}
         self._tracking_current: dict[str, TsfContextSnapshot] = {}
         self._tracking_snapshot_revisions: dict[str, int] = {}
+        self._tracking_rejections: dict[str, int] = {}
         self._tracking_flush_handle: asyncio.TimerHandle | None = None
         self._tracking_rebase_pending: dict[str, _TrackingRebaseRequest] = {}
         self._tracking_rebase_tasks: dict[str, asyncio.Task[None]] = {}
@@ -236,6 +242,7 @@ class TsfSpeechTipBridge:
             self._tracking_incremental.clear()
             self._tracking_incremental[session_id] = IncrementalTextTracker(snapshot)
             self._tracking_snapshot_revisions[session_id] = frame.revision
+            self._tracking_rejections[session_id] = 0
             return
         if session_id != self._active_tracked_session_id:
             _LOGGER.warning(
@@ -259,16 +266,6 @@ class TsfSpeechTipBridge:
         if not target_text.strip():
             self._stop_tracking(session_id, reason="range_empty")
             return
-        baseline = self._tracking_baselines.get(session_id)
-        previous = self._tracked_text.get(session_id)
-        if (
-            baseline is not None
-            and previous is not None
-            and not has_meaningful_tracking_anchor(baseline)
-            and not is_plausible_tracking_edit(previous, target_text)
-        ):
-            self._stop_tracking(session_id, reason="content_discontinuity")
-            return
         self._tracking_current[session_id] = snapshot
         self._tracking_snapshot_revisions[session_id] = frame.revision
         if self._tracking_flush_handle is not None:
@@ -290,23 +287,54 @@ class TsfSpeechTipBridge:
         if baseline is None or current is None:
             return
         tracker = self._tracking_incremental.get(session_id)
-        result = tracker.advance(current) if tracker is not None else None
-        mode = "incremental"
-        if result is None:
+        proposal = None
+        mode = "incremental" if tracker is not None else "baseline_recovery"
+        if tracker is not None:
+            proposal = tracker.propose(current)
+        else:
             result = reconcile_tracked_text(baseline, current)
-            mode = "baseline_recovery"
             if result is not None:
-                if tracker is None:
-                    tracker = IncrementalTextTracker(baseline)
-                    self._tracking_incremental[session_id] = tracker
-                tracker.recover(current, result)
-        if result is None:
-            _LOGGER.warning(
-                "TSF tracking reconciliation rejected session=%s", session_id[:8]
+                tracker = IncrementalTextTracker(baseline)
+                self._tracking_incremental[session_id] = tracker
+                proposal = TrackingProposal(
+                    result=result,
+                    next_snapshot=TsfContextSnapshot(
+                        text=current.text,
+                        caret_offset=result.end,
+                        selection_start=result.start,
+                        selection_end=result.end,
+                        process_id=current.process_id,
+                        process_name=current.process_name,
+                    ),
+                )
+        if proposal is None or tracker is None:
+            previous = self._tracked_text.get(session_id)
+            target_text = current.text[current.selection_start : current.selection_end]
+            if (
+                previous is not None
+                and not has_meaningful_tracking_anchor(baseline)
+                and not is_plausible_tracking_edit(previous, target_text)
+            ):
+                log_event(
+                    _LOGGER,
+                    "DEBUG",
+                    "tsf.tracking_candidate_rejected",
+                    "TSF tracking candidate was rejected before reconciliation",
+                    session_id=session_id[:8],
+                    reason="content_discontinuity",
+                    source="unresolved",
+                    previous_chars=len(previous),
+                    candidate_chars=len(target_text),
+                    consecutive_rejections=self._tracking_rejections.get(session_id, 0),
+                )
+                self._stop_tracking(session_id, reason="content_discontinuity")
+                return
+            self._record_tracking_rejection(
+                session_id,
+                reason="reconciliation_rejected",
             )
-            if not has_meaningful_tracking_anchor(baseline):
-                self._stop_tracking(session_id, reason="reconciliation_rejected")
             return
+        result = proposal.result
         previous = self._tracked_text.get(session_id)
         processor = self._tracking_processors.get(session_id)
         opens_tail_replacement = (
@@ -353,6 +381,8 @@ class TsfSpeechTipBridge:
             )
         representation_only = previous is not None and normalized_text == previous
         if representation_only:
+            tracker.accept(proposal)
+            self._tracking_rejections[session_id] = 0
             trace(
                 _LOGGER,
                 "TSF tracking reconciliation session=%s mode=%s "
@@ -363,14 +393,29 @@ class TsfSpeechTipBridge:
                 result.alignment_score,
             )
             return
-        if (
-            previous is not None
-            and not has_meaningful_tracking_anchor(baseline)
-            and not is_plausible_tracking_edit(previous, normalized_text)
+        if previous is None:
+            self._log_tracking_candidate_rejected(
+                session_id,
+                result,
+                reason="history_unmatched",
+                previous="",
+                candidate=normalized_text,
+            )
+            self._stop_tracking(session_id, reason="history_unmatched")
+            return
+        if not (
+            is_plausible_tracking_edit(previous, normalized_text)
+            or self._has_strong_tracking_position_evidence(result)
         ):
+            self._log_tracking_candidate_rejected(
+                session_id,
+                result,
+                reason="content_discontinuity",
+                previous=previous,
+                candidate=normalized_text,
+            )
             self._stop_tracking(session_id, reason="content_discontinuity")
             return
-        matched = False
         try:
             from src.polish.llm_polish import update_finalized_text
 
@@ -379,16 +424,29 @@ class TsfSpeechTipBridge:
             _LOGGER.exception(
                 "Failed to update reconciled TSF history session=%s", session_id[:8]
             )
-        if matched:
-            self._tracked_text[session_id] = normalized_text
-            if normalization is not None:
-                self._schedule_tracking_rebase(
-                    session_id,
-                    revision=self._tracking_snapshot_revisions.get(session_id, 0),
-                    current=current,
-                    result=result,
-                    extension_characters=normalization.tail_extension_characters,
-                )
+            self._stop_tracking(session_id, reason="history_update_failed")
+            return
+        if not matched:
+            self._log_tracking_candidate_rejected(
+                session_id,
+                result,
+                reason="history_unmatched",
+                previous=previous,
+                candidate=normalized_text,
+            )
+            self._stop_tracking(session_id, reason="history_unmatched")
+            return
+        tracker.accept(proposal)
+        self._tracking_rejections[session_id] = 0
+        self._tracked_text[session_id] = normalized_text
+        if normalization is not None:
+            self._schedule_tracking_rebase(
+                session_id,
+                revision=self._tracking_snapshot_revisions.get(session_id, 0),
+                current=current,
+                result=result,
+                extension_characters=normalization.tail_extension_characters,
+            )
         trace(
             _LOGGER,
             "TSF tracking reconciliation session=%s mode=%s alignment_score=%.3f "
@@ -398,6 +456,84 @@ class TsfSpeechTipBridge:
             result.alignment_score,
             matched,
             normalized_text,
+        )
+
+    @staticmethod
+    def _has_strong_tracking_position_evidence(result: ReconciledText) -> bool:
+        start_delta = abs(result.mapped_interval[0] - result.native_interval[0])
+        end_delta = abs(result.mapped_interval[1] - result.native_interval[1])
+        if (
+            start_delta > TRACKING_INTERVAL_AGREEMENT_CHARACTERS
+            or end_delta > TRACKING_INTERVAL_AGREEMENT_CHARACTERS
+        ):
+            return False
+        anchors = [
+            score
+            for score in (result.left_anchor_score, result.right_anchor_score)
+            if score is not None
+        ]
+        if len(anchors) == 2:
+            return min(anchors) >= TRACKING_ANCHOR_THRESHOLD
+        if len(anchors) == 1:
+            return anchors[0] >= TRACKING_SINGLE_ANCHOR_THRESHOLD
+        return False
+
+    def _record_tracking_rejection(self, session_id: str, *, reason: str) -> None:
+        consecutive = self._tracking_rejections.get(session_id, 0) + 1
+        self._tracking_rejections[session_id] = consecutive
+        log_event(
+            _LOGGER,
+            "DEBUG",
+            "tsf.tracking_reconciliation_rejected",
+            "TSF tracking reconciliation candidate was rejected",
+            session_id=session_id[:8],
+            reason=reason,
+            consecutive_rejections=consecutive,
+        )
+        if consecutive >= TRACKING_MAXIMUM_CONSECUTIVE_REJECTIONS:
+            self._stop_tracking(
+                session_id,
+                reason="repeated_reconciliation_rejection",
+            )
+
+    def _log_tracking_candidate_rejected(
+        self,
+        session_id: str,
+        result: ReconciledText,
+        *,
+        reason: str,
+        previous: str,
+        candidate: str,
+    ) -> None:
+        log_event(
+            _LOGGER,
+            "DEBUG",
+            "tsf.tracking_candidate_rejected",
+            "TSF tracking candidate was rejected before history update",
+            session_id=session_id[:8],
+            reason=reason,
+            source=result.source,
+            previous_chars=len(previous),
+            candidate_chars=len(candidate),
+            alignment_score=round(result.alignment_score, 4),
+            text_score=round(result.text_score, 4),
+            left_anchor_score=(
+                round(result.left_anchor_score, 4)
+                if result.left_anchor_score is not None
+                else None
+            ),
+            right_anchor_score=(
+                round(result.right_anchor_score, 4)
+                if result.right_anchor_score is not None
+                else None
+            ),
+            mapped_native_start_delta=abs(
+                result.mapped_interval[0] - result.native_interval[0]
+            ),
+            mapped_native_end_delta=abs(
+                result.mapped_interval[1] - result.native_interval[1]
+            ),
+            consecutive_rejections=self._tracking_rejections.get(session_id, 0),
         )
 
     def _schedule_tracking_rebase(
@@ -518,8 +654,9 @@ class TsfSpeechTipBridge:
         self._tracking_incremental.clear()
         self._tracking_current.clear()
         self._tracking_snapshot_revisions.clear()
-        trace(
-            _LOGGER, "TSF tracking stopped session=%s reason=%s", session_id[:8], reason
+        self._tracking_rejections.clear()
+        _LOGGER.debug(
+            "TSF tracking stopped session=%s reason=%s", session_id[:8], reason
         )
 
     def take_confirmed_termination_rollback(self, task_id: str | None) -> bool:

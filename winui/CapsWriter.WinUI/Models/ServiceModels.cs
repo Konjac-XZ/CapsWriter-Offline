@@ -326,6 +326,9 @@ public sealed class TsfDllInspectionResult
     [JsonPropertyName("old_count")]
     public int OldCount { get; init; }
 
+    [JsonPropertyName("restartable_old_count")]
+    public int RestartableOldCount { get; init; }
+
     [JsonPropertyName("unknown_count")]
     public int UnknownCount { get; init; }
 }
@@ -334,6 +337,21 @@ public sealed class TsfDllDeploymentState
 {
     [JsonPropertyName("version")]
     public string Version { get; init; } = string.Empty;
+}
+
+public sealed class TsfHostRestartResult
+{
+    [JsonPropertyName("terminated")]
+    public List<string> Terminated { get; init; } = [];
+
+    [JsonPropertyName("relaunched")]
+    public List<string> Relaunched { get; init; } = [];
+
+    [JsonPropertyName("failed")]
+    public List<string> Failed { get; init; } = [];
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; init; } = [];
 }
 
 public sealed class TsfLoadedDllState

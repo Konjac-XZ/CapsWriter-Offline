@@ -21,7 +21,10 @@ from src.polish.active_textbox_state import (
     ActiveTextBoxState,
     get_active_textbox_state,
 )
-from src.polish.smart_quotes import normalize_zh_cn_smart_quotes
+from src.polish.postprocessors import (
+    PolishPostprocessContext,
+    run_polish_postprocessors,
+)
 from src.polish.session_constraint import read_session_constraint
 from src.infra.finalized_history import (
     FinalizedHistoryItem,
@@ -272,17 +275,18 @@ def _personalization_enabled() -> bool:
     return bool(personalization.get("enabled", False))
 
 
-def _is_trailing_punctuation_only_edit(original: str, current: str) -> bool:
-    """Return whether only the trailing Unicode punctuation run changed."""
+def _is_punctuation_only_edit(original: str, current: str) -> bool:
+    """Return whether removing all Unicode punctuation erases the diff."""
 
-    def without_trailing_punctuation(text: str) -> str:
-        end = len(text)
-        while end and unicodedata.category(text[end - 1]).startswith("P"):
-            end -= 1
-        return text[:end]
+    def without_punctuation(text: str) -> str:
+        return "".join(
+            character
+            for character in text
+            if not unicodedata.category(character).startswith("P")
+        )
 
     return original != current and (
-        without_trailing_punctuation(original) == without_trailing_punctuation(current)
+        without_punctuation(original) == without_punctuation(current)
     )
 
 
@@ -343,7 +347,7 @@ def record_finalized_text(
                 tracking_status=(
                     "unchanged"
                     if current_text == text.strip()
-                    or _is_trailing_punctuation_only_edit(text.strip(), current_text)
+                    or _is_punctuation_only_edit(text.strip(), current_text)
                     else "edited"
                 ),
                 committed_at=time.time(),
@@ -363,7 +367,7 @@ def record_finalized_text(
             personalization_enabled
             and session_id
             and current_text != text.strip()
-            and not _is_trailing_punctuation_only_edit(text.strip(), current_text)
+            and not _is_punctuation_only_edit(text.strip(), current_text)
         ):
             try:
                 from src.personalization import record_correction
@@ -446,9 +450,7 @@ def update_finalized_text(session_id: str, current_text: str) -> bool:
             if not normalized:
                 return False
             was_edited = item.tracking_status == "edited"
-            punctuation_only = _is_trailing_punctuation_only_edit(
-                item.original_text, normalized
-            )
+            punctuation_only = _is_punctuation_only_edit(item.original_text, normalized)
             previous_current_text = item.current_text
             previous_tracking_status = item.tracking_status
             previous_modified_at = item.modified_at
@@ -718,13 +720,6 @@ def _longest_suffix_prefix_overlap(existing: str, incoming: str) -> int:
 
 def _is_meaningful_duplicate_overlap(text: str) -> bool:
     return sum(1 for char in text if not char.isspace()) >= 2
-
-
-def is_smart_quotes_enabled() -> bool:
-    smart_quotes_cfg = _cfg().get("smart_quotes", {})
-    if not isinstance(smart_quotes_cfg, dict):
-        return True
-    return bool(smart_quotes_cfg.get("enabled", True))
 
 
 def _truncate_textbox_context(
@@ -1568,8 +1563,15 @@ async def polish_text(
         _http_elapsed = time.monotonic() - _t_http
         if isinstance(polished, str) and polished.strip():
             polished_text = polished.strip()
-            if is_smart_quotes_enabled():
-                polished_text = normalize_zh_cn_smart_quotes(polished_text)
+            polished_text = run_polish_postprocessors(
+                polished_text,
+                PolishPostprocessContext(
+                    source_text=text,
+                    textbox_context=context.captured_textbox_context,
+                    active_textbox_state=context.active_textbox_state,
+                ),
+                context.cfg,
+            )
             # TODO: Re-enable duplicate-prefix removal only after it uses a
             # pre-TSF-composition textbox snapshot. Capturing context after TSF
             # inserts the current ASR text can remove the entire polished result

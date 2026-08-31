@@ -173,7 +173,6 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
     monkeypatch.setattr(llm_polish, "_cfg", lambda: {"enabled": True})
     monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(retrieval, "retrieve_preference_message", fake_retrieve)
-    monkeypatch.setattr(llm_polish, "is_smart_quotes_enabled", lambda: False)
     caplog.set_level(TRACE_LEVEL, logger="capswriter.polish.llm")
 
     result = asyncio.run(

@@ -29,7 +29,10 @@ from src.gui_api.configuration import (
     update_llm_prompt,
 )
 from src.gui_api.lexicon import update_lexicon_editor_text
-from src.gui_api.tsf_versions import inspect_tsf_dll_versions
+from src.gui_api.tsf_versions import (
+    inspect_tsf_dll_versions,
+    restart_outdated_tsf_hosts,
+)
 from src.personalization.reflection import (
     get_reflection_status_snapshot,
     request_manual_reflection,
@@ -207,7 +210,16 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
     if command == "clear_personalization":
         return await asyncio.to_thread(clear_personalization_data)
     if command == "inspect_tsf_dll_versions":
-        return await asyncio.to_thread(inspect_tsf_dll_versions)
+        exclude_pid = int(payload.get("exclude_pid", 0))
+        return await asyncio.to_thread(
+            inspect_tsf_dll_versions,
+            exclude_pid=exclude_pid if exclude_pid > 0 else None,
+        )
+    if command == "restart_outdated_tsf_hosts":
+        return await asyncio.to_thread(
+            restart_outdated_tsf_hosts,
+            exclude_pid=int(payload.get("exclude_pid", 0)),
+        )
     if command == "set_asr_prompt":
         return await asyncio.to_thread(
             update_asr_prompt,

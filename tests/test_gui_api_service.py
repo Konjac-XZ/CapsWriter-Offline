@@ -306,13 +306,46 @@ def test_tsf_dll_inspection_is_loaded_on_demand(monkeypatch):
         "warnings": [],
         "latest_count": 1,
         "old_count": 0,
+        "restartable_old_count": 0,
         "unknown_count": 0,
     }
-    monkeypatch.setattr(service, "inspect_tsf_dll_versions", lambda: expected)
+    calls = []
 
-    result = asyncio.run(service._dispatch_command("inspect_tsf_dll_versions", {}))
+    def inspect(*, exclude_pid):
+        calls.append(exclude_pid)
+        return expected
+
+    monkeypatch.setattr(service, "inspect_tsf_dll_versions", inspect)
+
+    result = asyncio.run(
+        service._dispatch_command("inspect_tsf_dll_versions", {"exclude_pid": 42})
+    )
 
     assert result == expected
+    assert calls == [42]
+
+
+def test_tsf_outdated_host_restart_excludes_requesting_winui(monkeypatch):
+    expected = {
+        "terminated": ["Typora.exe"],
+        "relaunched": ["Typora.exe"],
+        "failed": [],
+        "warnings": [],
+    }
+    calls = []
+
+    def restart(*, exclude_pid):
+        calls.append(exclude_pid)
+        return expected
+
+    monkeypatch.setattr(service, "restart_outdated_tsf_hosts", restart)
+
+    result = asyncio.run(
+        service._dispatch_command("restart_outdated_tsf_hosts", {"exclude_pid": 42})
+    )
+
+    assert result == expected
+    assert calls == [42]
 
 
 def test_command_loop_emits_correlated_result(monkeypatch):

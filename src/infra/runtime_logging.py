@@ -57,7 +57,10 @@ DROPPED_SUMMARY_SECONDS = 5 * 60
 EXCEPTION_CHAIN_LIMIT = 8
 RETENTION_MUTEX_NAME = "Local\\CapsWriterOffline.LogRetention.v1"
 _SESSION_DIRECTORY_PATTERN = re.compile(
-    r"^[A-Za-z0-9_-]+_\d{8}T\d{6}\.\d{3}Z_p\d+_r[0-9a-f]{32}$"
+    r"^[A-Za-z0-9_-]+_\d{8}T\d{6}\.\d{3}Z_p\d+_r(?:"
+    r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+    r"[0-9a-f]{4}-[0-9a-f]{12})$",
+    re.IGNORECASE,
 )
 _SEGMENT_PATTERN = re.compile(r"^events\.s(\d{4})\.(jsonl|log)$")
 _exception_hooks_installed = False
@@ -528,6 +531,42 @@ def _is_reparse_or_link(path: Path) -> bool:
     )
 
 
+def _session_is_inactive(session: Path) -> bool:
+    """Return whether Windows confirms that no process holds the session lease."""
+    lock_path = session / "session.lock"
+    if os.name != "nt" or _is_reparse_or_link(lock_path) or not lock_path.is_file():
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CreateFileW.argtypes = (
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        )
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.CreateFileW(
+            str(lock_path),
+            0x00010000,  # DELETE: incompatible with every live session lease.
+            0x00000001 | 0x00000002 | 0x00000004,  # SHARE_READ/WRITE/DELETE
+            None,
+            3,  # OPEN_EXISTING
+            0x00000080,  # FILE_ATTRIBUTE_NORMAL
+            None,
+        )
+        if handle in (None, 0, ctypes.c_void_p(-1).value):
+            return False
+        kernel32.CloseHandle(handle)
+        return True
+    except Exception:
+        return False
+
+
 def _safe_session_directories(root: Path) -> list[Path]:
     try:
         root_resolved = root.resolve(strict=True)
@@ -575,8 +614,9 @@ def _directory_size(session: Path) -> int:
     return total
 
 
-def _remove_closed_session(session: Path) -> int:
-    if not (session / "session.closed.json").is_file():
+def _remove_reclaimable_session(session: Path) -> int:
+    marker = session / "session.closed.json"
+    if not marker.is_file() and not _session_is_inactive(session):
         return 0
     try:
         entries = list(session.iterdir())
@@ -617,21 +657,27 @@ def cleanup_log_retention(
             return True
         instant = now or datetime.now(UTC)
         sessions = _safe_session_directories(root)
-        closed: list[tuple[float, Path]] = []
+        reclaimable: list[tuple[float, Path]] = []
         for session in sessions:
             marker = session / "session.closed.json"
-            if not marker.is_file():
+            if not marker.is_file() and not _session_is_inactive(session):
                 continue
             try:
-                modified = marker.stat().st_mtime
+                if marker.is_file():
+                    modified = marker.stat().st_mtime
+                else:
+                    modified = max(
+                        (path.stat().st_mtime for path in _session_files(session)),
+                        default=session.stat().st_mtime,
+                    )
             except OSError:
                 continue
-            closed.append((modified, session))
+            reclaimable.append((modified, session))
 
         cutoff = (instant - max_age).timestamp()
-        for modified, session in sorted(closed):
+        for modified, session in sorted(reclaimable):
             if modified < cutoff:
-                _remove_closed_session(session)
+                _remove_reclaimable_session(session)
 
         def root_size() -> int:
             total = 0
@@ -652,10 +698,10 @@ def cleanup_log_retention(
         total = root_size()
         if total <= max_bytes:
             return True
-        for _modified, session in sorted(closed):
+        for _modified, session in sorted(reclaimable):
             if not session.exists():
                 continue
-            total -= _remove_closed_session(session)
+            total -= _remove_reclaimable_session(session)
             if total <= low_water_bytes:
                 return True
 

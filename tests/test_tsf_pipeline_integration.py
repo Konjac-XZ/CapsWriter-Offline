@@ -299,7 +299,7 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
         await on_text("润")
         await on_text("润色中")
         await on_text("润色完成")
-        return "润色完成"
+        return "润色完成（后处理）"
 
     monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
     monkeypatch.setattr(pipeline, "polish_text", fake_polish)
@@ -339,7 +339,7 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
         ("revision", "润", CompositionStyle.POLISHING),
         ("revision", "润色完成", CompositionStyle.POLISHING),
     ]
-    assert bridge.order[-1] == ("commit", "润色完成")
+    assert bridge.order[-1] == ("commit", "润色完成（后处理）")
     assert Cosmic.active_polish_task is None
 
 

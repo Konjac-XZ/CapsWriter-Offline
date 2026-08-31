@@ -7,6 +7,7 @@ import pytest
 
 from src.infra.runtime_logging import TRACE_LEVEL
 from src.tsf_ipc.bridge import TsfSpeechTipBridge
+from src.tsf_ipc.context_snapshot import encode_context_snapshot
 from src.tsf_ipc.protocol import (
     CompositionStyle,
     Frame,
@@ -14,8 +15,12 @@ from src.tsf_ipc.protocol import (
     Status,
     TrackingSnapshotKind,
 )
+from src.tsf_ipc.text_reconciler import (
+    IncrementalTextTracker,
+    ReconciledText,
+    TrackingProposal,
+)
 from src.tsf_ipc.windows_pipe import BrokerReply
-from src.tsf_ipc.context_snapshot import encode_context_snapshot
 
 
 class FakeBroker:
@@ -297,7 +302,7 @@ def test_consecutive_stable_snapshots_advance_incremental_range(
                 Operation.TRACKING_SNAPSHOT,
                 uuid.UUID(session_id),
                 4,
-                encode_context_snapshot("前文也变了\n", "最终内容。", "\n后文"),
+                encode_context_snapshot("前文\n", "最终内容。", "\n后文"),
                 TrackingSnapshotKind.CURRENT,
             )
         )
@@ -310,6 +315,259 @@ def test_consecutive_stable_snapshots_advance_incremental_range(
         (session_id, "第二版完全不同。"),
         (session_id, "最终内容。"),
     ]
+
+
+def test_low_confidence_native_drift_does_not_update_history(
+    enable_bridge, monkeypatch, caplog
+):
+    broker = FakeBroker(process_name="Obsidian.exe")
+    bridge = TsfSpeechTipBridge(broker)
+    updates = []
+    monkeypatch.setattr(
+        "src.polish.llm_polish.update_finalized_text",
+        lambda session_id, text: updates.append((session_id, text)) or True,
+    )
+    committed = (
+        "如果已经有了明确的判断，则后续的步骤可以跳过，直接生成 "
+        "Verdict 为 `EXCLUDE` 的 `.review.json` 文件。"
+    )
+    drifted = (
+        "nite Decisive 的。\n\n"
+        "- 在 SUT 的内部，发生了一次不对称的资源消耗。\n"
+        "- 该 SUT 产生了一个可能存在风险的输出。\n\n"
+        "由此，我们给出本评估关心的三类安全问题的定义。\n\n"
+        "#### 第一类：MEMORY SAFETY\n\n" + "无关正文" * 80
+    )[:367]
+
+    async def exercise():
+        await bridge.begin_or_revise("task-drift", committed)
+        await bridge.commit("task-drift", committed)
+        session_id = bridge.take_committed_session_id("task-drift")
+        assert session_id is not None
+        baseline_prefix = "前" * 1024
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                3,
+                encode_context_snapshot(baseline_prefix, committed, "稳定后文"),
+                TrackingSnapshotKind.BASELINE,
+            )
+        )
+
+        def propose_drift(_tracker, current):
+            result = ReconciledText(
+                text=drifted,
+                alignment_score=0.519,
+                start=1024,
+                end=1024 + len(drifted),
+                source="native",
+                left_anchor_score=0.91,
+                right_anchor_score=0.88,
+                text_score=0.04,
+                mapped_interval=(1024, 1024 + len(committed)),
+                native_interval=(1024, 1024 + len(drifted)),
+            )
+            return TrackingProposal(result=result, next_snapshot=current)
+
+        monkeypatch.setattr(
+            "src.tsf_ipc.text_reconciler.IncrementalTextTracker.propose",
+            propose_drift,
+        )
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                4,
+                encode_context_snapshot(baseline_prefix, drifted, "另一段后文"),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        bridge._flush_tracking_snapshot(session_id)
+        return session_id
+
+    with caplog.at_level(logging.DEBUG, logger="capswriter.tsf.bridge"):
+        session_id = asyncio.run(exercise())
+
+    assert updates == []
+    assert bridge.get_tracked_text(session_id) is None
+    rejected = [
+        record
+        for record in caplog.records
+        if getattr(record, "diagnostic_event", None)
+        == "tsf.tracking_candidate_rejected"
+    ]
+    assert len(rejected) == 1
+    assert rejected[0].diagnostic_fields == {
+        "session_id": session_id[:8],
+        "reason": "content_discontinuity",
+        "source": "native",
+        "previous_chars": len(committed),
+        "candidate_chars": len(drifted),
+        "alignment_score": 0.519,
+        "text_score": 0.04,
+        "left_anchor_score": 0.91,
+        "right_anchor_score": 0.88,
+        "mapped_native_start_delta": 0,
+        "mapped_native_end_delta": len(drifted) - len(committed),
+        "consecutive_rejections": 0,
+    }
+
+
+def test_one_reconciliation_rejection_can_recover(enable_bridge, monkeypatch):
+    broker = FakeBroker()
+    bridge = TsfSpeechTipBridge(broker)
+    updates = []
+    monkeypatch.setattr(
+        "src.polish.llm_polish.update_finalized_text",
+        lambda session_id, text: updates.append((session_id, text)) or True,
+    )
+    original_propose = IncrementalTextTracker.propose
+    proposal_calls = 0
+
+    def reject_once(tracker, current):
+        nonlocal proposal_calls
+        proposal_calls += 1
+        if proposal_calls == 1:
+            return None
+        return original_propose(tracker, current)
+
+    monkeypatch.setattr(IncrementalTextTracker, "propose", reject_once)
+
+    async def exercise():
+        committed = "原始内容。"
+        await bridge.begin_or_revise("task-recover", committed)
+        await bridge.commit("task-recover", committed)
+        session_id = bridge.take_committed_session_id("task-recover")
+        assert session_id is not None
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                3,
+                encode_context_snapshot("固定前文\n", committed, "\n固定后文"),
+                TrackingSnapshotKind.BASELINE,
+            )
+        )
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                4,
+                encode_context_snapshot("无关前文\n", committed, "\n无关后文"),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        bridge._flush_tracking_snapshot(session_id)
+        assert bridge.get_tracked_text(session_id) == committed
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                5,
+                encode_context_snapshot("固定前文\n", "用户修改。", "\n固定后文"),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        bridge._flush_tracking_snapshot(session_id)
+        return session_id
+
+    session_id = asyncio.run(exercise())
+
+    assert updates == [(session_id, "用户修改。")]
+    assert bridge.get_tracked_text(session_id) == "用户修改。"
+
+
+def test_two_reconciliation_rejections_stop_tracking(enable_bridge, monkeypatch):
+    broker = FakeBroker()
+    bridge = TsfSpeechTipBridge(broker)
+    updates = []
+    monkeypatch.setattr(
+        "src.polish.llm_polish.update_finalized_text",
+        lambda session_id, text: updates.append((session_id, text)) or True,
+    )
+    monkeypatch.setattr(IncrementalTextTracker, "propose", lambda _self, _current: None)
+
+    async def exercise():
+        committed = "原始内容。"
+        await bridge.begin_or_revise("task-reject", committed)
+        await bridge.commit("task-reject", committed)
+        session_id = bridge.take_committed_session_id("task-reject")
+        assert session_id is not None
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                3,
+                encode_context_snapshot("固定前文\n", committed, "\n固定后文"),
+                TrackingSnapshotKind.BASELINE,
+            )
+        )
+        for revision, prefix, suffix in (
+            (4, "无关前文一\n", "\n无关后文一"),
+            (5, "无关前文二\n", "\n无关后文二"),
+        ):
+            broker.emit_event(
+                Frame(
+                    Operation.TRACKING_SNAPSHOT,
+                    uuid.UUID(session_id),
+                    revision,
+                    encode_context_snapshot(prefix, committed, suffix),
+                    TrackingSnapshotKind.CURRENT,
+                )
+            )
+            bridge._flush_tracking_snapshot(session_id)
+        return session_id
+
+    session_id = asyncio.run(exercise())
+
+    assert updates == []
+    assert bridge.get_tracked_text(session_id) is None
+
+
+def test_whole_rewrite_with_one_strong_anchor_updates_history(
+    enable_bridge, monkeypatch
+):
+    broker = FakeBroker()
+    bridge = TsfSpeechTipBridge(broker)
+    updates = []
+    monkeypatch.setattr(
+        "src.polish.llm_polish.update_finalized_text",
+        lambda session_id, text: updates.append((session_id, text)) or True,
+    )
+
+    async def exercise():
+        committed = "这是旧句子。"
+        corrected = "完全重新组织后的新表达。"
+        await bridge.begin_or_revise("task-rewrite", committed)
+        await bridge.commit("task-rewrite", committed)
+        session_id = bridge.take_committed_session_id("task-rewrite")
+        assert session_id is not None
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                3,
+                encode_context_snapshot("", committed, "\n稳定后文"),
+                TrackingSnapshotKind.BASELINE,
+            )
+        )
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(session_id),
+                4,
+                encode_context_snapshot("", corrected, "\n稳定后文"),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        bridge._flush_tracking_snapshot(session_id)
+        return session_id, corrected
+
+    session_id, corrected = asyncio.run(exercise())
+
+    assert updates == [(session_id, corrected)]
+    assert bridge.get_tracked_text(session_id) == corrected
 
 
 def test_tracking_diagnostic_is_logged_at_trace(enable_bridge, caplog):

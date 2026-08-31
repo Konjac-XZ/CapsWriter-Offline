@@ -352,7 +352,7 @@ public sealed partial class DiagnosticsPage : Page
         LaunchExternalTool("Code.exe", root, root, "VS Code");
     }
 
-    private void OpenPolishConfigInNotepadPlusPlus_Click(object sender, RoutedEventArgs e)
+    private void OpenPolishConfigInZed_Click(object sender, RoutedEventArgs e)
     {
         string? root = RepositoryLocator.FindRoot();
         if (root is null)
@@ -367,7 +367,7 @@ public sealed partial class DiagnosticsPage : Page
             ShowStatus($"找不到配置文件：{polishConfigPath}", InfoBarSeverity.Error);
             return;
         }
-        LaunchExternalTool("notepad++.exe", polishConfigPath, root, "Notepad++");
+        LaunchExternalTool("zed.exe", polishConfigPath, root, "Zed");
     }
 
     private void OpenCoreTextLog_Click(object sender, RoutedEventArgs e)
@@ -403,7 +403,7 @@ public sealed partial class DiagnosticsPage : Page
             ShowStatus($"当前 session 中找不到 {extension} 日志", InfoBarSeverity.Error);
             return;
         }
-        LaunchExternalTool("notepad++.exe", segment, sessionDirectory, "Notepad++");
+        LaunchExternalTool("zed.exe", segment, sessionDirectory, "Zed");
     }
 
     private void OpenRuntimeLogDirectoryInVsCode_Click(object sender, RoutedEventArgs e)

@@ -49,7 +49,7 @@ public sealed class DiagnosticLogSession : IDisposable
     {
         _component = component;
         RootDirectory = rootDirectory;
-        RunId = Guid.NewGuid().ToString();
+        RunId = Guid.NewGuid().ToString("N");
         Directory.CreateDirectory(RootDirectory);
         string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd'T'HHmmss.fff'Z'");
         SessionDirectory = Path.Combine(

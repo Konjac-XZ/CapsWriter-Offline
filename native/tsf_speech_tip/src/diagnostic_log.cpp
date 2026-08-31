@@ -907,12 +907,14 @@ bool DiagnosticSink::InitializeLocked() noexcept {
             return false;
         }
         run_id_ = UuidV4();
+        std::string directory_run_id = run_id_;
+        std::erase(directory_run_id, '-');
         std::string stamp = TimestampUtc();
         stamp.erase(std::remove_if(stamp.begin(), stamp.end(), [](char value) {
             return value == '-' || value == ':';
         }), stamp.end());
         const std::string name = "tip_" + stamp + "_p" +
-            std::to_string(GetCurrentProcessId()) + "_r" + run_id_;
+            std::to_string(GetCurrentProcessId()) + "_r" + directory_run_id;
         session_directory_ = config_.log_root / Utf8ToWide(name);
         std::filesystem::create_directory(session_directory_, error);
         if (error || HasReparsePoint(session_directory_)) {

@@ -177,7 +177,6 @@ def test_polish_request_attaches_state_message_and_logs_outcome(monkeypatch, cap
     )
     monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
     monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
-    monkeypatch.setattr(llm_polish, "is_smart_quotes_enabled", lambda: False)
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_preference_message",
         no_preference,

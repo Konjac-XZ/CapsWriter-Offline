@@ -381,10 +381,21 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     {
         JsonElement result = await SendCommandAsync(
             "inspect_tsf_dll_versions",
-            null,
+            new { exclude_pid = Environment.ProcessId },
             cancellationToken);
         return result.Deserialize<TsfDllInspectionResult>()
             ?? throw new InvalidDataException("Python 后端返回了无效 TSF DLL 检查结果");
+    }
+
+    public async Task<TsfHostRestartResult> RestartOutdatedTsfHostsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync(
+            "restart_outdated_tsf_hosts",
+            new { exclude_pid = Environment.ProcessId },
+            cancellationToken);
+        return result.Deserialize<TsfHostRestartResult>()
+            ?? throw new InvalidDataException("Python 后端返回了无效 TSF 宿主重启结果");
     }
 
     public Task<JsonElement> SetAsrPromptAsync(

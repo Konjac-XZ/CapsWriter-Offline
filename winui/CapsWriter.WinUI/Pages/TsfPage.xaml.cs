@@ -10,6 +10,8 @@ public sealed partial class TsfPage : Page
 {
     private readonly PythonServiceClient _client;
     private bool _inspecting;
+    private bool _restarting;
+    private int _oldHostCount;
 
     public ObservableCollection<TsfLoadedDllState> Hosts { get; } = [];
 
@@ -26,6 +28,68 @@ public sealed partial class TsfPage : Page
     private async void Refresh_Click(object sender, RoutedEventArgs e) =>
         await InspectAsync();
 
+    private async void RestartOldHosts_Click(object sender, RoutedEventArgs e)
+    {
+        if (_inspecting || _restarting || _oldHostCount == 0)
+        {
+            return;
+        }
+        ContentDialog confirmation = new()
+        {
+            XamlRoot = XamlRoot,
+            Title = "强制重启全部过时宿主？",
+            Content = "这会强制结束所有加载了过时 TIP DLL 的宿主，未保存的内容可能丢失；当前 CapsWriter 不会被重启。",
+            PrimaryButtonText = "强制重启",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        if (await confirmation.ShowAsync() != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        _restarting = true;
+        UpdateActionState();
+        try
+        {
+            TsfHostRestartResult result = await _client.RestartOutdatedTsfHostsAsync();
+            await InspectAsync();
+            if (result.Failed.Count > 0)
+            {
+                ContentDialog failure = new()
+                {
+                    XamlRoot = XamlRoot,
+                    Title = "部分宿主重启失败",
+                    Content = string.Join(Environment.NewLine, result.Failed),
+                    CloseButtonText = "关闭",
+                    DefaultButton = ContentDialogButton.Close,
+                };
+                await failure.ShowAsync();
+            }
+        }
+        catch (Exception exception)
+        {
+            string eventId = _client.ReportLocalException(
+                "tsf.outdated_hosts_restart_failed",
+                "强制重启过时 TSF 宿主失败",
+                exception);
+            ContentDialog failure = new()
+            {
+                XamlRoot = XamlRoot,
+                Title = "强制重启失败",
+                Content = $"无法重启过时宿主（事件 {eventId}）",
+                CloseButtonText = "关闭",
+                DefaultButton = ContentDialogButton.Close,
+            };
+            await failure.ShowAsync();
+        }
+        finally
+        {
+            _restarting = false;
+            UpdateActionState();
+        }
+    }
+
     private async Task InspectAsync()
     {
         if (_inspecting)
@@ -33,6 +97,7 @@ public sealed partial class TsfPage : Page
             return;
         }
         _inspecting = true;
+        UpdateActionState();
         InspectionProgress.IsActive = true;
         EmptyHostText.Visibility = Visibility.Collapsed;
         WarningPanel.Visibility = Visibility.Collapsed;
@@ -43,6 +108,7 @@ public sealed partial class TsfPage : Page
             LatestCountText.Text = result.LatestCount.ToString();
             OldCountText.Text = result.OldCount.ToString();
             UnknownCountText.Text = result.UnknownCount.ToString();
+            _oldHostCount = result.RestartableOldCount;
 
             Hosts.Clear();
             foreach (TsfLoadedDllState host in result.Hosts
@@ -73,6 +139,7 @@ public sealed partial class TsfPage : Page
             LatestCountText.Text = "—";
             OldCountText.Text = "—";
             UnknownCountText.Text = "—";
+            _oldHostCount = 0;
             HostCountText.Text = string.Empty;
             EmptyHostText.Text = $"检查失败（事件 {eventId}）";
             EmptyHostText.Visibility = Visibility.Visible;
@@ -81,6 +148,15 @@ public sealed partial class TsfPage : Page
         {
             InspectionProgress.IsActive = false;
             _inspecting = false;
+            UpdateActionState();
         }
+    }
+
+    private void UpdateActionState()
+    {
+        RefreshButton.IsEnabled = !_inspecting && !_restarting;
+        RestartOldHostsButton.IsEnabled = !_inspecting
+            && !_restarting
+            && _oldHostCount > 0;
     }
 }

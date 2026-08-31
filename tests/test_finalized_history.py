@@ -170,9 +170,12 @@ def test_tsf_edit_updates_history_and_exposes_before_after(monkeypatch, tmp_path
         ("保留正文。”", "保留正文"),
         ("原本没有标点", "原本没有标点！"),
         ("筛出来了一些 CVE。", "筛出来了一些 CVE："),
+        ("你好，世界。", "你好世界。"),
+        ("第一项；第二项。", "第一项，第二项。"),
+        ("使用「候选」筛选。", "使用候选筛选！"),
     ],
 )
-def test_trailing_punctuation_only_edit_is_not_captured(
+def test_punctuation_only_edit_is_not_captured(
     monkeypatch, original: str, current: str
 ):
     monkeypatch.setattr(
@@ -205,9 +208,9 @@ def test_trailing_punctuation_only_edit_is_not_captured(
 @pytest.mark.parametrize(
     ("original", "current"),
     [
-        ("正文，仍然相同。", "正文仍然相同。"),
         ("正文相同。", "正文已经不同。"),
         ("version 1.0。", "version 1.1。"),
+        ("你好，世界。", "你好 世界。"),
     ],
 )
 def test_non_terminal_edit_is_still_captured(monkeypatch, original: str, current: str):
@@ -239,7 +242,7 @@ def test_non_terminal_edit_is_still_captured(monkeypatch, original: str, current
     assert corrections[-1]["corrected_text"] == current
 
 
-def test_trailing_punctuation_only_edit_withdraws_pending_correction(monkeypatch):
+def test_punctuation_only_edit_withdraws_pending_correction(monkeypatch):
     monkeypatch.setattr(
         llm_polish,
         "_cfg",

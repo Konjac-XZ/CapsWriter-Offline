@@ -14,18 +14,35 @@
 
         <Grid>
             <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="TSF-TIP" />
-            <Button
+            <StackPanel
                 HorizontalAlignment="Right"
                 VerticalAlignment="Center"
-                AutomationProperties.Name="检查 DLL"
-                Click="Refresh_Click"
-                Style="{StaticResource CompactIconButtonStyle}"
-                ToolTipService.ToolTip="检查 DLL">
-                <FontIcon
-                    FontFamily="{StaticResource SymbolThemeFontFamily}"
-                    FontSize="16"
-                    Glyph="&#xE72C;" />
-            </Button>
+                Orientation="Horizontal"
+                Spacing="8">
+                <Button
+                    x:Name="RestartOldHostsButton"
+                    AutomationProperties.Name="强制重启过时宿主"
+                    Click="RestartOldHosts_Click"
+                    IsEnabled="False"
+                    Style="{StaticResource CompactIconButtonStyle}"
+                    ToolTipService.ToolTip="强制重启过时宿主">
+                    <FontIcon
+                        FontFamily="{StaticResource SymbolThemeFontFamily}"
+                        FontSize="16"
+                        Glyph="&#xE7E8;" />
+                </Button>
+                <Button
+                    x:Name="RefreshButton"
+                    AutomationProperties.Name="检查 DLL"
+                    Click="Refresh_Click"
+                    Style="{StaticResource CompactIconButtonStyle}"
+                    ToolTipService.ToolTip="检查 DLL">
+                    <FontIcon
+                        FontFamily="{StaticResource SymbolThemeFontFamily}"
+                        FontSize="16"
+                        Glyph="&#xE72C;" />
+                </Button>
+            </StackPanel>
         </Grid>
 
         <Grid Grid.Row="1" ColumnSpacing="12">

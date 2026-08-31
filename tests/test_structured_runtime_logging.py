@@ -257,6 +257,73 @@ def test_retention_removes_expired_closed_session_and_preserves_unknown(
     assert (protected / "operator-notes.txt").is_file()
 
 
+def test_retention_recognizes_compact_and_hyphenated_session_ids(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "Logs"
+    root.mkdir()
+    compact = _make_closed_session(
+        root,
+        "core_20260101T000000.000Z_p1_r" + "a" * 32,
+        128,
+        10,
+    )
+    hyphenated = _make_closed_session(
+        root,
+        "tip_20260101T000000.000Z_p2_raaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        128,
+        10,
+    )
+
+    assert runtime_logging.cleanup_log_retention(root, now=datetime.now(UTC))
+    assert not compact.exists()
+    assert not hyphenated.exists()
+
+
+def test_retention_reclaims_inactive_orphan_but_preserves_live_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "Logs"
+    root.mkdir()
+    orphan = root / (
+        "tip_20260101T000000.000Z_p1_raaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    )
+    live = root / ("core_20260101T000000.000Z_p2_r" + "b" * 32)
+    for session in (orphan, live):
+        session.mkdir()
+        (session / "session.lock").write_bytes(b"")
+        (session / "events.s0000.log").write_bytes(b"x" * 256)
+
+    monkeypatch.setattr(
+        runtime_logging,
+        "_session_is_inactive",
+        lambda session: session == orphan,
+    )
+
+    assert runtime_logging.cleanup_log_retention(
+        root,
+        now=datetime.now(UTC) + timedelta(seconds=1),
+        max_age=timedelta(0),
+        max_bytes=10_000,
+        low_water_bytes=8_000,
+    )
+    assert not orphan.exists()
+    assert live.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows lease sharing contract")
+def test_session_lease_distinguishes_live_and_inactive_session(tmp_path: Path) -> None:
+    session = tmp_path / "session"
+    session.mkdir()
+    lock = runtime_logging._open_append_text(session / "session.lock")
+    try:
+        assert not runtime_logging._session_is_inactive(session)
+    finally:
+        lock.close()
+
+    assert runtime_logging._session_is_inactive(session)
+
+
 def test_one_sink_failure_does_not_rollback_other_sink(
     logging_session, monkeypatch: pytest.MonkeyPatch
 ) -> None:

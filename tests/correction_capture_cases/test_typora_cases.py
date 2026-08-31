@@ -72,8 +72,9 @@ def test_typora_correction_capture_case(
     actual_text = committed_text
 
     for observed_text in observed_texts:
-        result = tracker.advance(_whole_range(observed_text))
-        if result is not None:
-            actual_text = result.text
+        proposal = tracker.propose(_whole_range(observed_text))
+        if proposal is not None:
+            tracker.accept(proposal)
+            actual_text = proposal.result.text
 
     assert actual_text.strip() == expected_text
