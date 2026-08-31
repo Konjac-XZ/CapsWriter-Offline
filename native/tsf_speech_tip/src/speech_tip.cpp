@@ -348,7 +348,10 @@ class TextService final
       public ITfTextEditSink,
       public ITfDisplayAttributeProvider {
 public:
-    TextService() noexcept { ++g_object_count; }
+    TextService() noexcept
+        : scintilla_adapter_enabled_(IsNotepadPlusPlusProcess()) {
+        ++g_object_count;
+    }
 
     STDMETHODIMP QueryInterface(REFIID iid, void** object) override {
         if (object == nullptr) {
@@ -651,7 +654,8 @@ public:
         ITfContext* context,
         TfEditCookie read_cookie,
         ITfEditRecord* edit_record) override {
-        if (scintilla_tracking_.active || scintilla_tracking_.pending) {
+        if (scintilla_adapter_enabled_ &&
+            (scintilla_tracking_.active || scintilla_tracking_.pending)) {
             return S_OK;
         }
         if (tracked_context_ != context || tracked_range_ == nullptr) {
@@ -992,7 +996,7 @@ private:
             return 0;
         }
         if (message == WM_TIMER && wparam == kScintillaTrackingTimer) {
-            if (service != nullptr) {
+            if (service != nullptr && service->scintilla_adapter_enabled_) {
                 service->PollScintillaTracking();
             }
             return 0;
@@ -1147,15 +1151,25 @@ private:
     }
 
     static bool IsNotepadPlusPlusProcess() noexcept {
-        std::wstring name;
-        return ReadExecutableName(GetCurrentProcessId(), &name) &&
-            _wcsicmp(name.c_str(), L"notepad++.exe") == 0;
+        static const bool enabled = []() noexcept {
+            std::array<wchar_t, 32768> path{};
+            const DWORD length = GetModuleFileNameW(
+                nullptr, path.data(), static_cast<DWORD>(path.size()));
+            if (length == 0 || length >= path.size()) {
+                return false;
+            }
+            const wchar_t* name = path.data();
+            for (DWORD index = 0; index < length; ++index) {
+                if (path[index] == L'\\' || path[index] == L'/') {
+                    name = path.data() + index + 1;
+                }
+            }
+            return _wcsicmp(name, L"notepad++.exe") == 0;
+        }();
+        return enabled;
     }
 
     bool TryHandleScintillaContextQuery(const Frame& frame) {
-        if (!IsNotepadPlusPlusProcess()) {
-            return false;
-        }
         const HWND window = caps_writer::tsf::FocusedScintillaWindow();
         if (window == nullptr) {
             return false;
@@ -1423,11 +1437,13 @@ private:
             SendAck(frame, Status::IgnoredNotForeground);
             return;
         }
-        if (operation == Operation::QueryContext &&
+        if (scintilla_adapter_enabled_ &&
+            operation == Operation::QueryContext &&
             TryHandleScintillaContextQuery(frame)) {
             return;
         }
-        if (operation == Operation::TrackingRebase &&
+        if (scintilla_adapter_enabled_ &&
+            operation == Operation::TrackingRebase &&
             (scintilla_tracking_.active || scintilla_tracking_.pending)) {
             SendAck(frame, ApplyScintillaTrackingRebase(frame));
             return;
@@ -1633,7 +1649,7 @@ private:
                 range->Clone(&tracked_range);
             }
         }
-        const HWND scintilla_window = IsNotepadPlusPlusProcess()
+        const HWND scintilla_window = scintilla_adapter_enabled_
             ? caps_writer::tsf::FocusedScintillaWindow()
             : nullptr;
         SendTrackingDiagnostic(
@@ -3681,6 +3697,7 @@ private:
         unsigned int initialization_attempts = 0;
         unsigned int read_failures = 0;
     } scintilla_tracking_;
+    const bool scintilla_adapter_enabled_;
     ITfContext* tracked_context_ = nullptr;
     ITfRange* tracked_range_ = nullptr;
     DWORD tracked_sink_cookie_ = TF_INVALID_COOKIE;
