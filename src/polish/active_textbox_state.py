@@ -10,8 +10,6 @@ import time
 from typing import Any
 
 from src.infra.runtime_logging import trace
-from src.polish.textbox_context import TextBoxContext
-
 
 _LOGGER = logging.getLogger("capswriter.polish.active_textbox_state")
 _GA_ROOT = 2
@@ -57,20 +55,6 @@ class ActiveTextBoxState:
     is_keyboard_focusable: bool | None = None
     has_keyboard_focus: bool | None = None
     is_password: bool | None = None
-
-
-def active_textbox_state_from_context(
-    context: TextBoxContext | None,
-) -> ActiveTextBoxState | None:
-    """Build metadata only from the context provider that already won capture."""
-    if context is None:
-        return None
-    return ActiveTextBoxState(
-        source=context.source,
-        process_id=context.process_id,
-        process_name=context.process_name,
-        control_class_name=context.class_name,
-    )
 
 
 def get_active_textbox_state(
@@ -213,13 +197,15 @@ def _capture_via_uia() -> ActiveTextBoxState | None:
             process_id = _get_window_process_id(
                 control_hwnd or focus_hwnd or window_hwnd
             )
+        process_name = _safe_process_name(process_id)
 
         return ActiveTextBoxState(
             source="uia",
             process_id=process_id,
-            process_name=_safe_process_name(process_id),
+            process_name=process_name,
             window_title=_get_window_text(window_hwnd),
             window_class_name=_get_class_name(window_hwnd),
+            control_name=_get_uia_control_name(element, process_name),
             control_class_name=(
                 _safe_string_property(element, "CurrentClassName")
                 or _get_class_name(control_hwnd or focus_hwnd)
@@ -242,6 +228,12 @@ def _capture_via_uia() -> ActiveTextBoxState | None:
         )
     finally:
         comtypes.CoUninitialize()
+
+
+def _get_uia_control_name(element: Any, process_name: str | None) -> str | None:
+    if process_name and process_name.casefold() == "notepad++.exe":
+        return "N/A"
+    return _safe_string_property(element, "CurrentName")
 
 
 def _capture_via_win32() -> ActiveTextBoxState | None:

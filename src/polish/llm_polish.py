@@ -19,7 +19,12 @@ import yaml
 from src.infra.runtime_logging import log_event, log_exception, trace
 from src.polish.active_textbox_state import (
     ActiveTextBoxState,
-    active_textbox_state_from_context,
+    get_active_textbox_state,
+)
+from src.polish.markdown_context import (
+    MarkdownContext,
+    analyze_markdown_context,
+    format_markdown_context_message,
 )
 from src.polish.postprocessors import (
     PolishPostprocessContext,
@@ -71,6 +76,7 @@ class PolishRequestContext:
     lexicon_message: str | None
     prepared_at: float
     timing: dict[str, float]
+    markdown_context: MarkdownContext | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1048,6 +1054,7 @@ def _prepare_polish_request_context(
     textbox_capture_ms: float | None = None,
     active_textbox_state: ActiveTextBoxState | None = None,
     active_textbox_state_prepared: bool = False,
+    active_textbox_state_capture_ms: float | None = None,
 ) -> PolishRequestContext:
     prepared_textbox_context = captured_textbox_context
     captured_textbox_context = None
@@ -1077,11 +1084,7 @@ def _prepare_polish_request_context(
     textbox_context_enabled: bool = bool(tc_cfg.get("enabled", False))
     active_state_cfg = cfg.get("active_textbox_state", {})
     active_textbox_state_enabled = bool(active_state_cfg.get("enabled", False))
-    capture_textbox_context = (
-        textbox_context_enabled
-        or _qwen_asr_textbox_enabled()
-        or active_textbox_state_enabled
-    )
+    capture_textbox_context = textbox_context_enabled or _qwen_asr_textbox_enabled()
     textbox_context_max_chars: int = max(1, int(tc_cfg.get("max_chars", 4096)))
     textbox_context_max_tokens: int | None = _coerce_optional_positive_int(
         tc_cfg.get("max_tokens"),
@@ -1121,10 +1124,43 @@ def _prepare_polish_request_context(
                 timings["textbox_format_ms"] = (time.perf_counter() - t0) * 1000.0
 
     if active_textbox_state_enabled:
-        if not active_textbox_state_prepared:
-            active_textbox_state = active_textbox_state_from_context(captured)
+        if active_textbox_state_prepared:
+            if active_textbox_state_capture_ms is not None:
+                timings["active_textbox_state_capture_ms"] = (
+                    active_textbox_state_capture_ms
+                )
+        else:
+            t0 = time.perf_counter()
+            active_textbox_state = get_active_textbox_state(
+                debug=bool(active_state_cfg.get("debug", False)),
+                excluded_process_names=textbox_context_excluded_process_names,
+            )
+            timings["active_textbox_state_capture_ms"] = (
+                time.perf_counter() - t0
+            ) * 1000.0
     else:
         active_textbox_state = None
+
+    t0 = time.perf_counter()
+    markdown_context = analyze_markdown_context(
+        window_title=(
+            active_textbox_state.window_title
+            if active_textbox_state is not None
+            else None
+        ),
+        process_name=(
+            active_textbox_state.process_name
+            if active_textbox_state is not None
+            else captured.process_name
+            if captured is not None
+            else None
+        ),
+        text=captured.text if captured is not None else None,
+        caret_offset=captured.caret_offset if captured is not None else None,
+        selection_start=captured.selection_start if captured is not None else None,
+        selection_end=captured.selection_end if captured is not None else None,
+    )
+    timings["markdown_context_ms"] = (time.perf_counter() - t0) * 1000.0
 
     t0 = time.perf_counter()
     vision_context = get_recent_vision_context_summary()
@@ -1166,6 +1202,7 @@ def _prepare_polish_request_context(
         lexicon_message=lexicon_message,
         prepared_at=time.time(),
         timing=timings,
+        markdown_context=markdown_context,
     )
 
 
@@ -1179,10 +1216,8 @@ async def prefetch_request_context() -> PolishRequestContext | None:
         active_textbox_state_enabled = is_llm_polish_enabled() and bool(
             active_state_cfg.get("enabled", False)
         )
-        capture_textbox_context = (
-            bool(tc_cfg.get("enabled", False))
-            or _qwen_asr_textbox_enabled()
-            or active_textbox_state_enabled
+        capture_textbox_context = bool(tc_cfg.get("enabled", False)) or (
+            _qwen_asr_textbox_enabled()
         )
         captured_textbox_context = None
         textbox_capture_ms = None
@@ -1205,11 +1240,18 @@ async def prefetch_request_context() -> PolishRequestContext | None:
             )
             textbox_capture_ms = (time.perf_counter() - started) * 1000.0
 
-        active_textbox_state = (
-            active_textbox_state_from_context(captured_textbox_context)
-            if active_textbox_state_enabled
-            else None
-        )
+        active_textbox_state = None
+        active_textbox_state_capture_ms = None
+        if active_textbox_state_enabled:
+            started = time.perf_counter()
+            active_textbox_state = await asyncio.to_thread(
+                get_active_textbox_state,
+                debug=bool(active_state_cfg.get("debug", False)),
+                excluded_process_names=tuple(
+                    _get_excluded_process_names(tc_cfg.get("excluded_process_names"))
+                ),
+            )
+            active_textbox_state_capture_ms = (time.perf_counter() - started) * 1000.0
         return await asyncio.to_thread(
             _prepare_polish_request_context,
             captured_textbox_context=captured_textbox_context,
@@ -1217,6 +1259,7 @@ async def prefetch_request_context() -> PolishRequestContext | None:
             textbox_capture_ms=textbox_capture_ms,
             active_textbox_state=active_textbox_state,
             active_textbox_state_prepared=True,
+            active_textbox_state_capture_ms=active_textbox_state_capture_ms,
         )
     except Exception as exc:
         _LOGGER.warning(
@@ -1242,6 +1285,7 @@ def _format_active_textbox_state_message(
         ("进程名", state.process_name),
         ("窗口标题", state.window_title),
         ("窗口类名", state.window_class_name),
+        ("控件名称", state.control_name),
         ("控件类型", state.control_type),
         ("控件类名", state.control_class_name),
         ("Automation ID", state.automation_id),
@@ -1280,6 +1324,7 @@ def _build_messages(
     session_constraint: str = "",
     learned_preference_message: str | None = None,
     active_textbox_state: ActiveTextBoxState | None = None,
+    markdown_context: MarkdownContext | None = None,
 ) -> list[dict[str, str]]:
     messages: list[dict[str, str]] = []
     if prompt.strip():
@@ -1306,6 +1351,9 @@ def _build_messages(
     active_state_message = _format_active_textbox_state_message(active_textbox_state)
     if active_state_message:
         messages.append({"role": "user", "content": active_state_message})
+    markdown_message = format_markdown_context_message(markdown_context)
+    if markdown_message:
+        messages.append({"role": "user", "content": markdown_message})
     if vision_context:
         messages.append(
             {
@@ -1463,6 +1511,7 @@ async def polish_text(
         context.session_constraint,
         learned_preference_message,
         context.active_textbox_state,
+        context.markdown_context,
     )
     state_cfg = context.cfg.get("active_textbox_state", {})
     state_enabled = bool(state_cfg.get("enabled", False))
