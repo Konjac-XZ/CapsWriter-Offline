@@ -5,15 +5,10 @@ from collections.abc import Iterable
 from functools import lru_cache
 import logging
 import platform
-import time
 import unicodedata
-import uuid
 from dataclasses import dataclass
 from ctypes import wintypes
 from typing import Any, TypeGuard
-
-import clipman
-import keyboard
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,7 +78,6 @@ def get_active_textbox_context(
     *,
     debug: bool = False,
     excluded_process_names: Iterable[str] | None = None,
-    clipboard_fallback_enabled: bool = False,
 ) -> TextBoxContext | None:
     if platform.system() != "Windows":
         _debug_log(debug, "[文本框解析] 非 Windows 平台，跳过文本框读取")
@@ -106,7 +100,7 @@ def get_active_textbox_context(
         _LOGGER.debug("文本框上下文命中进程黑名单，跳过读取 process=%s", process_name)
         return None
 
-    result, hwnd, class_name, is_password = _read_text_via_uia(
+    result, hwnd, class_name = _read_text_via_uia(
         hwnd,
         class_name,
         debug=debug,
@@ -151,41 +145,7 @@ def get_active_textbox_context(
             caret_source=result.caret_source,
         )
 
-    if not is_password and clipboard_fallback_enabled:
-        _LOGGER.debug(
-            "UIA context unavailable fallback=clipboard reason=no_pattern_text"
-        )
-        _debug_log(debug, "[文本框解析] UIA 未获得文本，尝试剪贴板回退")
-        text = _read_text_via_clipboard_copy(debug=debug)
-        if has_meaningful_textbox_text(text):
-            _LOGGER.debug(
-                "Clipboard textbox context captured process=%s pid=%s chars=%d text=%r",
-                process_name or "unknown",
-                process_id or "unknown",
-                len(text),
-                text,
-            )
-            _debug_log(debug, f"[文本框解析] 剪贴板回退成功 len={len(text)}")
-            return TextBoxContext(
-                text=text,
-                source="clipboard",
-                hwnd=hwnd,
-                class_name=class_name,
-                process_id=process_id,
-                process_name=process_name,
-            )
-        _debug_log(debug, "[文本框解析] 剪贴板回退未获得文本")
-    elif is_password:
-        _LOGGER.debug(
-            "UIA context unavailable fallback=blocked reason=password_control"
-        )
-        _debug_log(debug, "[文本框解析] 检测到密码控件，跳过剪贴板回退")
-    else:
-        _LOGGER.debug(
-            "UIA context unavailable fallback=disabled reason=no_pattern_text"
-        )
-        _debug_log(debug, "[文本框解析] 剪贴板回退已禁用")
-
+    _LOGGER.debug("UIA context unavailable reason=no_pattern_text")
     _debug_log(debug, "[文本框解析] 未能读取当前文本框内容")
 
     return None
@@ -292,7 +252,7 @@ def _read_text_via_uia(
     class_name_hint: str | None,
     *,
     debug: bool = False,
-) -> tuple[_UiaTextResult | None, int | None, str | None, bool]:
+) -> tuple[_UiaTextResult | None, int | None, str | None]:
     hwnd = hwnd_hint
     class_name = class_name_hint
     is_password = _is_password_control(hwnd)
@@ -311,7 +271,7 @@ def _read_text_via_uia(
             element = automation.GetFocusedElement()
             if not element:
                 _debug_log(debug, "[文本框解析] GetFocusedElement 返回空")
-                return None, hwnd, class_name, is_password
+                return None, hwnd, class_name
 
             hwnd = _safe_int_property(element, "CurrentNativeWindowHandle") or hwnd
             class_name = (
@@ -331,7 +291,7 @@ def _read_text_via_uia(
             is_password = _is_password_element(element) or _is_password_control(hwnd)
             if is_password:
                 _debug_log(debug, "[文本框解析] 焦点元素被识别为密码控件")
-                return None, hwnd, class_name, True
+                return None, hwnd, class_name
 
             for source, reader in (
                 ("uia_text", _read_text_via_text_pattern),
@@ -348,7 +308,7 @@ def _read_text_via_uia(
                         len(result.text),
                         result.text,
                     )
-                    return result, hwnd, class_name, False
+                    return result, hwnd, class_name
 
             _LOGGER.debug("UIA textbox readers exhausted reason=no_pattern_text")
             _debug_log(debug, "[文本框解析] 所有 UIA 模式均未返回可用文本")
@@ -360,9 +320,9 @@ def _read_text_via_uia(
             f"[文本框解析] UIA 读取异常：{type(exc).__name__}: {exc}",
             style="yellow",
         )
-        return None, hwnd, class_name, is_password
+        return None, hwnd, class_name
 
-    return None, hwnd, class_name, is_password
+    return None, hwnd, class_name
 
 
 def _read_text_via_text_pattern(
@@ -682,60 +642,6 @@ def _normalize_text(value: object) -> str | None:
 
     text = value.replace("\x00", "")
     return text if text else None
-
-
-def _read_text_via_clipboard_copy(*, debug: bool = False) -> str | None:
-    try:
-        clipman.init()
-        original = clipman.get()
-    except Exception as exc:
-        _debug_log(
-            debug,
-            f"[文本框解析] 剪贴板初始化失败：{type(exc).__name__}: {exc}",
-            style="yellow",
-        )
-        return None
-
-    sentinel = f"__capswriter_clipboard_probe__{uuid.uuid4()}__"
-    copied: str | None = None
-    try:
-        clipman.set(sentinel)
-        time.sleep(0.03)
-        keyboard.send("ctrl+a")
-        time.sleep(0.03)
-        keyboard.send("ctrl+c")
-        time.sleep(0.12)
-        current = clipman.get()
-        if isinstance(current, str) and current != sentinel:
-            copied = current
-        elif current == sentinel:
-            _debug_log(debug, "[文本框解析] 剪贴板探测未覆盖哨兵值")
-        else:
-            _debug_log(debug, "[文本框解析] 剪贴板探测返回非字符串或空结果")
-        keyboard.send("right")
-        time.sleep(0.02)
-    except Exception as exc:
-        _debug_log(
-            debug,
-            f"[文本框解析] 剪贴板回退异常：{type(exc).__name__}: {exc}",
-            style="yellow",
-        )
-        copied = None
-    finally:
-        try:
-            clipman.set(original)
-        except Exception as exc:
-            _debug_log(
-                debug,
-                f"[文本框解析] 恢复剪贴板失败：{type(exc).__name__}: {exc}",
-                style="yellow",
-            )
-            pass
-
-    if isinstance(copied, str) and not has_meaningful_textbox_text(copied):
-        _debug_log(debug, "[文本框解析] 剪贴板回退仅获得空白文本")
-
-    return copied
 
 
 def _debug_log(debug: bool, message: str, *, style: str = "dim") -> None:

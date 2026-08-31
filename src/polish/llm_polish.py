@@ -1024,7 +1024,6 @@ def _capture_textbox_context_sync(
     *,
     debug: bool,
     excluded_process_names: tuple[str, ...],
-    clipboard_fallback_enabled: bool,
 ) -> TextBoxContext | None:
     """Use the shared TSF-first registry from synchronous preparation paths."""
     from src.polish.context_providers import (
@@ -1037,7 +1036,6 @@ def _capture_textbox_context_sync(
             ContextCaptureOptions(
                 debug=debug,
                 excluded_process_names=excluded_process_names,
-                clipboard_fallback_enabled=clipboard_fallback_enabled,
             )
         )
     )
@@ -1090,7 +1088,6 @@ def _prepare_polish_request_context(
         default=600,
     )
     textbox_context_debug: bool = bool(tc_cfg.get("debug", False))
-    clipboard_fallback_enabled = bool(tc_cfg.get("clipboard_fallback_enabled", False))
     textbox_context_excluded_process_names = _get_excluded_process_names(
         tc_cfg.get("excluded_process_names")
     )
@@ -1108,7 +1105,6 @@ def _prepare_polish_request_context(
             captured = _capture_textbox_context_sync(
                 debug=textbox_context_debug,
                 excluded_process_names=tuple(textbox_context_excluded_process_names),
-                clipboard_fallback_enabled=clipboard_fallback_enabled,
             )
             timings["textbox_capture_ms"] = (time.perf_counter() - t0) * 1000.0
 
@@ -1204,9 +1200,6 @@ async def prefetch_request_context() -> PolishRequestContext | None:
                         _get_excluded_process_names(
                             tc_cfg.get("excluded_process_names")
                         )
-                    ),
-                    clipboard_fallback_enabled=bool(
-                        tc_cfg.get("clipboard_fallback_enabled", False)
                     ),
                 )
             )

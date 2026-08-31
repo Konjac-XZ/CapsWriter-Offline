@@ -171,7 +171,6 @@ def test_shared_capture_keeps_asr_textbox_separate_from_polish_toggle(monkeypatc
             "textbox_context": {
                 "enabled": False,
                 "max_chars": 100,
-                "clipboard_fallback_enabled": False,
             },
             "history": {"enabled": False},
         },
@@ -192,7 +191,10 @@ def test_shared_capture_keeps_asr_textbox_separate_from_polish_toggle(monkeypatc
 
     assert context.captured_textbox_context is captured
     assert context.textbox_context is None
-    assert capture_options["clipboard_fallback_enabled"] is False
+    assert capture_options == {
+        "debug": False,
+        "excluded_process_names": (),
+    }
     assert context.history == []
     assert context.asr_history == ["ASR 历史"]
 

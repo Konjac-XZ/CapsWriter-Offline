@@ -21,7 +21,6 @@ _PROVIDER_LABELS = {"tsf": "TSF", "uia": "UI Automation"}
 class ContextCaptureOptions:
     debug: bool = False
     excluded_process_names: tuple[str, ...] = ()
-    clipboard_fallback_enabled: bool = False
 
 
 class ContextProvider(Protocol):
@@ -73,16 +72,11 @@ class UiaContextProvider:
         self,
         options: ContextCaptureOptions,
     ) -> TextBoxContext | None:
-        trace(
-            _LOGGER,
-            "UIA context fallback started clipboard_fallback=%s",
-            options.clipboard_fallback_enabled,
-        )
+        trace(_LOGGER, "UIA context fallback started")
         return await asyncio.to_thread(
             get_active_textbox_context,
             debug=options.debug,
             excluded_process_names=options.excluded_process_names,
-            clipboard_fallback_enabled=options.clipboard_fallback_enabled,
         )
 
 

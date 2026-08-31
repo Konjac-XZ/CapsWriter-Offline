@@ -8,7 +8,7 @@ from src.polish.textbox_context import (
 )
 
 
-def _capture_patches(*, clipboard_text: str | None = None):
+def _capture_patches():
     return (
         patch("src.polish.textbox_context.platform.system", return_value="Windows"),
         patch("src.polish.textbox_context._get_focused_hwnd", return_value=123),
@@ -17,49 +17,9 @@ def _capture_patches(*, clipboard_text: str | None = None):
         patch("src.polish.textbox_context._safe_process_name", return_value="app.exe"),
         patch(
             "src.polish.textbox_context._read_text_via_uia",
-            return_value=(None, 123, "Edit", False),
-        ),
-        patch(
-            "src.polish.textbox_context._read_text_via_clipboard_copy",
-            return_value=clipboard_text,
+            return_value=(None, 123, "Edit"),
         ),
     )
-
-
-def test_clipboard_fallback_is_disabled_by_default():
-    patches = _capture_patches(clipboard_text="clipboard text")
-    with (
-        patches[0],
-        patches[1],
-        patches[2],
-        patches[3],
-        patches[4],
-        patches[5],
-        patches[6] as clipboard_copy,
-    ):
-        context = get_active_textbox_context()
-
-    assert context is None
-    clipboard_copy.assert_not_called()
-
-
-def test_clipboard_fallback_can_be_enabled_explicitly():
-    patches = _capture_patches(clipboard_text="clipboard text")
-    with (
-        patches[0],
-        patches[1],
-        patches[2],
-        patches[3],
-        patches[4],
-        patches[5],
-        patches[6] as clipboard_copy,
-    ):
-        context = get_active_textbox_context(clipboard_fallback_enabled=True)
-
-    assert context is not None
-    assert context.text == "clipboard text"
-    assert context.source == "clipboard"
-    clipboard_copy.assert_called_once_with(debug=False)
 
 
 def test_invisible_only_text_is_not_meaningful():
@@ -86,7 +46,6 @@ def test_uia_does_not_return_invisible_only_context():
                 _UiaTextResult(text="\u200b", source="uia_text"),
                 123,
                 "Edit",
-                False,
             ),
         ),
     ):
@@ -115,7 +74,6 @@ def test_uia_capture_log_includes_source_metadata_and_full_text(caplog):
                 ),
                 123,
                 "Scintilla",
-                False,
             ),
         ),
         caplog.at_level(logging.DEBUG, logger="src.polish.textbox_context"),
@@ -129,7 +87,7 @@ def test_uia_capture_log_includes_source_metadata_and_full_text(caplog):
     assert "text='完整 UIA 正文'" in caplog.text
 
 
-def test_uia_failure_log_explains_disabled_clipboard_fallback(caplog):
+def test_uia_failure_log_records_missing_pattern_text(caplog):
     patches = _capture_patches()
     with (
         patches[0],
@@ -142,4 +100,4 @@ def test_uia_failure_log_explains_disabled_clipboard_fallback(caplog):
     ):
         assert get_active_textbox_context() is None
 
-    assert "fallback=disabled reason=no_pattern_text" in caplog.text
+    assert "UIA context unavailable reason=no_pattern_text" in caplog.text

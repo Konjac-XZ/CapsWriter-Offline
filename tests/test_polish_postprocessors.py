@@ -12,8 +12,12 @@ from src.polish import llm_polish
 from src.polish.active_textbox_state import ActiveTextBoxState
 from src.polish.llm_polish import PolishRequestContext
 from src.polish.postprocessors import (
+    DEFAULT_POLISH_POSTPROCESSORS,
     PolishPostprocessContext,
     run_polish_postprocessors,
+)
+from src.polish.postprocessors.duplicate_sentence_end_punctuation import (
+    DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR,
 )
 from src.polish.postprocessors.smart_quotes import SMART_QUOTES_POSTPROCESSOR
 from src.polish.providers.base import PolishCompletionResult
@@ -160,6 +164,109 @@ def test_smart_quotes_is_the_first_configurable_builtin(config, expected):
             processors=(SMART_QUOTES_POSTPROCESSOR,),
         )
         == expected
+    )
+
+
+def test_sentence_end_deduplication_is_the_second_builtin():
+    assert DEFAULT_POLISH_POSTPROCESSORS == (
+        SMART_QUOTES_POSTPROCESSOR,
+        DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR,
+    )
+
+
+@pytest.mark.parametrize("punctuation", ["。", "！", "？", "!", "?", "…", "｡", "．"])
+def test_sentence_end_deduplication_removes_polished_terminal_punctuation(
+    punctuation,
+):
+    context = PolishPostprocessContext(
+        source_text="原文",
+        textbox_context=TextBoxContext(
+            text=f"前文{punctuation}后文",
+            source="tsf",
+            caret_offset=2,
+            selection_start=2,
+            selection_end=2,
+        ),
+        active_textbox_state=None,
+    )
+
+    assert (
+        DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR.process(
+            "润色结果？！", context
+        )
+        == "润色结果"
+    )
+
+
+def test_sentence_end_deduplication_uses_end_of_replaced_selection():
+    context = PolishPostprocessContext(
+        source_text="原文",
+        textbox_context=TextBoxContext(
+            text="前选区。后",
+            source="tsf",
+            caret_offset=1,
+            selection_start=1,
+            selection_end=3,
+        ),
+        active_textbox_state=None,
+    )
+
+    assert (
+        DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR.process("润色结果。", context)
+        == "润色结果"
+    )
+
+
+@pytest.mark.parametrize(
+    "textbox_context",
+    [
+        None,
+        TextBoxContext(text="前文。", source="tsf"),
+        TextBoxContext(text="前文。", source="tsf", caret_offset=-1),
+        TextBoxContext(text="前文。", source="tsf", caret_offset=3),
+        TextBoxContext(text="前文 。", source="tsf", caret_offset=2),
+        TextBoxContext(text="前文，后文", source="tsf", caret_offset=2),
+    ],
+)
+def test_sentence_end_deduplication_preserves_text_without_exact_boundary_match(
+    textbox_context,
+):
+    context = PolishPostprocessContext(
+        source_text="原文",
+        textbox_context=textbox_context,
+        active_textbox_state=None,
+    )
+
+    assert (
+        DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR.process("润色结果。", context)
+        == "润色结果。"
+    )
+
+
+def test_sentence_end_deduplication_can_be_disabled():
+    context = PolishPostprocessContext(
+        source_text="原文",
+        textbox_context=TextBoxContext(
+            text="。后文",
+            source="tsf",
+            caret_offset=0,
+            selection_start=0,
+            selection_end=0,
+        ),
+        active_textbox_state=None,
+    )
+
+    assert not DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR.is_enabled(
+        {"enabled": False}
+    )
+    assert (
+        run_polish_postprocessors(
+            "润色结果。",
+            context,
+            {"duplicate_sentence_end_punctuation": {"enabled": False}},
+            processors=(DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR,),
+        )
+        == "润色结果。"
     )
 
 
