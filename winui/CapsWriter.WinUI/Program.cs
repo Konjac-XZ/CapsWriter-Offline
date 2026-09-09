@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using CapsWriter.Diagnostics;
+using CapsWriter_WinUI.Services;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
@@ -18,6 +19,12 @@ public static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (args is ["--bluetooth-remote-self-test"])
+        {
+            BluetoothRemoteService.RunSelfTest();
+            return;
+        }
+
         ConfigureDiagnostics();
         try
         {

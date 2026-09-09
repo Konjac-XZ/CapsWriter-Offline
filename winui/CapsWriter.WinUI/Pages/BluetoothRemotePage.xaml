@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="CapsWriter_WinUI.Pages.BluetoothRemotePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Loaded="Page_Loaded">
+    <ScrollViewer>
+        <StackPanel Padding="28,20,28,28" Spacing="14">
+            <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="蓝牙遥控" />
+
+            <InfoBar x:Name="StatusBar" IsClosable="True" IsOpen="False" Severity="Error" />
+
+            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <StackPanel Spacing="14">
+                    <ToggleSwitch x:Name="EnabledToggle" Header="启用" OffContent="关闭" OnContent="开启" Toggled="EnabledToggle_Toggled" />
+
+                    <ComboBox x:Name="PlayPauseComboBox" Header="播放/暂停" HorizontalAlignment="Stretch" SelectionChanged="ActionComboBox_SelectionChanged">
+                        <ComboBoxItem Content="F15" Tag="F15" />
+                    </ComboBox>
+
+                    <ComboBox x:Name="NextComboBox" Header="下一首" HorizontalAlignment="Stretch" SelectionChanged="ActionComboBox_SelectionChanged">
+                        <ComboBoxItem Content="Enter" Tag="Enter" />
+                        <ComboBoxItem Content="Enter × 2" Tag="EnterTwice" />
+                        <ComboBoxItem Content="Ctrl + Enter" Tag="CtrlEnter" />
+                    </ComboBox>
+
+                    <ComboBox x:Name="PreviousComboBox" Header="上一首" HorizontalAlignment="Stretch" SelectionChanged="ActionComboBox_SelectionChanged">
+                        <ComboBoxItem Content="Esc" Tag="Escape" />
+                    </ComboBox>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

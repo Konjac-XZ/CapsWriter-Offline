@@ -16,6 +16,7 @@ public sealed class LatestAudioPlayer : IDisposable
 
     public LatestAudioPlayer()
     {
+        _player.CommandManager.IsEnabled = false;
         _player.AudioCategory = MediaPlayerAudioCategory.Media;
         _player.MediaEnded += (_, _) => FinishPlayback();
         _player.MediaFailed += (_, args) =>

@@ -25,6 +25,7 @@ public partial class App : Application
     private readonly FeedbackSoundPlayer _feedbackSoundPlayer = new();
     public PythonServiceClient ServiceClient { get; } = new();
     public LatestAudioPlayer AudioPlayer { get; } = new();
+    public BluetoothRemoteService BluetoothRemote { get; } = new();
 
     /// <summary>
     /// Initializes the singleton application object.  This is the first line of authored code
@@ -48,6 +49,20 @@ public partial class App : Application
         mainWindow.InitializeDesktopServices();
         ServiceClient.StatusOverlayReceived += ServiceClient_StatusOverlayReceived;
         ServiceClient.AudioCueReceived += ServiceClient_AudioCueReceived;
+        if (BluetoothRemote.Enabled)
+        {
+            try
+            {
+                BluetoothRemote.Start();
+            }
+            catch (Exception exception)
+            {
+                ServiceClient.ReportLocalException(
+                    "bluetooth_remote.start_failed",
+                    "启动蓝牙遥控失败",
+                    exception);
+            }
+        }
         bool skipBackend = args.Arguments
             .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Any(argument => string.Equals(argument, "--no-backend", StringComparison.OrdinalIgnoreCase));
@@ -137,6 +152,7 @@ public partial class App : Application
         _statusOverlay?.Dispose();
         _statusOverlay = null;
         _feedbackSoundPlayer.Dispose();
+        BluetoothRemote.Dispose();
         AudioPlayer.Dispose();
         await ServiceClient.DisposeAsync();
     }

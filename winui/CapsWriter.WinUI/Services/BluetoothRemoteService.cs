@@ -1,0 +1,454 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using CapsWriter.Diagnostics;
+using Windows.Media;
+using Windows.Media.Core;
+using Windows.Media.Playback;
+using Windows.Storage;
+
+namespace CapsWriter_WinUI.Services;
+
+public enum BluetoothRemoteAction
+{
+    F15,
+    Enter,
+    EnterTwice,
+    CtrlEnter,
+    Escape,
+}
+
+public sealed class BluetoothRemoteService : IDisposable
+{
+    private const string EnabledSetting = "bluetooth_remote.enabled";
+    private const string PlayPauseSetting = "bluetooth_remote.play_pause_action";
+    private const string NextSetting = "bluetooth_remote.next_action";
+    private const string PreviousSetting = "bluetooth_remote.previous_action";
+
+    private readonly MediaPlayer _player = new() { IsLoopingEnabled = true, IsMuted = true };
+    private readonly SystemMediaTransportControls _controls;
+    private BluetoothRemoteAction _playPauseAction;
+    private BluetoothRemoteAction _nextAction;
+    private BluetoothRemoteAction _previousAction;
+    private bool _disposed;
+
+    public bool Enabled { get; private set; }
+
+    public bool IsActive { get; private set; }
+
+    public string? LastError { get; private set; }
+
+    public BluetoothRemoteService()
+    {
+        Enabled = LoadBoolean(EnabledSetting, true);
+        _playPauseAction = LoadAction(PlayPauseSetting, BluetoothRemoteAction.F15);
+        if (_playPauseAction != BluetoothRemoteAction.F15)
+        {
+            _playPauseAction = BluetoothRemoteAction.F15;
+        }
+
+        _nextAction = LoadAction(NextSetting, BluetoothRemoteAction.Enter);
+        if (_nextAction is not (BluetoothRemoteAction.Enter
+            or BluetoothRemoteAction.EnterTwice
+            or BluetoothRemoteAction.CtrlEnter))
+        {
+            _nextAction = BluetoothRemoteAction.Enter;
+        }
+
+        _previousAction = LoadAction(PreviousSetting, BluetoothRemoteAction.Escape);
+        if (_previousAction != BluetoothRemoteAction.Escape)
+        {
+            _previousAction = BluetoothRemoteAction.Escape;
+        }
+
+        _player.CommandManager.IsEnabled = false;
+        _controls = _player.SystemMediaTransportControls;
+        _controls.IsEnabled = false;
+        _controls.IsPlayEnabled = true;
+        _controls.IsPauseEnabled = true;
+        _controls.IsNextEnabled = true;
+        _controls.IsPreviousEnabled = true;
+        _controls.DisplayUpdater.Type = MediaPlaybackType.Music;
+        _controls.DisplayUpdater.MusicProperties.Title = "CapsWriter Remote";
+        _controls.DisplayUpdater.Update();
+        _controls.ButtonPressed += Controls_ButtonPressed;
+    }
+
+    public BluetoothRemoteAction GetAction(SystemMediaTransportControlsButton button) => button switch
+    {
+        SystemMediaTransportControlsButton.Play or SystemMediaTransportControlsButton.Pause =>
+            _playPauseAction,
+        SystemMediaTransportControlsButton.Next => _nextAction,
+        SystemMediaTransportControlsButton.Previous => _previousAction,
+        _ => throw new ArgumentOutOfRangeException(nameof(button)),
+    };
+
+    public void SetAction(
+        SystemMediaTransportControlsButton button,
+        BluetoothRemoteAction action)
+    {
+        string setting;
+        switch (button)
+        {
+            case SystemMediaTransportControlsButton.Play
+                when action == BluetoothRemoteAction.F15:
+            case SystemMediaTransportControlsButton.Pause
+                when action == BluetoothRemoteAction.F15:
+                _playPauseAction = action;
+                setting = PlayPauseSetting;
+                break;
+            case SystemMediaTransportControlsButton.Next
+                when action is BluetoothRemoteAction.Enter
+                    or BluetoothRemoteAction.EnterTwice
+                    or BluetoothRemoteAction.CtrlEnter:
+                _nextAction = action;
+                setting = NextSetting;
+                break;
+            case SystemMediaTransportControlsButton.Previous
+                when action == BluetoothRemoteAction.Escape:
+                _previousAction = action;
+                setting = PreviousSetting;
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(action));
+        }
+
+        SaveSetting(setting, ActionName(action));
+    }
+
+    public void SetEnabled(bool enabled)
+    {
+        if (enabled)
+        {
+            Start();
+        }
+        else
+        {
+            Stop();
+        }
+
+        Enabled = enabled;
+        SaveSetting(EnabledSetting, enabled);
+    }
+
+    public void Start()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (IsActive)
+        {
+            return;
+        }
+
+        try
+        {
+            string silencePath = Path.Combine(
+                Path.GetTempPath(),
+                "CapsWriter-bluetooth-remote-silence.wav");
+            WriteSilenceWave(silencePath);
+            _player.Source = MediaSource.CreateFromUri(new Uri(silencePath));
+            _controls.PlaybackStatus = MediaPlaybackStatus.Playing;
+            _controls.IsEnabled = true;
+            _player.Play();
+            IsActive = true;
+            LastError = null;
+        }
+        catch (Exception exception)
+        {
+            _controls.IsEnabled = false;
+            _player.Source = null;
+            LastError = exception.Message;
+            throw;
+        }
+    }
+
+    public void Stop()
+    {
+        if (_disposed || !IsActive)
+        {
+            LastError = null;
+            return;
+        }
+
+        _controls.IsEnabled = false;
+        _player.Pause();
+        _player.Source = null;
+        IsActive = false;
+        LastError = null;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        Stop();
+        _disposed = true;
+        _controls.ButtonPressed -= Controls_ButtonPressed;
+        _player.Dispose();
+    }
+
+    public static void RunSelfTest()
+    {
+        if (!IsHandled(SystemMediaTransportControlsButton.Play)
+            || !IsHandled(SystemMediaTransportControlsButton.Pause)
+            || !IsHandled(SystemMediaTransportControlsButton.Next)
+            || !IsHandled(SystemMediaTransportControlsButton.Previous)
+            || IsHandled(SystemMediaTransportControlsButton.Stop)
+            || PlaybackStatusAfter(SystemMediaTransportControlsButton.Play)
+                != MediaPlaybackStatus.Playing
+            || PlaybackStatusAfter(SystemMediaTransportControlsButton.Pause)
+                != MediaPlaybackStatus.Paused
+            || Marshal.SizeOf<Input>() != (IntPtr.Size == 8 ? 40 : 28)
+            || CreateInputs(BluetoothRemoteAction.F15) is not
+                [
+                { Type: 1, Data.Keyboard: { ScanCode: 0x66, Flags: 0x0008 } },
+                { Type: 1, Data.Keyboard: { ScanCode: 0x66, Flags: 0x000A } },
+                ]
+            || CreateInputs(BluetoothRemoteAction.Enter) is not
+                [
+                { Data.Keyboard: { ScanCode: 0x1C, Flags: 0x0008 } },
+                { Data.Keyboard: { ScanCode: 0x1C, Flags: 0x000A } },
+                ]
+            || CreateInputs(BluetoothRemoteAction.EnterTwice) is not
+                [
+                { Data.Keyboard: { ScanCode: 0x1C, Flags: 0x0008 } },
+                { Data.Keyboard: { ScanCode: 0x1C, Flags: 0x000A } },
+                { Data.Keyboard: { ScanCode: 0x1C, Flags: 0x0008 } },
+                { Data.Keyboard: { ScanCode: 0x1C, Flags: 0x000A } },
+                ]
+            || CreateInputs(BluetoothRemoteAction.CtrlEnter) is not
+                [
+                { Data.Keyboard: { ScanCode: 0x1D, Flags: 0x0008 } },
+                { Data.Keyboard: { ScanCode: 0x1C, Flags: 0x0008 } },
+                { Data.Keyboard: { ScanCode: 0x1C, Flags: 0x000A } },
+                { Data.Keyboard: { ScanCode: 0x1D, Flags: 0x000A } },
+                ]
+            || CreateInputs(BluetoothRemoteAction.Escape) is not
+                [
+                { Data.Keyboard: { ScanCode: 0x01, Flags: 0x0008 } },
+                { Data.Keyboard: { ScanCode: 0x01, Flags: 0x000A } },
+                ])
+        {
+            throw new InvalidOperationException("Bluetooth remote mapping is invalid.");
+        }
+    }
+
+    private void Controls_ButtonPressed(
+        SystemMediaTransportControls sender,
+        SystemMediaTransportControlsButtonPressedEventArgs args)
+    {
+        if (!IsActive || !IsHandled(args.Button))
+        {
+            return;
+        }
+
+        BluetoothRemoteAction action = GetAction(args.Button);
+        if (args.Button is SystemMediaTransportControlsButton.Play
+            or SystemMediaTransportControlsButton.Pause)
+        {
+            sender.PlaybackStatus = PlaybackStatusAfter(args.Button);
+        }
+
+        try
+        {
+            SendKeys(CreateInputs(action));
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Trace,
+                "bluetooth_remote.input_sent",
+                "Bluetooth media button mapped to keyboard input",
+                new Dictionary<string, object?>
+                {
+                    ["button"] = args.Button.ToString(),
+                    ["action"] = ActionName(action),
+                });
+        }
+        catch (Exception exception)
+        {
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Error,
+                "bluetooth_remote.input_failed",
+                "Unable to send mapped Bluetooth media button input",
+                new Dictionary<string, object?>
+                {
+                    ["button"] = args.Button.ToString(),
+                    ["action"] = ActionName(action),
+                },
+                exception);
+        }
+    }
+
+    private static bool IsHandled(SystemMediaTransportControlsButton button) =>
+        button is SystemMediaTransportControlsButton.Play
+            or SystemMediaTransportControlsButton.Pause
+            or SystemMediaTransportControlsButton.Next
+            or SystemMediaTransportControlsButton.Previous;
+
+    private static MediaPlaybackStatus PlaybackStatusAfter(
+        SystemMediaTransportControlsButton button) =>
+        button == SystemMediaTransportControlsButton.Play
+            ? MediaPlaybackStatus.Playing
+            : MediaPlaybackStatus.Paused;
+
+    private static void SendKeys(Input[] inputs)
+    {
+        if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>()) != inputs.Length)
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
+
+    private static Input[] CreateInputs(BluetoothRemoteAction action) => action switch
+    {
+        BluetoothRemoteAction.F15 => [Key(0x66, 0x0008), Key(0x66, 0x000A)],
+        BluetoothRemoteAction.Enter => [Key(0x1C, 0x0008), Key(0x1C, 0x000A)],
+        BluetoothRemoteAction.EnterTwice =>
+        [
+            Key(0x1C, 0x0008),
+            Key(0x1C, 0x000A),
+            Key(0x1C, 0x0008),
+            Key(0x1C, 0x000A),
+        ],
+        BluetoothRemoteAction.CtrlEnter =>
+        [
+            Key(0x1D, 0x0008),
+            Key(0x1C, 0x0008),
+            Key(0x1C, 0x000A),
+            Key(0x1D, 0x000A),
+        ],
+        BluetoothRemoteAction.Escape => [Key(0x01, 0x0008), Key(0x01, 0x000A)],
+        _ => throw new ArgumentOutOfRangeException(nameof(action)),
+    };
+
+    private static Input Key(ushort scanCode, uint flags) =>
+        new()
+        {
+            Type = 1,
+            Data = new() { Keyboard = new() { ScanCode = scanCode, Flags = flags } },
+        };
+
+    private static void WriteSilenceWave(string path)
+    {
+        const int sampleRate = 8_000;
+        const int dataLength = sampleRate * 2;
+        using BinaryWriter writer = new(File.Create(path));
+        writer.Write("RIFF"u8);
+        writer.Write(36 + dataLength);
+        writer.Write("WAVEfmt "u8);
+        writer.Write(16);
+        writer.Write((short)1);
+        writer.Write((short)1);
+        writer.Write(sampleRate);
+        writer.Write(sampleRate * 2);
+        writer.Write((short)2);
+        writer.Write((short)16);
+        writer.Write("data"u8);
+        writer.Write(dataLength);
+        writer.Write(new byte[dataLength]);
+    }
+
+    private static bool LoadBoolean(string key, bool fallback)
+    {
+        try
+        {
+            return ApplicationData.Current.LocalSettings.Values[key] is bool value
+                ? value
+                : fallback;
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
+    private static BluetoothRemoteAction LoadAction(
+        string key,
+        BluetoothRemoteAction fallback)
+    {
+        try
+        {
+            return ApplicationData.Current.LocalSettings.Values[key] is string value
+                ? ParseAction(value) ?? fallback
+                : fallback;
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
+    private static BluetoothRemoteAction? ParseAction(string value) => value switch
+    {
+        "f15" => BluetoothRemoteAction.F15,
+        "enter" => BluetoothRemoteAction.Enter,
+        "enter_twice" => BluetoothRemoteAction.EnterTwice,
+        "ctrl_enter" => BluetoothRemoteAction.CtrlEnter,
+        "escape" => BluetoothRemoteAction.Escape,
+        _ => null,
+    };
+
+    private static string ActionName(BluetoothRemoteAction action) => action switch
+    {
+        BluetoothRemoteAction.F15 => "f15",
+        BluetoothRemoteAction.Enter => "enter",
+        BluetoothRemoteAction.EnterTwice => "enter_twice",
+        BluetoothRemoteAction.CtrlEnter => "ctrl_enter",
+        BluetoothRemoteAction.Escape => "escape",
+        _ => throw new ArgumentOutOfRangeException(nameof(action)),
+    };
+
+    private static void SaveSetting(string key, object value)
+    {
+        try
+        {
+            ApplicationData.Current.LocalSettings.Values[key] = value;
+        }
+        catch (Exception exception)
+        {
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Warning,
+                "bluetooth_remote.setting_save_failed",
+                "Unable to persist Bluetooth remote setting",
+                new Dictionary<string, object?> { ["setting"] = key },
+                exception);
+        }
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint inputCount, Input[] inputs, int inputSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input
+    {
+        public uint Type;
+        public InputData Data;
+    }
+
+#pragma warning disable CS0649 // Native INPUT union fields intentionally default to zero.
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputData
+    {
+        [FieldOffset(0)] public KeyboardInput Keyboard;
+        [FieldOffset(0)] public MouseInput Mouse;
+    }
+
+    private struct KeyboardInput
+    {
+        public ushort VirtualKey;
+        public ushort ScanCode;
+        public uint Flags;
+        public uint Time;
+        public nuint ExtraInfo;
+    }
+
+    private struct MouseInput
+    {
+        public int X;
+        public int Y;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public nuint ExtraInfo;
+    }
+#pragma warning restore CS0649
+}
