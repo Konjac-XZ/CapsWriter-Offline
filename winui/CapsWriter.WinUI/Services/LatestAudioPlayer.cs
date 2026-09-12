@@ -38,14 +38,15 @@ public sealed class LatestAudioPlayer : IDisposable
             return false;
         }
 
-        string? path = await client.GetLatestWavPathAsync(cancellationToken);
+        string? path = await client.GetLatestAudioPathAsync(cancellationToken);
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
-            throw new FileNotFoundException("没有可播放的最近录音 WAV");
+            throw new FileNotFoundException("没有可播放的最近录音");
         }
 
         string snapshotPath = Path.Combine(
-            Path.GetTempPath(), $"capswriter-playback-{Guid.NewGuid():N}.wav");
+            Path.GetTempPath(),
+            $"capswriter-playback-{Guid.NewGuid():N}{Path.GetExtension(path)}");
         _playbackSnapshotPath = snapshotPath;
         try
         {

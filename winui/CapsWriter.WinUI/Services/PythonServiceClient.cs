@@ -448,9 +448,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public Task<JsonElement> RetryLatestAsync(CancellationToken cancellationToken = default) =>
         SendCommandAsync("retry_latest", null, cancellationToken);
 
-    public async Task<string?> GetLatestWavPathAsync(CancellationToken cancellationToken = default)
+    public async Task<string?> GetLatestAudioPathAsync(CancellationToken cancellationToken = default)
     {
-        JsonElement result = await SendCommandAsync("get_latest_wav", null, cancellationToken);
+        JsonElement result = await SendCommandAsync("get_latest_audio", null, cancellationToken);
         return result.TryGetProperty("path", out JsonElement path) && path.ValueKind == JsonValueKind.String
             ? path.GetString()
             : null;

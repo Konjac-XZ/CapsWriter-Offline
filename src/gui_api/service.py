@@ -307,12 +307,11 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
 
         asyncio.create_task(retry_latest_audio(), name="native_gui_retry_latest")
         return {"accepted": True}
-    if command == "get_latest_wav":
-        from src.audio.retry_cache import latest_audio_path_for_mime
+    if command in {"get_latest_audio", "get_latest_wav"}:
+        from src.audio.retry_cache import get_latest_audio_path
 
-        path = latest_audio_path_for_mime("audio/wav")
-        available = path.exists() and path.is_file() and path.stat().st_size > 0
-        return {"path": str(path) if available else None}
+        path = get_latest_audio_path()
+        return {"path": str(path) if path is not None else None}
     if command == "abandon_current":
         from src.keyboard.shortcut_handler import abandon_current_task
 

@@ -2,12 +2,23 @@ import json
 import time
 import hashlib
 import logging
+import os
+import re
+import stat
+import threading
+import ctypes
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from src.infra.runtime_logging import log_exception
+from src.infra.runtime_logging import (
+    application_data_directory,
+    log_event,
+    log_exception,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,8 +26,21 @@ TMP_DIR = ROOT / ".tmp"
 RETRY_AUDIO_DIR = TMP_DIR / "retry_audio"
 RETRY_CLAIM_DIR = TMP_DIR / "retry_claims"
 RETRY_REQUEST_PATH = TMP_DIR / "retry_latest_request.json"
-RETRY_METADATA_PATH = RETRY_AUDIO_DIR / "latest.json"
+RECORDINGS_DIR = application_data_directory() / "Recordings"
+RECORDING_MAX_AGE = timedelta(days=7)
+RECORDING_MAX_BYTES = 384 * 1024 * 1024
+RECORDING_LOW_WATER_BYTES = 336 * 1024 * 1024
+RECORDING_RETENTION_MUTEX_NAME = "Local\\CapsWriterOffline.AudioRetention.v1"
 _LOGGER = logging.getLogger("capswriter.audio.retry_cache")
+_retention_fallback_lock = threading.Lock()
+_RECORDING_PATTERN = re.compile(
+    r"^\d{8}T\d{6}\.\d{6}Z_[A-Za-z0-9_-]+\.(mp3|wav)$",
+    re.IGNORECASE,
+)
+_RECORDING_TEMP_PATTERN = re.compile(
+    r"^\.\d{8}T\d{6}\.\d{6}Z_[A-Za-z0-9_-]+\.(mp3|wav)\.\d+\.tmp$",
+    re.IGNORECASE,
+)
 
 
 class RetryRequestReadState(StrEnum):
@@ -68,24 +92,109 @@ def mime_for_path(path: Path) -> str:
 
 
 def latest_audio_path_for_mime(mime: str) -> Path:
+    """Return the legacy fixed cache path used before recording archives."""
     return RETRY_AUDIO_DIR / f"latest{suffix_for_mime(mime)}"
 
 
 def _atomic_write(path: Path, data: bytes) -> Path:
     tmp = path.with_name(f".{path.name}.{time.time_ns()}.tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
     return path
 
 
-def _remove_file(path: Path) -> None:
+def _is_reparse_or_link(path: Path) -> bool:
     try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
+        details = path.lstat()
+    except OSError:
+        return True
+    attributes = getattr(details, "st_file_attributes", 0)
+    return stat.S_ISLNK(details.st_mode) or bool(
+        attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+class _RecordingRetentionMutex(AbstractContextManager[bool]):
+    def __init__(self) -> None:
+        self._handle: int | None = None
+        self._acquired = False
+
+    def __enter__(self) -> bool:
+        if os.name != "nt":
+            self._acquired = _retention_fallback_lock.acquire(blocking=False)
+            return self._acquired
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.CreateMutexW.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_wchar_p,
+            )
+            kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+            handle = kernel32.CreateMutexW(None, False, RECORDING_RETENTION_MUTEX_NAME)
+            if not handle:
+                return False
+            self._handle = int(handle)
+            result = kernel32.WaitForSingleObject(handle, 0)
+            self._acquired = result in (0, 0x80)
+            return self._acquired
+        except Exception:
+            return False
+
+    def __exit__(self, *args: object) -> None:
+        if os.name != "nt":
+            if self._acquired:
+                _retention_fallback_lock.release()
+            return
+        if self._handle is None:
+            return
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.ReleaseMutex.argtypes = (ctypes.c_void_p,)
+            kernel32.ReleaseMutex.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+            kernel32.CloseHandle.restype = ctypes.c_int
+            if self._acquired:
+                kernel32.ReleaseMutex(self._handle)
+            kernel32.CloseHandle(self._handle)
+        except Exception:
+            pass
+
+
+def _recording_files(root: Path) -> list[Path]:
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    return [
+        path
+        for path in entries
+        if _RECORDING_PATTERN.fullmatch(path.name)
+        and not _is_reparse_or_link(path)
+        and path.is_file()
+    ]
 
 
 def get_latest_audio_path() -> Path | None:
+    recordings = []
+    for path in _recording_files(RECORDINGS_DIR):
+        try:
+            if path.stat().st_size > 0:
+                recordings.append(path)
+        except OSError:
+            pass
+    if recordings:
+        return max(recordings, key=lambda path: path.name)
+
+    # Preserve retry/playback across an upgrade until the first new archive exists.
     for suffix in (".mp3", ".wav"):
         path = RETRY_AUDIO_DIR / f"latest{suffix}"
         if path.exists() and path.is_file() and path.stat().st_size > 0:
@@ -97,59 +206,96 @@ def has_retry_audio() -> bool:
     return get_latest_audio_path() is not None
 
 
-def write_retry_cache(
+def cleanup_recording_retention(
+    root: Path = RECORDINGS_DIR,
+    *,
+    now: datetime | None = None,
+    max_age: timedelta = RECORDING_MAX_AGE,
+    max_bytes: int = RECORDING_MAX_BYTES,
+    low_water_bytes: int = RECORDING_LOW_WATER_BYTES,
+) -> bool:
+    """Delete expired/oldest recordings while leaving unknown files untouched."""
+    with _RecordingRetentionMutex() as acquired:
+        if not acquired:
+            return True
+        instant = now or datetime.now(UTC)
+        recordings = _recording_files(root)
+        cutoff = (instant - max_age).timestamp()
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            return True
+        for path in entries:
+            try:
+                if (
+                    _RECORDING_TEMP_PATTERN.fullmatch(path.name)
+                    and not _is_reparse_or_link(path)
+                    and path.is_file()
+                    and path.stat().st_mtime < cutoff
+                ):
+                    path.unlink()
+            except OSError:
+                pass
+        for path in sorted(recordings, key=lambda item: item.stat().st_mtime):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                pass
+
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            return True
+        total = 0
+        for path in entries:
+            if _is_reparse_or_link(path) or not path.is_file():
+                continue
+            try:
+                total += path.stat().st_size
+            except OSError:
+                pass
+        if total <= max_bytes:
+            return True
+
+        recordings = sorted(
+            _recording_files(root), key=lambda item: item.stat().st_mtime
+        )
+        for path in recordings:
+            try:
+                size = path.stat().st_size
+                path.unlink()
+                total -= size
+            except OSError:
+                pass
+            if total <= low_water_bytes:
+                return True
+        return total <= max_bytes
+
+
+def write_recording_archive(
     audio_bytes: bytes,
     mime: str,
-    metadata: dict[str, Any] | None = None,
     *,
-    keep_source_wav: bool = False,
+    task_id: str,
+    recorded_at: float,
 ) -> Path:
-    """Atomically replace the retry payload without doing any transcoding.
-
-    ``keep_source_wav`` is used when ``audio_bytes`` is the already encoded
-    upload payload and a fresh ``latest.wav`` was saved for playback.  The
-    caller is responsible for writing that WAV first.
-    """
-    RETRY_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-
-    target = latest_audio_path_for_mime(mime)
+    """Persist one completed recording and apply the independent budget."""
+    if not audio_bytes:
+        raise ValueError("recording archive cannot be empty")
+    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.fromtimestamp(recorded_at, UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    safe_task_id = re.sub(r"[^A-Za-z0-9_-]+", "_", task_id).strip("_") or "task"
+    target = RECORDINGS_DIR / f"{timestamp}_{safe_task_id}{suffix_for_mime(mime)}"
     target = _atomic_write(target, audio_bytes)
-
-    source_wav_path: Path | None = None
-    if target.suffix.lower() == ".wav":
-        source_wav_path = target
-        # A fresh WAV must not leave an older MP3 as the preferred retry file.
-        _remove_file(latest_audio_path_for_mime("audio/mpeg"))
-    elif keep_source_wav:
-        candidate = latest_audio_path_for_mime("audio/wav")
-        if candidate.exists() and candidate.is_file() and candidate.stat().st_size > 0:
-            source_wav_path = candidate
-    else:
-        # Direct MP3 writes normally have no matching WAV source, so avoid
-        # keeping stale playback audio next to the current retry payload.
-        _remove_file(latest_audio_path_for_mime("audio/wav"))
-
-    metadata_payload: dict[str, Any] = {
-        "audio_path": str(target),
-        "mime": mime_for_path(target),
-        "created_at": time.time(),
-    }
-    if source_wav_path is not None:
-        metadata_payload.update(
-            {
-                "source_wav_path": str(source_wav_path),
-                "source_wav_mime": "audio/wav",
-            }
+    if not cleanup_recording_retention(RECORDINGS_DIR):
+        log_event(
+            _LOGGER,
+            "WARNING",
+            "recording.retention_unsatisfied",
+            "录音保留预算无法安全满足",
+            recordings_directory=str(RECORDINGS_DIR),
         )
-    if metadata:
-        metadata_payload.update(metadata)
-    tmp_meta = RETRY_METADATA_PATH.with_name(
-        f".{RETRY_METADATA_PATH.name}.{time.time_ns()}.tmp"
-    )
-    tmp_meta.write_text(
-        json.dumps(metadata_payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    tmp_meta.replace(RETRY_METADATA_PATH)
     return target
 
 

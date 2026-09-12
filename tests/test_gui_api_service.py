@@ -121,6 +121,18 @@ def test_get_last_request_result_is_loaded_on_demand(monkeypatch):
     assert result == {"text": "最终恢复文本"}
 
 
+def test_get_latest_audio_returns_archive_path(monkeypatch, tmp_path):
+    recording = tmp_path / "recording.mp3"
+    recording.write_bytes(b"audio")
+    monkeypatch.setattr(
+        "src.audio.retry_cache.get_latest_audio_path", lambda: recording
+    )
+
+    result = asyncio.run(service._dispatch_command("get_latest_audio", {}))
+
+    assert result == {"path": str(recording)}
+
+
 def test_last_request_result_prefers_live_text_and_falls_back_to_history(
     monkeypatch,
 ):

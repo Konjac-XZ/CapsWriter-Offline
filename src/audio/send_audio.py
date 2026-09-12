@@ -3,7 +3,6 @@ import io
 import asyncio
 import time
 import uuid
-import wave
 from contextlib import contextmanager
 from typing import Any
 
@@ -26,12 +25,12 @@ from src.audio.finish_file import finish_file
 from src.audio.retry_cache import (
     get_latest_audio_path,
     mime_for_path,
-    write_retry_cache,
+    write_recording_archive,
 )
 from src.audio.write_file import write_file
 from src.infra.config import config as Config
 from src.infra.gui_output import gui_event
-from src.infra.runtime_logging import log_exception
+from src.infra.runtime_logging import log_event, log_exception
 import logging
 from src.pipeline.transcription_state import TranscriptionTaskMachine
 
@@ -192,122 +191,54 @@ def _payload_bytes(payload_buf) -> bytes:
     return bytes(payload_buf)
 
 
-def _encode_retry_wav(audio_concat: np.ndarray) -> bytes:
-    if audio_concat.size == 0:
-        return b""
-    if audio_concat.ndim == 1:
-        audio_concat = audio_concat.reshape(-1, 1)
-
-    channels = int(audio_concat.shape[1]) if audio_concat.ndim == 2 else 1
-    audio_safe = np.nan_to_num(
-        audio_concat, copy=True, nan=0.0, posinf=1.0, neginf=-1.0
-    )
-    pcm = (np.clip(audio_safe, -1.0, 1.0) * (2**15 - 1)).astype(np.int16).tobytes()
-
-    wav_buf = io.BytesIO()
-    with wave.open(wav_buf, "wb") as wav_file:
-        wav_file.setnchannels(channels)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(48000)
-        wav_file.writeframes(pcm)
-    return wav_buf.getvalue()
-
-
-def _cache_recording_for_retry(
+async def _prepare_and_archive_recording(
     *,
     audio_concat: np.ndarray,
     task_id: str,
-    duration: float,
     time_start: float,
-    record_stop: float,
-) -> None:
-    retry_audio = _encode_retry_wav(audio_concat)
-    if not retry_audio:
-        return
-
-    try:
-        write_retry_cache(
-            retry_audio,
-            "audio/wav",
-            {
-                "source_task_id": task_id,
-                "record_duration_s": float(duration),
-                "time_start": time_start,
-                "time_stop": record_stop,
-                "cache_stage": "recording_finished",
-            },
-        )
-    except Exception as exc:
-        log_exception(
+) -> tuple[bytes, str, float, int, int]:
+    """Encode once for both persistence and any completed-file upload."""
+    audio_proc, actual_sr = preprocess_audio(audio_concat)
+    (
+        payload_buf,
+        payload_mime,
+        encode_ms,
+        payload_sr,
+        payload_ch,
+    ) = await make_audio_payload(audio_proc, actual_sr)
+    payload_bytes = _payload_bytes(payload_buf)
+    if audio_concat.size == 0 or not payload_bytes:
+        return payload_bytes, payload_mime, encode_ms, payload_sr, payload_ch
+    if payload_mime != "audio/mpeg":
+        log_event(
             logger,
             "WARNING",
-            "retry_cache.wav_write_failed",
-            "Failed to save retry WAV cache",
-            exc,
+            "recording.mp3_fallback",
+            "MP3 编码不可用，录音已回落为 WAV",
             task_id=task_id,
         )
-
-
-async def _cache_recording_in_worker(
-    *,
-    audio_concat: np.ndarray,
-    task_id: str,
-    duration: float,
-    time_start: float,
-    record_stop: float,
-) -> None:
-    """Encode and persist the playback WAV away from the asyncio event loop."""
-    await asyncio.to_thread(
-        _cache_recording_for_retry,
-        audio_concat=audio_concat,
-        task_id=task_id,
-        duration=duration,
-        time_start=time_start,
-        record_stop=record_stop,
-    )
-
-
-async def _cache_upload_payload_after_wav(
-    *,
-    wav_cache_task: asyncio.Task[None],
-    payload_bytes: bytes,
-    payload_mime: str,
-    task_id: str,
-    duration: float,
-    time_start: float,
-    record_stop: float,
-) -> None:
-    """Reuse the upload encoding as retry payload and keep its playback WAV."""
-    await wav_cache_task
-    if not payload_bytes:
-        return
     try:
         await asyncio.to_thread(
-            write_retry_cache,
+            write_recording_archive,
             payload_bytes,
             payload_mime,
-            {
-                "source_task_id": task_id,
-                "record_duration_s": float(duration),
-                "time_start": time_start,
-                "time_stop": record_stop,
-                "cache_stage": "upload_encoded",
-            },
-            keep_source_wav=True,
+            task_id=task_id,
+            recorded_at=time_start,
         )
     except Exception as exc:
         log_exception(
             logger,
             "WARNING",
-            "retry_cache.upload_write_failed",
-            "Failed to save retry upload cache",
+            "recording.archive_write_failed",
+            "录音持久化失败",
             exc,
             task_id=task_id,
         )
+    return payload_bytes, payload_mime, encode_ms, payload_sr, payload_ch
 
 
-def _consume_background_task_result(task: asyncio.Task[None]) -> None:
-    """Retrieve a detached cache task result after caller cancellation."""
+def _consume_background_task_result(task: asyncio.Task[Any]) -> None:
+    """Retrieve a detached archive task result after caller cancellation."""
     try:
         task.exception()
     except asyncio.CancelledError:
@@ -341,22 +272,18 @@ async def _submit_payload(
 
     if cache_retry_audio and payload_bytes:
         try:
-            write_retry_cache(
+            write_recording_archive(
                 payload_bytes,
                 payload_mime,
-                {
-                    "source_task_id": task_id,
-                    "record_duration_s": float(duration),
-                    "time_start": time_start,
-                    "time_stop": record_stop,
-                },
+                task_id=task_id,
+                recorded_at=time_start,
             )
         except Exception as exc:
             log_exception(
                 logger,
                 "WARNING",
-                "retry_cache.write_failed",
-                "Failed to save retry audio cache",
+                "recording.archive_write_failed",
+                "录音持久化失败",
                 exc,
                 task_id=task_id,
             )
@@ -722,8 +649,7 @@ async def send_audio():
     await machine.begin()
     message_queued = False
     polish_prefetch_task: asyncio.Task | None = None
-    wav_cache_task: asyncio.Task[None] | None = None
-    upload_cache_task: asyncio.Task[None] | None = None
+    archive_task: asyncio.Task[tuple[bytes, str, float, int, int]] | None = None
     try:
         Cosmic.transcribe_busy = True
         Cosmic.active_task_id = task_id
@@ -754,15 +680,13 @@ async def send_audio():
             return
 
         logger.debug("录音已结束 duration_s=%.2f task_id=%s", duration, task_id)
-        wav_cache_task = asyncio.create_task(
-            _cache_recording_in_worker(
+        archive_task = asyncio.create_task(
+            _prepare_and_archive_recording(
                 audio_concat=audio_concat,
                 task_id=task_id,
-                duration=duration,
                 time_start=time_start,
-                record_stop=record_stop,
             ),
-            name=f"retry_wav:{task_id}",
+            name=f"recording_archive:{task_id}",
         )
         polish_prefetch_task = getattr(Cosmic, "active_context_prefetch_task", None)
         polish_warmup_task = getattr(Cosmic, "active_polish_warmup_task", None)
@@ -815,7 +739,7 @@ async def send_audio():
                         Cosmic.active_context_prefetch_task = None
                         Cosmic.active_polish_warmup_task = None
                     message_queued = True
-                    await wav_cache_task
+                    await archive_task
                     return
                 # A retryable/non-terminal streaming failure is intentionally
                 # held inside orchestration while the file fallback runs.
@@ -832,29 +756,13 @@ async def send_audio():
             raise RuntimeError("录音任务没有绑定转录模型")
         await machine.begin_fallback()
         with use_resolved_model(resolved_model):
-            # Preprocess audio and build the upload for the task-bound model.
-            audio_proc, actual_sr = preprocess_audio(audio_concat)
             (
-                payload_buf,
+                payload_bytes,
                 payload_mime,
                 encode_ms,
                 payload_sr,
                 payload_ch,
-            ) = await make_audio_payload(audio_proc, actual_sr)
-
-        payload_bytes = _payload_bytes(payload_buf)
-        upload_cache_task = asyncio.create_task(
-            _cache_upload_payload_after_wav(
-                wav_cache_task=wav_cache_task,
-                payload_bytes=payload_bytes,
-                payload_mime=payload_mime,
-                task_id=task_id,
-                duration=duration,
-                time_start=time_start,
-                record_stop=record_stop,
-            ),
-            name=f"retry_upload:{task_id}",
-        )
+            ) = await archive_task
 
         message_queued = await _submit_payload(
             payload_buf=io.BytesIO(payload_bytes),
@@ -903,21 +811,20 @@ async def send_audio():
             )
             message_queued = True
     finally:
-        pending_cache_task = upload_cache_task or wav_cache_task
-        if pending_cache_task is not None:
+        if archive_task is not None:
             try:
-                await asyncio.shield(pending_cache_task)
+                await asyncio.shield(archive_task)
             except asyncio.CancelledError:
                 # ``to_thread`` work cannot be stopped once started.  Let its
                 # atomic write finish and always retrieve its result so a
                 # cancelled send cannot leak an unobserved task exception.
-                pending_cache_task.add_done_callback(_consume_background_task_result)
+                archive_task.add_done_callback(_consume_background_task_result)
             except Exception as exc:
                 log_exception(
                     logger,
                     "WARNING",
-                    "retry_cache.background_write_failed",
-                    "Retry cache background write failed",
+                    "recording.archive_background_failed",
+                    "录音后台持久化失败",
                     exc,
                     task_id=task_id,
                 )

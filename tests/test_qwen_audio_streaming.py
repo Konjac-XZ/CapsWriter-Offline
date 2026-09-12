@@ -562,7 +562,7 @@ def test_empty_streaming_result_continues_to_http_upload(monkeypatch):
 
     monkeypatch.setattr(send_audio_module, "_gather_audio_once", fake_gather)
     monkeypatch.setattr(
-        send_audio_module, "_cache_recording_for_retry", lambda **_kwargs: None
+        send_audio_module, "write_recording_archive", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(
         send_audio_module,

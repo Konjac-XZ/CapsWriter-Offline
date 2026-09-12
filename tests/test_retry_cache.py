@@ -1,6 +1,9 @@
 import tempfile
 import threading
 import unittest
+import io
+import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 import asyncio
@@ -63,125 +66,148 @@ class RetryCacheTest(unittest.TestCase):
             self.assertEqual(result.state, retry_cache.RetryClaimState.ERROR)
             self.assertIsNotNone(result.event_id)
 
-    def test_cache_recording_for_retry_replaces_previous_audio(self) -> None:
+    def test_recordings_are_retained_and_latest_is_selected(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            retry_dir = Path(temp_dir) / "retry_audio"
-            metadata_path = retry_dir / "latest.json"
-            old_audio = b"old audio"
-            audio = np.array([[0.0], [0.25], [-0.25], [0.5]], dtype=np.float32)
-
+            recordings_dir = Path(temp_dir) / "Recordings"
+            legacy_dir = Path(temp_dir) / "legacy"
             with (
-                mock.patch.object(retry_cache, "RETRY_AUDIO_DIR", retry_dir),
-                mock.patch.object(retry_cache, "RETRY_METADATA_PATH", metadata_path),
+                mock.patch.object(retry_cache, "RECORDINGS_DIR", recordings_dir),
+                mock.patch.object(retry_cache, "RETRY_AUDIO_DIR", legacy_dir),
             ):
-                retry_cache.write_retry_cache(
-                    old_audio, "audio/mpeg", {"source_task_id": "c1"}
+                first = retry_cache.write_recording_archive(
+                    b"first", "audio/mpeg", task_id="c1", recorded_at=10.0
                 )
-                self.assertEqual(
-                    retry_cache.get_latest_audio_path(), retry_dir / "latest.mp3"
-                )
-
-                send_audio._cache_recording_for_retry(
-                    audio_concat=audio,
-                    task_id="c2",
-                    duration=1.0,
-                    time_start=10.0,
-                    record_stop=11.0,
+                second = retry_cache.write_recording_archive(
+                    b"second", "audio/mpeg", task_id="c2", recorded_at=11.0
                 )
 
-                latest_path = retry_cache.get_latest_audio_path()
-                self.assertEqual(latest_path, retry_dir / "latest.wav")
-                assert latest_path is not None
-                self.assertNotEqual(latest_path.read_bytes(), old_audio)
-                self.assertFalse((retry_dir / "latest.mp3").exists())
-                self.assertIn(
-                    '"source_task_id": "c2"', metadata_path.read_text(encoding="utf-8")
-                )
+                self.assertTrue(first.exists())
+                self.assertTrue(second.exists())
+                self.assertNotEqual(first, second)
+                self.assertEqual(retry_cache.get_latest_audio_path(), second)
+                self.assertEqual(second.read_bytes(), b"second")
+                self.assertEqual(len(list(recordings_dir.glob("*.mp3"))), 2)
 
-    def test_wav_retry_cache_does_not_transcode(self) -> None:
+    def test_latest_audio_falls_back_to_legacy_cache(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            retry_dir = Path(temp_dir) / "retry_audio"
-            metadata_path = retry_dir / "latest.json"
-            audio = b"wav audio"
-
+            recordings_dir = Path(temp_dir) / "Recordings"
+            legacy_dir = Path(temp_dir) / "legacy"
+            legacy_dir.mkdir()
+            legacy = legacy_dir / "latest.mp3"
+            legacy.write_bytes(b"legacy")
             with (
-                mock.patch.object(retry_cache, "RETRY_AUDIO_DIR", retry_dir),
-                mock.patch.object(retry_cache, "RETRY_METADATA_PATH", metadata_path),
+                mock.patch.object(retry_cache, "RECORDINGS_DIR", recordings_dir),
+                mock.patch.object(retry_cache, "RETRY_AUDIO_DIR", legacy_dir),
             ):
-                target = retry_cache.write_retry_cache(
-                    audio, "audio/wav", {"source_task_id": "c3"}
-                )
+                self.assertEqual(retry_cache.get_latest_audio_path(), legacy)
 
-                self.assertEqual(target, retry_dir / "latest.wav")
-                self.assertEqual(
-                    retry_cache.get_latest_audio_path(), retry_dir / "latest.wav"
-                )
-                self.assertEqual((retry_dir / "latest.wav").read_bytes(), audio)
-                self.assertFalse((retry_dir / "latest.mp3").exists())
-                metadata_text = metadata_path.read_text(encoding="utf-8")
-                self.assertIn('"mime": "audio/wav"', metadata_text)
-                self.assertIn('"source_wav_path"', metadata_text)
+    def test_retention_expires_then_removes_oldest_to_low_water(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            expired = root / "20260101T000000.000000Z_expired.mp3"
+            oldest = root / "20260109T000000.000000Z_oldest.mp3"
+            newest = root / "20260110T000000.000000Z_newest.mp3"
+            for path in (expired, oldest, newest):
+                path.write_bytes(b"1234")
+            for path, timestamp in (
+                (expired, datetime(2026, 1, 1, tzinfo=UTC).timestamp()),
+                (oldest, datetime(2026, 1, 9, tzinfo=UTC).timestamp()),
+                (newest, datetime(2026, 1, 10, tzinfo=UTC).timestamp()),
+            ):
+                os.utime(path, (timestamp, timestamp))
 
-    def test_upload_payload_becomes_retry_audio_and_keeps_playback_wav(self) -> None:
-        async def run_case() -> None:
-            audio = np.array([[0.0], [0.25], [-0.25]], dtype=np.float32)
-            wav_task = asyncio.create_task(
-                send_audio._cache_recording_in_worker(
-                    audio_concat=audio,
-                    task_id="c4",
-                    duration=0.1,
-                    time_start=10.0,
-                    record_stop=10.1,
+            self.assertTrue(
+                retry_cache.cleanup_recording_retention(
+                    root,
+                    now=datetime(2026, 1, 10, tzinfo=UTC),
+                    max_age=timedelta(days=7),
+                    max_bytes=6,
+                    low_water_bytes=4,
                 )
             )
-            await send_audio._cache_upload_payload_after_wav(
-                wav_cache_task=wav_task,
-                payload_bytes=b"already encoded mp3",
-                payload_mime="audio/mpeg",
-                task_id="c4",
-                duration=0.1,
-                time_start=10.0,
-                record_stop=10.1,
+            self.assertFalse(expired.exists())
+            self.assertFalse(oldest.exists())
+            self.assertTrue(newest.exists())
+
+    def test_retention_preserves_unknown_files_and_reports_unsatisfied(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            recording = root / "20260110T000000.000000Z_task.mp3"
+            unknown = root / "notes.txt"
+            recording.write_bytes(b"1234")
+            unknown.write_bytes(b"x" * 20)
+
+            self.assertFalse(
+                retry_cache.cleanup_recording_retention(
+                    root,
+                    now=datetime(2026, 1, 10, tzinfo=UTC),
+                    max_age=timedelta(days=7),
+                    max_bytes=10,
+                    low_water_bytes=8,
+                )
+            )
+            self.assertFalse(recording.exists())
+            self.assertTrue(unknown.exists())
+
+    def test_retention_removes_only_expired_atomic_temp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            stale = root / ".20260101T000000.000000Z_task.mp3.1.tmp"
+            fresh = root / ".20260110T000000.000000Z_task.mp3.2.tmp"
+            stale.write_bytes(b"stale")
+            fresh.write_bytes(b"fresh")
+            old = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+            current = datetime(2026, 1, 10, tzinfo=UTC).timestamp()
+            os.utime(stale, (old, old))
+            os.utime(fresh, (current, current))
+
+            self.assertTrue(
+                retry_cache.cleanup_recording_retention(
+                    root,
+                    now=datetime(2026, 1, 10, tzinfo=UTC),
+                    max_age=timedelta(days=7),
+                )
+            )
+            self.assertFalse(stale.exists())
+            self.assertTrue(fresh.exists())
+
+    def test_recording_archive_falls_back_to_single_wav(self) -> None:
+        async def fake_payload(*_args):
+            return io.BytesIO(b"wav"), "audio/wav", 0.0, 48000, 1
+
+        with (
+            mock.patch.object(send_audio, "make_audio_payload", fake_payload),
+            mock.patch.object(send_audio, "write_recording_archive") as write,
+            mock.patch.object(send_audio, "log_event") as log,
+        ):
+            result = asyncio.run(
+                send_audio._prepare_and_archive_recording(
+                    audio_concat=np.ones((1, 1), dtype=np.float32),
+                    task_id="fallback",
+                    time_start=1.0,
+                )
             )
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            retry_dir = Path(temp_dir) / "retry_audio"
-            metadata_path = retry_dir / "latest.json"
-            with (
-                mock.patch.object(retry_cache, "RETRY_AUDIO_DIR", retry_dir),
-                mock.patch.object(retry_cache, "RETRY_METADATA_PATH", metadata_path),
-                mock.patch.object(
-                    send_audio, "write_retry_cache", retry_cache.write_retry_cache
-                ),
-            ):
-                asyncio.run(run_case())
-                self.assertEqual(
-                    (retry_dir / "latest.mp3").read_bytes(), b"already encoded mp3"
-                )
-                self.assertGreater((retry_dir / "latest.wav").stat().st_size, 44)
-                self.assertEqual(
-                    retry_cache.get_latest_audio_path(), retry_dir / "latest.mp3"
-                )
-                metadata_text = metadata_path.read_text(encoding="utf-8")
-                self.assertIn('"cache_stage": "upload_encoded"', metadata_text)
-                self.assertIn('"source_wav_path"', metadata_text)
+        self.assertEqual(result[:2], (b"wav", "audio/wav"))
+        write.assert_called_once_with(
+            b"wav", "audio/wav", task_id="fallback", recorded_at=1.0
+        )
+        self.assertEqual(log.call_args.args[2], "recording.mp3_fallback")
 
-    def test_recording_cache_worker_does_not_block_event_loop(self) -> None:
+    def test_recording_archive_write_does_not_block_event_loop(self) -> None:
         started = threading.Event()
         release = threading.Event()
 
-        def slow_cache(**_kwargs) -> None:
+        def slow_archive(*_args, **_kwargs) -> None:
             started.set()
             release.wait(timeout=1.0)
 
         async def run_case() -> None:
             task = asyncio.create_task(
-                send_audio._cache_recording_in_worker(
+                send_audio._prepare_and_archive_recording(
                     audio_concat=np.zeros((1, 1), dtype=np.float32),
                     task_id="worker",
-                    duration=0.0,
                     time_start=0.0,
-                    record_stop=0.0,
                 )
             )
             for _ in range(100):
@@ -195,8 +221,14 @@ class RetryCacheTest(unittest.TestCase):
             release.set()
             await task
 
-        with mock.patch.object(
-            send_audio, "_cache_recording_for_retry", side_effect=slow_cache
+        async def fake_payload(*_args):
+            return io.BytesIO(b"mp3"), "audio/mpeg", 0.0, 16000, 1
+
+        with (
+            mock.patch.object(send_audio, "make_audio_payload", fake_payload),
+            mock.patch.object(
+                send_audio, "write_recording_archive", side_effect=slow_archive
+            ),
         ):
             asyncio.run(run_case())
 

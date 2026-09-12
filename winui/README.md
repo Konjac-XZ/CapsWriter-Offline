@@ -121,7 +121,7 @@ The following still require an interactive Windows session and real devices:
 - multi-monitor overlay placement at mixed DPI values;
 - microphone level animation and state transitions during a paid-provider
   request;
-- playback against an actual `.tmp/retry_audio/latest.wav`;
+- playback against an actual recording in `%LOCALAPPDATA%/CapsWriter-Offline/Recordings`;
 - packaged installation/update behavior outside the repository checkout.
 
 The WinUI shell is the repository's only desktop GUI. `core_client.py` remains
