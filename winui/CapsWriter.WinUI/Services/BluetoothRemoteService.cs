@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using CapsWriter.Diagnostics;
+using Microsoft.UI.Dispatching;
 using Windows.Media;
 using Windows.Media.Core;
 using Windows.Media.Playback;
@@ -24,8 +25,11 @@ public sealed class BluetoothRemoteService : IDisposable
     private const string NextSetting = "bluetooth_remote.next_action";
     private const string PreviousSetting = "bluetooth_remote.previous_action";
 
-    private readonly MediaPlayer _player = new() { IsLoopingEnabled = true, IsMuted = true };
-    private readonly SystemMediaTransportControls _controls;
+    private readonly DispatcherQueue _dispatcherQueue;
+    private readonly WasapiKeepAlive _keepAlive = new();
+    private MediaPlayer? _player;
+    private SystemMediaTransportControls? _controls;
+    private string? _activeDeviceId;
     private BluetoothRemoteAction _playPauseAction;
     private BluetoothRemoteAction _nextAction;
     private BluetoothRemoteAction _previousAction;
@@ -39,6 +43,7 @@ public sealed class BluetoothRemoteService : IDisposable
 
     public BluetoothRemoteService()
     {
+        _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
         Enabled = LoadBoolean(EnabledSetting, true);
         _playPauseAction = LoadAction(PlayPauseSetting, BluetoothRemoteAction.F15);
         if (_playPauseAction != BluetoothRemoteAction.F15)
@@ -60,17 +65,7 @@ public sealed class BluetoothRemoteService : IDisposable
             _previousAction = BluetoothRemoteAction.Escape;
         }
 
-        _player.CommandManager.IsEnabled = false;
-        _controls = _player.SystemMediaTransportControls;
-        _controls.IsEnabled = false;
-        _controls.IsPlayEnabled = true;
-        _controls.IsPauseEnabled = true;
-        _controls.IsNextEnabled = true;
-        _controls.IsPreviousEnabled = true;
-        _controls.DisplayUpdater.Type = MediaPlaybackType.Music;
-        _controls.DisplayUpdater.MusicProperties.Title = "CapsWriter Remote";
-        _controls.DisplayUpdater.Update();
-        _controls.ButtonPressed += Controls_ButtonPressed;
+        _keepAlive.StateChanged += KeepAlive_StateChanged;
     }
 
     public BluetoothRemoteAction GetAction(SystemMediaTransportControlsButton button) => button switch
@@ -144,17 +139,14 @@ public sealed class BluetoothRemoteService : IDisposable
                 Path.GetTempPath(),
                 "CapsWriter-bluetooth-remote-silence.wav");
             WriteSilenceWave(silencePath);
-            _player.Source = MediaSource.CreateFromUri(new Uri(silencePath));
-            _controls.PlaybackStatus = MediaPlaybackStatus.Playing;
-            _controls.IsEnabled = true;
-            _player.Play();
             IsActive = true;
+            _keepAlive.Start();
             LastError = null;
         }
         catch (Exception exception)
         {
-            _controls.IsEnabled = false;
-            _player.Source = null;
+            IsActive = false;
+            DisposePlayer();
             LastError = exception.Message;
             throw;
         }
@@ -168,10 +160,9 @@ public sealed class BluetoothRemoteService : IDisposable
             return;
         }
 
-        _controls.IsEnabled = false;
-        _player.Pause();
-        _player.Source = null;
         IsActive = false;
+        _keepAlive.Stop();
+        DisposePlayer();
         LastError = null;
     }
 
@@ -184,8 +175,8 @@ public sealed class BluetoothRemoteService : IDisposable
 
         Stop();
         _disposed = true;
-        _controls.ButtonPressed -= Controls_ButtonPressed;
-        _player.Dispose();
+        _keepAlive.StateChanged -= KeepAlive_StateChanged;
+        _keepAlive.Dispose();
     }
 
     public static void RunSelfTest()
@@ -199,6 +190,13 @@ public sealed class BluetoothRemoteService : IDisposable
                 != MediaPlaybackStatus.Playing
             || PlaybackStatusAfter(SystemMediaTransportControlsButton.Pause)
                 != MediaPlaybackStatus.Paused
+            || !WasapiKeepAlive.ShouldKeepAlive(false, 1.0f)
+            || !WasapiKeepAlive.ShouldKeepAlive(false, 0.001f)
+            || WasapiKeepAlive.ShouldKeepAlive(false, 0.0f)
+            || WasapiKeepAlive.ShouldKeepAlive(false, -1.0f)
+            || WasapiKeepAlive.ShouldKeepAlive(false, float.NaN)
+            || WasapiKeepAlive.ShouldKeepAlive(false, 1.001f)
+            || WasapiKeepAlive.ShouldKeepAlive(true, 1.0f)
             || Marshal.SizeOf<Input>() != (IntPtr.Size == 8 ? 40 : 28)
             || CreateInputs(BluetoothRemoteAction.F15) is not
                 [
@@ -232,6 +230,138 @@ public sealed class BluetoothRemoteService : IDisposable
         {
             throw new InvalidOperationException("Bluetooth remote mapping is invalid.");
         }
+    }
+
+    private void KeepAlive_StateChanged(WasapiKeepAliveState state)
+    {
+        _dispatcherQueue.TryEnqueue(() => ApplyKeepAliveState(state));
+    }
+
+    private void ApplyKeepAliveState(WasapiKeepAliveState state)
+    {
+        if (_disposed || !IsActive)
+        {
+            return;
+        }
+
+        if (state.ErrorCode is int errorCode)
+        {
+            string message = $"WASAPI keep-alive unavailable (0x{errorCode:X8})";
+            if (!string.Equals(LastError, message, StringComparison.Ordinal))
+            {
+                WinUiDiagnostics.Log(
+                    DiagnosticLevel.Warning,
+                    "bluetooth_remote.keep_alive_failed",
+                    "Unable to keep the default output active",
+                    new Dictionary<string, object?> { ["error_code"] = $"0x{errorCode:X8}" });
+            }
+            LastError = message;
+            DisposePlayer();
+            return;
+        }
+
+        LastError = null;
+        if (!state.Eligible || state.DeviceId is null)
+        {
+            DisposePlayer();
+            return;
+        }
+
+        if (_player is not null
+            && string.Equals(_activeDeviceId, state.DeviceId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        DisposePlayer();
+        try
+        {
+            CreatePlayer(state.DeviceId);
+        }
+        catch (Exception exception)
+        {
+            LastError = exception.Message;
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Warning,
+                "bluetooth_remote.media_session_failed",
+                "Unable to create the Bluetooth media session",
+                exception: exception);
+            _ = RetryMediaSessionAsync();
+        }
+    }
+
+    private async Task RetryMediaSessionAsync()
+    {
+        await Task.Delay(1_000);
+        if (!_disposed && IsActive && _player is null)
+        {
+            _keepAlive.RequestRefresh();
+        }
+    }
+
+    private void CreatePlayer(string deviceId)
+    {
+        MediaPlayer player = new() { IsLoopingEnabled = true, IsMuted = true };
+        try
+        {
+            player.CommandManager.IsEnabled = false;
+            SystemMediaTransportControls controls = player.SystemMediaTransportControls;
+            controls.IsEnabled = true;
+            controls.IsPlayEnabled = true;
+            controls.IsPauseEnabled = true;
+            controls.IsNextEnabled = true;
+            controls.IsPreviousEnabled = true;
+            controls.DisplayUpdater.Type = MediaPlaybackType.Music;
+            controls.DisplayUpdater.MusicProperties.Title = "CapsWriter Remote";
+            controls.DisplayUpdater.Update();
+            controls.ButtonPressed += Controls_ButtonPressed;
+            string silencePath = Path.Combine(
+                Path.GetTempPath(),
+                "CapsWriter-bluetooth-remote-silence.wav");
+            player.Source = MediaSource.CreateFromUri(new Uri(silencePath));
+            controls.PlaybackStatus = MediaPlaybackStatus.Playing;
+            player.Play();
+            _player = player;
+            _controls = controls;
+            _activeDeviceId = deviceId;
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Debug,
+                "bluetooth_remote.keep_alive_started",
+                "Keeping the default output active",
+                new Dictionary<string, object?> { ["device_id"] = deviceId });
+        }
+        catch
+        {
+            player.Dispose();
+            throw;
+        }
+    }
+
+    private void DisposePlayer()
+    {
+        if (_player is null)
+        {
+            _activeDeviceId = null;
+            return;
+        }
+
+        string? deviceId = _activeDeviceId;
+        if (_controls is not null)
+        {
+            _controls.IsEnabled = false;
+            _controls.ButtonPressed -= Controls_ButtonPressed;
+        }
+        _player.Pause();
+        _player.Source = null;
+        _player.Dispose();
+        _player = null;
+        _controls = null;
+        _activeDeviceId = null;
+        WinUiDiagnostics.Log(
+            DiagnosticLevel.Debug,
+            "bluetooth_remote.keep_alive_released",
+            "Released the default output keep-alive",
+            new Dictionary<string, object?> { ["device_id"] = deviceId });
     }
 
     private void Controls_ButtonPressed(
