@@ -4,7 +4,10 @@
 #include <cstddef>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
+
+#include "tracking_tail_policy.h"
 
 namespace caps_writer::tsf {
 
@@ -18,6 +21,103 @@ struct ScintillaDocumentChange {
     std::size_t old_end = 0;
     std::size_t new_end = 0;
 };
+
+enum class ScintillaTailRecoveryKind {
+    None,
+    Punctuation,
+    Substantive,
+};
+
+constexpr std::size_t kMaximumScintillaTailRecoveryUnits = 16;
+
+struct ScintillaTailRecoveryState {
+    ScintillaTailRecoveryKind kind = ScintillaTailRecoveryKind::None;
+    std::size_t captured_units = 0;
+    bool terminal_seen = false;
+
+    constexpr bool active() const noexcept {
+        return kind != ScintillaTailRecoveryKind::None;
+    }
+
+    constexpr void Reset() noexcept {
+        kind = ScintillaTailRecoveryKind::None;
+        captured_units = 0;
+        terminal_seen = false;
+    }
+};
+
+struct ScintillaTailRecoverySelection {
+    std::size_t accepted_units = 0;
+    bool close = false;
+    bool reject = false;
+    bool terminal_seen = false;
+};
+
+inline ScintillaTailRecoveryKind ClassifyScintillaTailDeletion(
+    std::wstring_view deleted) noexcept {
+    if (deleted.empty()) {
+        return ScintillaTailRecoveryKind::None;
+    }
+    return std::all_of(
+               deleted.begin(), deleted.end(), IsTrackingTailPunctuation)
+        ? ScintillaTailRecoveryKind::Punctuation
+        : ScintillaTailRecoveryKind::Substantive;
+}
+
+constexpr bool IsScintillaTailRecoveryCaretAtEnd(
+    std::size_t current,
+    std::size_t anchor,
+    std::size_t tracked_end) noexcept {
+    return current == anchor && current == tracked_end;
+}
+
+// Select the prefix of a boundary insertion that still belongs to a tracked
+// sentence-tail replacement. wchar_t is UTF-16 on Windows, so the returned
+// unit count can be used both for the safety limit and for slicing the input.
+inline ScintillaTailRecoverySelection SelectScintillaTailRecoveryInsertion(
+    const ScintillaTailRecoveryState& state,
+    std::wstring_view inserted) noexcept {
+    ScintillaTailRecoverySelection selection{};
+    selection.terminal_seen = state.terminal_seen;
+    if (!state.active() || inserted.empty()) {
+        selection.close = inserted.empty();
+        return selection;
+    }
+
+    std::size_t accepted = 0;
+    for (; accepted < inserted.size(); ++accepted) {
+        const wchar_t value = inserted[accepted];
+        if (value == L'\r' || value == L'\n') {
+            selection.close = true;
+            break;
+        }
+        if (selection.terminal_seen) {
+            if (!IsTrackingClosingPunctuation(value)) {
+                selection.close = true;
+                break;
+            }
+            continue;
+        }
+        if (state.kind == ScintillaTailRecoveryKind::Punctuation &&
+            !IsTrackingSentencePunctuation(value)) {
+            selection.close = true;
+            break;
+        }
+        if (IsTrackingSentencePunctuation(value)) {
+            selection.terminal_seen = true;
+        }
+    }
+
+    if (state.captured_units + accepted >
+        kMaximumScintillaTailRecoveryUnits) {
+        selection.reject = true;
+        selection.close = true;
+        selection.accepted_units = 0;
+        return selection;
+    }
+    selection.accepted_units = accepted;
+    return selection;
+}
 
 inline std::optional<ScintillaDocumentChange> FindScintillaDocumentChange(
     std::string_view previous,
@@ -74,8 +174,17 @@ inline ScintillaByteRange RebaseScintillaTrackedRange(
     ScintillaByteRange tracked,
     const ScintillaDocumentChange& change,
     std::size_t current_size) noexcept {
-    tracked.start = std::min(tracked.start, current_size);
-    tracked.end = std::min(std::max(tracked.start, tracked.end), current_size);
+    // The tracked anchors and change.old_* are both expressed in coordinates
+    // from the previous snapshot. Do not clamp the old anchors to the new
+    // document size before applying delta: a deletion would otherwise shorten
+    // an EOF-bound range once here and a second time in shifted().
+    tracked.end = std::max(tracked.start, tracked.end);
+    const auto clamp = [current_size](ScintillaByteRange range) noexcept {
+        range.start = std::min(range.start, current_size);
+        range.end = std::min(
+            std::max(range.start, range.end), current_size);
+        return range;
+    };
 
     const std::ptrdiff_t delta =
         static_cast<std::ptrdiff_t>(change.new_end - change.old_start) -
@@ -95,15 +204,15 @@ inline ScintillaByteRange RebaseScintillaTrackedRange(
         } else if (change.old_start < tracked.end) {
             tracked.end = shifted(tracked.end);
         }
-        return tracked;
+        return clamp(tracked);
     }
     if (change.old_end <= tracked.start) {
         tracked.start = shifted(tracked.start);
         tracked.end = shifted(tracked.end);
-        return tracked;
+        return clamp(tracked);
     }
     if (change.old_start >= tracked.end) {
-        return tracked;
+        return clamp(tracked);
     }
 
     const std::size_t rebased_start = change.old_start <= tracked.start
@@ -112,10 +221,10 @@ inline ScintillaByteRange RebaseScintillaTrackedRange(
     const std::size_t rebased_end = change.old_end >= tracked.end
         ? change.new_end
         : shifted(tracked.end);
-    return {
+    return clamp({
         std::min(rebased_start, current_size),
         std::min(std::max(rebased_start, rebased_end), current_size),
-    };
+    });
 }
 
 // The post-commit caret is the primary positional evidence. Searching only a

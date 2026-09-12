@@ -98,11 +98,16 @@ LRESULT CALLBACK MockScintillaWindowProc(
 
 int main() {
     using caps_writer::tsf::BuildScintillaContextPayload;
+    using caps_writer::tsf::ClassifyScintillaTailDeletion;
     using caps_writer::tsf::EncodeContextSnapshot;
     using caps_writer::tsf::FindScintillaDocumentChange;
     using caps_writer::tsf::LocateScintillaCommittedText;
     using caps_writer::tsf::RebaseScintillaTrackedRange;
     using caps_writer::tsf::ScintillaByteRange;
+    using caps_writer::tsf::ScintillaTailRecoveryKind;
+    using caps_writer::tsf::ScintillaTailRecoveryState;
+    using caps_writer::tsf::IsScintillaTailRecoveryCaretAtEnd;
+    using caps_writer::tsf::SelectScintillaTailRecoveryInsertion;
 
     const std::string repeated = "same--same--same";
     const auto located = LocateScintillaCommittedText(repeated, "same", 10, 32);
@@ -143,6 +148,15 @@ int main() {
     Check(deleted.start == 3 && deleted.end == 3,
           "real document deletion must produce an empty target");
 
+    const auto terminal_deletion = FindScintillaDocumentChange(
+        "prefix-sentence!", "prefix-sentence");
+    Check(terminal_deletion.has_value(),
+          "terminal deletion change was not detected");
+    auto terminal_range = RebaseScintillaTrackedRange(
+        ScintillaByteRange{7, 16}, *terminal_deletion, 15);
+    Check(terminal_range.start == 7 && terminal_range.end == 15,
+          "terminal deletion must first contract the inward range");
+
     const std::string old_utf8 =
         std::string("prefix-") + "\xE4\xB8\x80" + "-suffix";
     const std::string new_utf8 =
@@ -158,6 +172,85 @@ int main() {
         ScintillaByteRange{7, 10}, *utf8_replacement, new_utf8.size());
     Check(utf8_rebased.start == 7 && utf8_rebased.end == 10,
           "UTF-8 replacement must preserve the complete tracked character");
+
+    const std::string flow_sentence =
+        std::string("\xE7\x94\xB1\xE4\xBA\x8E\xE7\xAF\x87\xE5\xB9\x85") +
+        " Prompt Flow A " +
+        "\xE5\xBD\x93\xE4\xB8\xAD\xE6\x8F\x90\xE4\xBE\x9B\xE3\x80\x82";
+    std::string flow_removed = flow_sentence;
+    const std::size_t flow_start = flow_removed.find("Flow");
+    Check(flow_start != std::string::npos,
+          "Flow fixture was not constructed");
+    flow_removed.erase(flow_start, 4);
+    const auto internal_eof_deletion = FindScintillaDocumentChange(
+        flow_sentence, flow_removed, true);
+    Check(internal_eof_deletion.has_value(),
+          "internal EOF-range deletion was not detected");
+    const auto eof_rebased = RebaseScintillaTrackedRange(
+        ScintillaByteRange{0, flow_sentence.size()},
+        *internal_eof_deletion,
+        flow_removed.size());
+    Check(eof_rebased.start == 0 && eof_rebased.end == flow_removed.size(),
+          "an internal deletion must shrink an EOF range exactly once");
+    std::wstring eof_observed;
+    Check(caps_writer::tsf::DecodeScintillaBytes(
+              std::string_view(flow_removed).substr(
+                  eof_rebased.start, eof_rebased.end - eof_rebased.start),
+              CP_UTF8,
+              &eof_observed),
+          "the rebased EOF range must end on a valid UTF-8 boundary");
+    Check(eof_observed.ends_with(L"\u5F53\u4E2D\u63D0\u4F9B\u3002"),
+          "the UTF-8 suffix after an internal deletion was truncated");
+
+    ScintillaTailRecoveryState punctuation{
+        ScintillaTailRecoveryKind::Punctuation};
+    Check(ClassifyScintillaTailDeletion(L"\u3002\u201d") ==
+              ScintillaTailRecoveryKind::Punctuation,
+          "terminal punctuation deletion must open a punctuation slot");
+    Check(ClassifyScintillaTailDeletion(L"tail\u3002") ==
+              ScintillaTailRecoveryKind::Substantive,
+          "deleting real tail text must open a substantive slot");
+    Check(IsScintillaTailRecoveryCaretAtEnd(15, 15, 15),
+          "a collapsed caret at the right anchor must continue recovery");
+    Check(!IsScintillaTailRecoveryCaretAtEnd(14, 15, 15),
+          "a selection must close tail recovery");
+    const auto recovered_punctuation = SelectScintillaTailRecoveryInsertion(
+        punctuation, L"\uff01\u201dnext");
+    Check(recovered_punctuation.accepted_units == 2 &&
+              recovered_punctuation.close &&
+              recovered_punctuation.terminal_seen,
+          "punctuation recovery must stop before the next sentence");
+    terminal_range.end += recovered_punctuation.accepted_units * 3;
+    Check(terminal_range.end == 21,
+          "UTF-8 terminal and closing punctuation must extend by their bytes");
+    const auto rejected_plain = SelectScintillaTailRecoveryInsertion(
+        punctuation, L"plain");
+    Check(rejected_plain.accepted_units == 0 && rejected_plain.close,
+          "punctuation recovery must not absorb ordinary following text");
+
+    ScintillaTailRecoveryState substantive{
+        ScintillaTailRecoveryKind::Substantive};
+    const auto recovered_text = SelectScintillaTailRecoveryInsertion(
+        substantive, L"replacement");
+    Check(recovered_text.accepted_units == 11 && !recovered_text.close,
+          "substantive tail replacement must remain open while typing");
+    substantive.captured_units = 11;
+    const auto recovered_terminal = SelectScintillaTailRecoveryInsertion(
+        substantive, L"\u3002\u201dnext");
+    Check(recovered_terminal.accepted_units == 2 &&
+              recovered_terminal.close &&
+              recovered_terminal.terminal_seen,
+          "substantive recovery must include terminal closers only");
+    substantive.captured_units = 16;
+    const auto overflow = SelectScintillaTailRecoveryInsertion(
+        substantive, L"x");
+    Check(overflow.reject && overflow.accepted_units == 0,
+          "the seventeenth UTF-16 unit must reject tail recovery");
+    substantive.captured_units = 15;
+    const auto surrogate_overflow = SelectScintillaTailRecoveryInsertion(
+        substantive, L"\U0001F600");
+    Check(surrogate_overflow.reject,
+          "a surrogate pair must count as two UTF-16 units");
 
     caps_writer::tsf::ScintillaDocumentSnapshot snapshot;
     snapshot.code_page = CP_UTF8;

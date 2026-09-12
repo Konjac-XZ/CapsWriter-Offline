@@ -2711,7 +2711,26 @@ private:
                        range.start - candidate.byte_offset,
                        range.end - range.start) == tracked_bytes;
         };
-        if (snapshot_contains(snapshot, scintilla_tracking_.tracked_range)) {
+        const bool document_window_changed =
+            snapshot.bytes != scintilla_tracking_.document_bytes ||
+            snapshot.document_length != scintilla_tracking_.document_length;
+        const bool recovery_caret_at_end =
+            caps_writer::tsf::IsScintillaTailRecoveryCaretAtEnd(
+                snapshot.current_position,
+                snapshot.anchor_position,
+                scintilla_tracking_.tracked_range.end);
+        if (scintilla_tracking_.tail_recovery.active() &&
+            !recovery_caret_at_end) {
+            scintilla_tracking_.tail_recovery.Reset();
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"scintilla_tail_recovery closed reason=caret_left_boundary");
+        }
+        if (snapshot_contains(snapshot, scintilla_tracking_.tracked_range) &&
+            (!scintilla_tracking_.tail_recovery.active() ||
+             !document_window_changed)) {
             scintilla_tracking_.document_bytes = std::move(snapshot.bytes);
             scintilla_tracking_.window_offset = snapshot.byte_offset;
             scintilla_tracking_.document_length = snapshot.document_length;
@@ -2721,7 +2740,8 @@ private:
         const std::ptrdiff_t document_delta =
             static_cast<std::ptrdiff_t>(current_document_length) -
             static_cast<std::ptrdiff_t>(scintilla_tracking_.document_length);
-        if (document_delta != 0) {
+        if (document_delta != 0 &&
+            !scintilla_tracking_.tail_recovery.active()) {
             const auto shift_position = [document_delta](
                 std::size_t position) -> std::optional<std::size_t> {
                 const std::ptrdiff_t shifted =
@@ -2792,10 +2812,92 @@ private:
             snapshot.byte_offset + change->old_end,
             snapshot.byte_offset + change->new_end,
         };
-        const auto rebased = caps_writer::tsf::RebaseScintillaTrackedRange(
-            scintilla_tracking_.tracked_range,
+        const auto previous_range = scintilla_tracking_.tracked_range;
+        auto rebased = caps_writer::tsf::RebaseScintillaTrackedRange(
+            previous_range,
             absolute_change,
             snapshot.document_length);
+        const bool boundary_insertion =
+            absolute_change.old_start == absolute_change.old_end &&
+            absolute_change.old_start == previous_range.end;
+        const bool caret_follows_change =
+            caps_writer::tsf::IsScintillaTailRecoveryCaretAtEnd(
+                snapshot.current_position,
+                snapshot.anchor_position,
+                absolute_change.new_end);
+        std::wstring inserted_text;
+        std::string inserted_bytes;
+        if (absolute_change.new_end >= absolute_change.old_start &&
+            absolute_change.old_start >= snapshot.byte_offset &&
+            absolute_change.new_end - snapshot.byte_offset <=
+                snapshot.bytes.size()) {
+            inserted_bytes = std::string(
+                std::string_view(snapshot.bytes).substr(
+                    absolute_change.old_start - snapshot.byte_offset,
+                    absolute_change.new_end - absolute_change.old_start));
+            if (!caps_writer::tsf::DecodeScintillaBytes(
+                    inserted_bytes,
+                    snapshot.code_page,
+                    &inserted_text)) {
+                StopScintillaTracking(
+                    Status::NoContext,
+                    L"scintilla_tracking_stopped tail_insert_decode_failed");
+                return;
+            }
+        }
+        bool close_tail_recovery = false;
+        if (scintilla_tracking_.tail_recovery.active() &&
+            boundary_insertion) {
+            if (!caret_follows_change) {
+                scintilla_tracking_.tail_recovery.Reset();
+            } else {
+                const auto selection =
+                    caps_writer::tsf::SelectScintillaTailRecoveryInsertion(
+                        scintilla_tracking_.tail_recovery,
+                        inserted_text);
+                if (selection.reject) {
+                    StopScintillaTracking(
+                        Status::InactiveSession,
+                        L"scintilla_tracking_stopped tail_recovery_limit");
+                    return;
+                }
+                std::string accepted_bytes;
+                if (!caps_writer::tsf::EncodeScintillaText(
+                        inserted_text.substr(0, selection.accepted_units),
+                        snapshot.code_page,
+                        &accepted_bytes) ||
+                    !inserted_bytes.starts_with(accepted_bytes)) {
+                    StopScintillaTracking(
+                        Status::NoContext,
+                        L"scintilla_tracking_stopped tail_recovery_encode_failed");
+                    return;
+                }
+                rebased.end = previous_range.end + accepted_bytes.size();
+                scintilla_tracking_.tail_recovery.captured_units +=
+                    selection.accepted_units;
+                scintilla_tracking_.tail_recovery.terminal_seen =
+                    selection.terminal_seen;
+                close_tail_recovery = selection.close;
+                SendTrackingDiagnostic(
+                    tracked_session_,
+                    tracked_revision_,
+                    Status::Applied,
+                    L"scintilla_tail_recovery absorbed_units=" +
+                        std::to_wstring(selection.accepted_units) +
+                        L" total_units=" + std::to_wstring(
+                            scintilla_tracking_.tail_recovery.captured_units) +
+                        (selection.terminal_seen
+                             ? L" terminal_seen=true"
+                             : L" terminal_seen=false"));
+            }
+        } else if (scintilla_tracking_.tail_recovery.active()) {
+            scintilla_tracking_.tail_recovery.Reset();
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"scintilla_tail_recovery closed reason=non_boundary_edit");
+        }
         if (rebased.end - rebased.start > kScintillaMaximumTrackedBytes) {
             StopScintillaTracking(
                 Status::InactiveSession,
@@ -2848,12 +2950,65 @@ private:
         }
 
         const std::size_t old_chars = tracked_text_.size();
+        const bool trailing_replacement =
+            absolute_change.old_start < previous_range.end &&
+            absolute_change.old_end == previous_range.end &&
+            caret_follows_change;
+        if (trailing_replacement &&
+            !scintilla_tracking_.tail_recovery.active()) {
+            const std::size_t deleted_start =
+                absolute_change.old_start - scintilla_tracking_.window_offset;
+            const std::size_t deleted_end =
+                absolute_change.old_end - scintilla_tracking_.window_offset;
+            std::wstring deleted_text;
+            if (deleted_end <= scintilla_tracking_.document_bytes.size() &&
+                caps_writer::tsf::DecodeScintillaBytes(
+                    std::string_view(scintilla_tracking_.document_bytes).substr(
+                        deleted_start, deleted_end - deleted_start),
+                    scintilla_tracking_.code_page,
+                    &deleted_text) &&
+                !deleted_text.empty()) {
+                const auto recovery_kind =
+                    caps_writer::tsf::ClassifyScintillaTailDeletion(
+                        deleted_text);
+                const bool inserted_has_terminal = std::any_of(
+                    inserted_text.begin(),
+                    inserted_text.end(),
+                    caps_writer::tsf::IsTrackingSentencePunctuation);
+                const bool inserted_crosses_line =
+                    inserted_text.find_first_of(L"\r\n") != std::wstring::npos;
+                if (!inserted_has_terminal && !inserted_crosses_line) {
+                    scintilla_tracking_.tail_recovery.kind = recovery_kind;
+                    SendTrackingDiagnostic(
+                        tracked_session_,
+                        tracked_revision_,
+                        Status::Applied,
+                        recovery_kind ==
+                                caps_writer::tsf::ScintillaTailRecoveryKind::Punctuation
+                            ? L"scintilla_tail_recovery opened kind=punctuation"
+                            : L"scintilla_tail_recovery opened kind=substantive");
+                }
+            }
+        }
+        const bool tracked_text_changed = observed != tracked_text_;
         scintilla_tracking_.document_bytes = std::move(rebased_snapshot.bytes);
         scintilla_tracking_.document_length =
             rebased_snapshot.document_length;
         scintilla_tracking_.window_offset = rebased_snapshot.byte_offset;
         scintilla_tracking_.tracked_range = rebased;
         tracked_text_ = std::move(observed);
+        if (close_tail_recovery) {
+            scintilla_tracking_.tail_recovery.Reset();
+        }
+        if (!tracked_text_changed) {
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"scintilla_tracking_unchanged_after_boundary_edit chars=" +
+                    std::to_wstring(tracked_text_.size()));
+            return;
+        }
         ++tracked_revision_;
         SendScintillaTrackingSnapshot(payload, false);
         SendTrackingDiagnostic(
@@ -3694,6 +3849,7 @@ private:
         std::size_t document_length = 0;
         std::size_t window_offset = 0;
         caps_writer::tsf::ScintillaByteRange tracked_range{};
+        caps_writer::tsf::ScintillaTailRecoveryState tail_recovery{};
         unsigned int initialization_attempts = 0;
         unsigned int read_failures = 0;
     } scintilla_tracking_;
