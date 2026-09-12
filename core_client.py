@@ -70,7 +70,7 @@ from src.audio.retry_cache import (
 )
 from src.audio.send_audio import retry_latest_audio
 from src.audio.level_publisher import publish_overlay_levels
-from src.audio.stream import stream_close, stream_open
+from src.audio.stream import stream_close, watch_default_input
 from src.polish.llm_polish import clear_finalized_history
 from src.personalization.reflection import run_reflection_worker
 from src.polish.vision_context import (
@@ -360,11 +360,10 @@ async def main_mic():
             exc,
         )
 
-    # 打开音频流
-    Cosmic.stream = stream_open()
+    # Keep the backend alive when no input is connected; the worker recovers it.
+    supervisor.start_restartable("default_input", watch_default_input)
 
-    # Ctrl-C 关闭音频流，触发自动重启
-    signal.signal(signal.SIGINT, stream_close)
+    signal.signal(signal.SIGINT, lambda *_args: graceful_shutdown.set())
 
     # 绑定按键
     bond_shortcut()

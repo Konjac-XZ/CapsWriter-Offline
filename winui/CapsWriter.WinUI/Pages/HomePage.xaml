@@ -133,6 +133,7 @@
                     Grid.Row="1"
                     Padding="8,0,8,10"
                     IsItemClickEnabled="False"
+                    ItemContainerTransitions="{x:Null}"
                     ItemsSource="{x:Bind LogEntries, Mode=OneWay}"
                     SelectionMode="None">
                     <ListView.ItemContainerStyle>
@@ -196,7 +197,8 @@
 
         <Grid Grid.Row="2" ColumnSpacing="8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -204,15 +206,23 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <ComboBox
+                x:Name="InputDeviceComboBox"
+                HorizontalAlignment="Stretch"
+                Header="输入设备"
+                DisplayMemberPath="Name"
+                PlaceholderText="选择输入设备"
+                SelectionChanged="InputDeviceComboBox_SelectionChanged" />
+            <ComboBox
                 x:Name="ModelComboBox"
-                MinWidth="340"
+                Grid.Column="1"
+                HorizontalAlignment="Stretch"
                 Header="转录模型"
                 ItemTemplateSelector="{StaticResource ModelComboBoxTemplateSelector}"
                 PlaceholderText="选择转录模型"
                 SelectionChanged="ModelComboBox_SelectionChanged" />
             <ToggleSwitch
                 x:Name="RealtimeToggle"
-                Grid.Column="1"
+                Grid.Column="2"
                 VerticalAlignment="Bottom"
                 Header="流式音频"
                 IsEnabled="False"
@@ -221,7 +231,7 @@
                 Toggled="RealtimeToggle_Toggled" />
             <Button
                 x:Name="RetryLatestButton"
-                Grid.Column="3"
+                Grid.Column="4"
                 VerticalAlignment="Bottom"
                 Click="RetryLatest_Click"
                 Style="{StaticResource CompactIconButtonStyle}"
@@ -233,7 +243,7 @@
             </Button>
             <Button
                 x:Name="PlaybackButton"
-                Grid.Column="4"
+                Grid.Column="5"
                 VerticalAlignment="Bottom"
                 Click="Playback_Click"
                 Style="{StaticResource CompactIconButtonStyle}"
@@ -246,7 +256,7 @@
             </Button>
             <Button
                 x:Name="CopyLatestResultButton"
-                Grid.Column="5"
+                Grid.Column="6"
                 VerticalAlignment="Bottom"
                 AutomationProperties.Name="复制最后结果"
                 Click="CopyLatestResult_Click"

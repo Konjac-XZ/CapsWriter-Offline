@@ -16,7 +16,7 @@ class Cosmic:
     audio_files = {}
     stream: Union[None, sd.InputStream] = None
     transcribe_subtitles = False
-    usb_warning_shown = False
+    builtin_microphone_warning_shown = False
     first_audio_seen = False
     vision_context: dict[str, Any] = {}
     vision_context_task: Task[None] | None = None

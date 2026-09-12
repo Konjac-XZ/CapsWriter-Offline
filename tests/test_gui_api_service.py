@@ -53,6 +53,11 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     monkeypatch.setattr(service, "read_session_constraint", lambda: "保持简短")
     monkeypatch.setattr(
         service,
+        "get_input_device_snapshot",
+        lambda: [{"id": "", "name": "跟随默认", "selected": True}],
+    )
+    monkeypatch.setattr(
+        service,
         "get_reflection_status_snapshot",
         lambda: {"enabled": True, "phase": "idle"},
     )
@@ -77,6 +82,7 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     assert models[0]["input_mode"] == "live_audio"
     assert snapshot["daily_input_count"] == 1234
     assert snapshot["session_constraint"] == "保持简短"
+    assert cast(list[dict[str, Any]], snapshot["input_devices"])[0]["selected"] is True
     assert "api_key" not in repr(snapshot).casefold()
 
 
@@ -94,6 +100,17 @@ def test_set_session_constraint_returns_persisted_value(monkeypatch):
     )
 
     assert result == {"session_constraint": "只输出一句"}
+
+
+def test_set_input_device_returns_immediate_snapshot(monkeypatch):
+    devices = [{"id": "mic", "name": "USB Mic", "selected": True}]
+    monkeypatch.setattr(service, "set_input_device", lambda device_id: devices)
+
+    result = asyncio.run(
+        service._dispatch_command("set_input_device", {"device_id": "mic"})
+    )
+
+    assert result == {"input_devices": devices, "apply_mode": "immediate"}
 
 
 def test_get_last_request_result_is_loaded_on_demand(monkeypatch):

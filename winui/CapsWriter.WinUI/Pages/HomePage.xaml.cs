@@ -21,14 +21,17 @@ public sealed partial class HomePage : Page
     private bool _constraintDirty;
     private string? _lastSnapshotConstraint;
     private string? _requestedModelKey;
+    private string? _requestedInputDeviceId;
 
     public ObservableCollection<LogEntry> LogEntries { get; } = [];
     public ObservableCollection<ModelState> ModelOptions { get; } = [];
+    public ObservableCollection<InputDeviceState> InputDeviceOptions { get; } = [];
 
     public HomePage()
     {
         InitializeComponent();
         ModelComboBox.ItemsSource = ModelOptions;
+        InputDeviceComboBox.ItemsSource = InputDeviceOptions;
         _client = ((App)Application.Current).ServiceClient;
         _audioPlayer = ((App)Application.Current).AudioPlayer;
         _constraintTimer = DispatcherQueue.CreateTimer();
@@ -122,12 +125,19 @@ public sealed partial class HomePage : Page
                 && !snapshot.Service.Transcribing;
 
             SyncModelOptions(snapshot.Models);
+            SyncInputDeviceOptions(snapshot.InputDevices);
             string? activeModelKey = snapshot.ActiveModel?.Key;
             if (_requestedModelKey == activeModelKey)
             {
                 _requestedModelKey = null;
             }
             SelectModel(_requestedModelKey ?? activeModelKey);
+            string? selectedInputId = snapshot.InputDevices.FirstOrDefault(item => item.Selected)?.Id;
+            if (_requestedInputDeviceId == selectedInputId)
+            {
+                _requestedInputDeviceId = null;
+            }
+            SelectInputDevice(_requestedInputDeviceId ?? selectedInputId);
             ModelState? active = snapshot.ActiveModel;
             ApplyRealtimeToggleState(active);
             SetDailyInputCount(snapshot.DailyInputCount);
@@ -238,6 +248,30 @@ public sealed partial class HomePage : Page
         ModelComboBox.SelectedItem = ModelOptions.FirstOrDefault(model => model.Key == key);
     }
 
+    private void SyncInputDeviceOptions(IReadOnlyList<InputDeviceState> devices)
+    {
+        if (InputDeviceOptions.Count == devices.Count
+            && InputDeviceOptions.Select(item => (item.Id, item.Name))
+                .SequenceEqual(devices.Select(item => (item.Id, item.Name))))
+        {
+            return;
+        }
+        InputDeviceOptions.Clear();
+        foreach (InputDeviceState device in devices)
+        {
+            InputDeviceOptions.Add(device);
+        }
+    }
+
+    private void SelectInputDevice(string? id)
+    {
+        if ((InputDeviceComboBox.SelectedItem as InputDeviceState)?.Id == id)
+        {
+            return;
+        }
+        InputDeviceComboBox.SelectedItem = InputDeviceOptions.FirstOrDefault(item => item.Id == id);
+    }
+
     private void ApplyRealtimeToggleState(ModelState? model)
     {
         bool supportsRealtime = model?.InputModes.Contains("live_audio") == true;
@@ -304,6 +338,41 @@ public sealed partial class HomePage : Page
             _client.ReportLocalException(
                 "configuration.model_switch_failed",
                 "切换模型失败",
+                exception);
+        }
+    }
+
+    private async void InputDeviceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_applyingSnapshot || InputDeviceComboBox.SelectedItem is not InputDeviceState device)
+        {
+            return;
+        }
+        string? selectedId = _client.LastSnapshot?.InputDevices.FirstOrDefault(item => item.Selected)?.Id;
+        if (selectedId == device.Id)
+        {
+            return;
+        }
+        _requestedInputDeviceId = device.Id;
+        try
+        {
+            await _client.SetInputDeviceAsync(device.Id);
+        }
+        catch (Exception exception)
+        {
+            _requestedInputDeviceId = null;
+            _applyingSnapshot = true;
+            try
+            {
+                SelectInputDevice(selectedId);
+            }
+            finally
+            {
+                _applyingSnapshot = false;
+            }
+            _client.ReportLocalException(
+                "configuration.input_device_switch_failed",
+                "切换输入设备失败",
                 exception);
         }
     }

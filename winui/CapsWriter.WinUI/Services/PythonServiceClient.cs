@@ -291,6 +291,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             new { provider_id = model.ProviderId, model_id = model.ModelId },
             cancellationToken);
 
+    public Task<JsonElement> SetInputDeviceAsync(string deviceId, CancellationToken cancellationToken = default) =>
+        SendCommandAsync("set_input_device", new { device_id = deviceId }, cancellationToken);
+
     public async Task<ConfigurationState> GetConfigurationAsync(CancellationToken cancellationToken = default)
     {
         JsonElement result = await SendCommandAsync("get_configuration", null, cancellationToken);

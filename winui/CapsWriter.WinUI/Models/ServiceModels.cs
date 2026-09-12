@@ -21,6 +21,9 @@ public sealed class ServiceSnapshot
     [JsonPropertyName("models")]
     public List<ModelState> Models { get; init; } = [];
 
+    [JsonPropertyName("input_devices")]
+    public List<InputDeviceState> InputDevices { get; init; } = [];
+
     [JsonPropertyName("daily_input_count")]
     public int DailyInputCount { get; init; }
 
@@ -32,6 +35,18 @@ public sealed class ServiceSnapshot
 
     [JsonPropertyName("tsf")]
     public TsfState Tsf { get; init; } = new();
+}
+
+public sealed class InputDeviceState
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("selected")]
+    public bool Selected { get; set; }
 }
 
 public sealed class ServiceState

@@ -1,0 +1,47 @@
+"""Windows endpoint notifications; callbacks only wake the audio worker."""
+
+from collections.abc import Callable
+
+from pycaw.callbacks import MMNotificationClient
+from pycaw.pycaw import AudioUtilities
+
+
+ACTIVE_DEVICE_STATE = 1
+
+
+class DefaultInputNotifications(MMNotificationClient):
+    def __init__(self, wake: Callable[[], object]) -> None:
+        super().__init__()
+        self._wake = wake
+
+    def on_default_device_changed(
+        self, flow, flow_id, role, role_id, default_device_id
+    ):
+        if flow_id == 1 and role_id == 0:
+            self._wake()
+
+    def on_device_added(self, added_device_id):
+        self._wake()
+
+    def on_device_removed(self, removed_device_id):
+        self._wake()
+
+    def on_device_state_changed(self, device_id, new_state, new_state_id):
+        self._wake()
+
+
+def get_default_input(enumerator) -> tuple[str, str]:
+    endpoint = enumerator.GetDefaultAudioEndpoint(1, 0)
+    device = AudioUtilities.CreateDevice(endpoint)
+    return endpoint.GetId(), device.FriendlyName or ""
+
+
+def list_input_devices(enumerator) -> list[tuple[str, str]]:
+    endpoints = enumerator.EnumAudioEndpoints(1, ACTIVE_DEVICE_STATE)
+    return [
+        (
+            endpoint.GetId(),
+            AudioUtilities.CreateDevice(endpoint).FriendlyName or endpoint.GetId(),
+        )
+        for endpoint in (endpoints.Item(index) for index in range(endpoints.GetCount()))
+    ]

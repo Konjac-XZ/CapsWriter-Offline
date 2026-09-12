@@ -1,223 +1,341 @@
-import sys
+import asyncio
 import logging
 import threading
 import time
-from contextlib import contextmanager
 from typing import Any, cast
 
+import comtypes
 import numpy as np
 import sounddevice as sd
+from pycaw.pycaw import AudioUtilities
 
+from src.audio.default_input import (
+    DefaultInputNotifications,
+    get_default_input,
+    list_input_devices,
+)
 from src.audio.level_publisher import update_latest_level
 from src.infra.async_submission import submit_coroutine_threadsafe
-from src.infra.cosmic import Cosmic
 from src.infra.config import config as Config
+from src.infra.cosmic import Cosmic
+from src.infra.state_db import get_app_state, set_app_state
 
-_DEBUG_SLOW_MS = 250.0
-_debug_stream_ops = 0
 _LOGGER = logging.getLogger("capswriter.audio.stream")
-
-
-def _debug_enabled(force: bool = False) -> bool:
-    return force
-
-
-def _debug_log(message: str, *, force: bool = False) -> None:
-    if not _debug_enabled(force):
-        return
-    _LOGGER.debug("[timing][stream] %s", message)
-
-
-@contextmanager
-def _timed_step(name: str):
-    start = time.perf_counter()
-    try:
-        yield
-    finally:
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        _debug_log(
-            f"{name} {elapsed_ms:.1f}ms",
-            force=elapsed_ms >= _DEBUG_SLOW_MS,
-        )
+# ponytail: one input stream, one lock; split ownership only for multi-input capture.
+_lock = threading.RLock()
+_wake = threading.Event()
+_shutdown = threading.Event()
+_endpoint_id: str | None = None
+_device_name = ""
+_input_devices: list[tuple[str, str]] = []
+_preferred_endpoint_id: str | None = None
+_stream_token: object | None = None
+_running: bool = False
+_last_callback_warning = 0.0
+INPUT_DEVICE_STATE_KEY = "audio.input_device_id"
 
 
 def record_callback(
     indata: np.ndarray, frames: int, time_info, status: sd.CallbackFlags
 ) -> None:
-    if not Cosmic.on:
-        return
-    if Cosmic.loop is None:
+    global _last_callback_warning
+    if not Cosmic.on or Cosmic.loop is None:
         return
     now = time.time()
+    if status and now - _last_callback_warning >= 5.0:
+        _last_callback_warning = now
+        Cosmic.loop.call_soon_threadsafe(
+            _LOGGER.warning, "音频采集状态异常：%s", str(status)
+        )
     if not Cosmic.first_audio_seen:
         Cosmic.first_audio_seen = True
-        started_at = float(Cosmic.on)
         _LOGGER.debug(
             "Recording received first audio block key_to_first_audio_ms=%.1f",
-            max(0.0, (now - started_at) * 1000.0),
+            max(0.0, (now - float(Cosmic.on)) * 1000.0),
         )
-    update_latest_level(indata)
+    # Keep the queue format stable when devices have different channel counts.
+    data = indata.mean(axis=1, keepdims=True, dtype=np.float32)
+    update_latest_level(data)
     submit_coroutine_threadsafe(
-        Cosmic.queue_in.put(
-            {
-                "type": "data",
-                "time": now,
-                "data": indata.copy(),
-            },
-        ),
+        Cosmic.queue_in.put({"type": "data", "time": now, "data": data}),
         Cosmic.loop,
         operation="audio.queue_data",
     )
 
 
-def stream_close(signum=None, frame=None):
-    stream = Cosmic.stream
-    Cosmic.stream = None
-    if stream is not None:
-        stream.close()
+def _warn_builtin_microphone() -> None:
+    name = _device_name.casefold()
+    if not Cosmic.builtin_microphone_warning_shown and all(
+        part in name
+        for part in ("intel", "smart sound technology", "digital microphones")
+    ):
+        _LOGGER.warning("当前正在使用本机内置麦克风：%s", _device_name)
+        Cosmic.builtin_microphone_warning_shown = True
+
+
+def stream_close(signum=None, frame=None) -> None:
+    global _stream_token, _running
+    with _lock:
+        _stream_token = None
+        _running = False
+        stream = Cosmic.stream
+        Cosmic.stream = None
+        if stream is not None:
+            stream.close()
 
 
 def stream_stop() -> None:
-    """Stop capture while retaining the prepared PortAudio stream."""
-    stream = Cosmic.stream
-    if stream is not None:
-        stream.stop()
-
-
-def _replace_stream(*, start: bool) -> None:
-    """Replace the input stream without rebuilding PortAudio's device catalog."""
-    stream_close()
-    Cosmic.stream = stream_open()
-    if start:
-        Cosmic.stream.start()
+    global _running
+    _wake.set()
+    if not _lock.acquire(blocking=False):
+        return  # The worker rechecks Cosmic.on after opening the device.
+    try:
+        if Cosmic.stream is not None and _running:
+            _running = False
+            Cosmic.stream.stop()
+    finally:
+        _lock.release()
 
 
 def _reload_portaudio() -> None:
-    """Refresh PortAudio after the normal stream-only reopen path has failed."""
-    with _timed_step("reopen:fallback_portaudio_terminate"):
+    """All streams are closed before refreshing the cached device catalog."""
+    if sd._initialized:
         sd._terminate()
-    with _timed_step("reopen:fallback_portaudio_dlclose"):
-        sd._ffi.dlclose(sd._lib)
-    libname = sd._libname
-    if libname is not None:
-        with _timed_step("reopen:fallback_portaudio_dlopen"):
-            sd._lib = sd._ffi.dlopen(libname)
-    with _timed_step("reopen:fallback_portaudio_initialize"):
-        sd._initialize()
+    sd._initialize()
 
 
-def stream_reopen(*, start: bool = False) -> None:
-    global _debug_stream_ops
-    _debug_stream_ops += 1
-    total_start = time.perf_counter()
-    if not threading.main_thread().is_alive():
-        return
+def stream_open(device: dict[str, Any] | None = None):
+    global _stream_token
+    device = device or cast(dict[str, Any], sd.query_devices(kind="input"))
+    channels = min(2, int(device["max_input_channels"]))
+    if channels < 1:
+        raise sd.PortAudioError("默认输入设备没有可用输入声道")
+    token = object()
 
-    try:
-        with _timed_step("reopen:fast_stream_replace"):
-            _replace_stream(start=start)
-    except Exception as exc:
-        # Most recordings only need a fresh InputStream. Rebuilding PortAudio
-        # scans every Windows audio host API and can stall on a slow endpoint,
-        # so reserve that expensive operation for actual open/start failures.
-        _debug_log(
-            f"reopen:fast_path_failed {type(exc).__name__}: {exc}",
-            force=True,
-        )
-        _LOGGER.warning("音频流重开失败，正在刷新音频设备")
-        with _timed_step("reopen:fallback_stream_close"):
-            stream_close()
-        _reload_portaudio()
-        # Give Windows a short settling period only on the recovery path.
-        with _timed_step("reopen:fallback_sleep_before_open"):
-            time.sleep(0.1)
-        with _timed_step("reopen:fallback_stream_replace"):
-            _replace_stream(start=start)
-    total_ms = (time.perf_counter() - total_start) * 1000.0
-    _debug_log(
-        f"reopen#{_debug_stream_ops} end total={total_ms:.1f}ms",
-        force=total_ms >= _DEBUG_SLOW_MS,
+    def callback(indata, frames, time_info, status):
+        if _stream_token is token:
+            record_callback(indata, frames, time_info, status)
+
+    def finished():
+        if _stream_token is token and _running and not _shutdown.is_set():
+            _wake.set()
+
+    stream = sd.InputStream(
+        samplerate=48000,
+        blocksize=2400,
+        device=device["index"],
+        dtype="float32",
+        channels=channels,
+        callback=callback,
+        finished_callback=finished,
     )
+    _stream_token = token
+    return stream
+
+
+def _preferred_input() -> str:
+    global _preferred_endpoint_id
+    if _preferred_endpoint_id is None:
+        _preferred_endpoint_id = get_app_state(INPUT_DEVICE_STATE_KEY)
+    return _preferred_endpoint_id
+
+
+def get_input_device_snapshot() -> list[dict[str, object]]:
+    with _lock:
+        selected = _preferred_input()
+        devices: list[dict[str, object]] = [
+            {"id": "", "name": "跟随默认", "selected": not selected}
+        ]
+        for endpoint_id, name in _input_devices:
+            devices.append(
+                {
+                    "id": endpoint_id,
+                    "name": name,
+                    "selected": endpoint_id == selected,
+                }
+            )
+        return devices
+
+
+def set_input_device(endpoint_id: str) -> list[dict[str, object]]:
+    global _preferred_endpoint_id
+    endpoint_id = endpoint_id.strip()
+    with _lock:
+        if endpoint_id and endpoint_id not in {item[0] for item in _input_devices}:
+            raise ValueError("所选输入设备当前不可用")
+        set_app_state(INPUT_DEVICE_STATE_KEY, endpoint_id)
+        _preferred_endpoint_id = endpoint_id
+        _wake.set()
+        return get_input_device_snapshot()
+
+
+def _resolve_input(enumerator) -> tuple[str, str, bool]:
+    global _input_devices
+    _input_devices = list_input_devices(enumerator)
+    preferred = _preferred_input()
+    if not preferred:
+        endpoint_id, name = get_default_input(enumerator)
+        return endpoint_id, name, True
+    for endpoint_id, name in _input_devices:
+        if endpoint_id == preferred:
+            return endpoint_id, name, False
+    raise RuntimeError("所选输入设备当前不可用")
+
+
+def _find_wasapi_input(name: str) -> dict[str, Any]:
+    hostapis = cast(list[dict[str, Any]], sd.query_hostapis())
+    wasapi = next(
+        (
+            index
+            for index, hostapi in enumerate(hostapis)
+            if hostapi["name"] == "Windows WASAPI"
+        ),
+        None,
+    )
+    devices = cast(list[dict[str, Any]], sd.query_devices())
+    for device in devices:
+        if (
+            device["hostapi"] == wasapi
+            and device["name"] == name
+            and int(device["max_input_channels"]) > 0
+        ):
+            return device
+    raise sd.PortAudioError(f"找不到所选输入设备的 WASAPI 端点：{name}")
+
+
+def _apply_capture_state() -> None:
+    global _running
+    stream = Cosmic.stream
+    if stream is None or _shutdown.is_set():
+        return
+    wanted = (
+        bool(Cosmic.on)
+        or not Config.only_enable_microphones_when_pressed_record_shortcut
+    )
+    if wanted and not _running:
+        _running = True
+        try:
+            stream.start()
+        except Exception:
+            _running = False
+            raise
+        _warn_builtin_microphone()
+    elif not wanted and _running:
+        _running = False
+        stream.stop()
 
 
 def stream_start() -> bool:
-    """Start the prepared stream, rebuilding it only after a start failure.
-
-    Returns whether the already-prepared stream was reused.  The recovery path
-    deliberately delegates to ``stream_reopen`` so device refresh remains
-    exceptional instead of being paid on every push-to-talk press.
-    """
-    stream = Cosmic.stream
-    if stream is None:
-        stream_reopen(start=True)
+    """Start a healthy prepared stream; delegate recovery without blocking keys."""
+    _wake.set()
+    if _shutdown.is_set() or not _lock.acquire(blocking=False):
         return False
     try:
-        with _timed_step("start:prepared_stream"):
-            stream.start()
-        return True
-    except Exception as exc:
-        _debug_log(
-            f"start:prepared_stream_failed {type(exc).__name__}: {exc}",
-            force=True,
-        )
-        _LOGGER.warning("预备音频流启动失败，正在重建音频流")
-        stream_reopen(start=True)
-        return False
-
-
-def stream_open():
-    total_start = time.perf_counter()
-    # 显示录音所用的音频设备
-    channels = 1
-    try:
-        with _timed_step("open:query_devices"):
-            device = cast(dict[str, Any], sd.query_devices(kind="input"))
-        device_name = device["name"]
-        channels = min(2, device["max_input_channels"])
-        # If device name doesn't include 'USB', warn the user once per run.
+        if Cosmic.stream is None:
+            return False
         try:
-            if (
-                not Cosmic.usb_warning_shown
-                and isinstance(device_name, str)
-                and "usb" not in device_name.lower()
-            ):
-                _LOGGER.warning("检测到的麦克风设备名称不包含 'USB'")
-                Cosmic.usb_warning_shown = True
+            if _running and not Cosmic.stream.active:
+                return False
+            _apply_capture_state()
+            return True
         except Exception:
-            # Be conservative: don't crash on unexpected device name types
-            pass
-    except UnicodeDecodeError:
-        _LOGGER.error("由于编码问题，暂时无法获得麦克风设备名字")
-    except sd.PortAudioError:
-        _LOGGER.error("没有找到麦克风设备")
-        input("按回车键退出")
-        sys.exit()
+            _LOGGER.debug("预备音频流启动失败，等待后台恢复", exc_info=True)
+            stream_close()
+            _wake.set()
+            return False
+    finally:
+        _lock.release()
 
-    if Config.only_enable_microphones_when_pressed_record_shortcut:
-        with _timed_step("open:InputStream_ctor"):
-            stream = sd.InputStream(
-                samplerate=48000,
-                blocksize=int(0.05 * 48000),  # 0.05 seconds
-                device=None,
-                dtype="float32",
-                channels=channels,
-                callback=record_callback,
-                # finished_callback=stream_reopen,
-            )  # stream.start()
-    else:
-        with _timed_step("open:InputStream_ctor"):
-            stream = sd.InputStream(
-                samplerate=48000,
-                blocksize=int(0.05 * 48000),  # 0.05 seconds
-                device=None,
-                dtype="float32",
-                channels=channels,
-                callback=record_callback,
-                finished_callback=stream_reopen,
-            )
-        with _timed_step("open:stream_start"):
-            stream.start()
 
-    total_ms = (time.perf_counter() - total_start) * 1000.0
-    _debug_log(f"open end total={total_ms:.1f}ms", force=total_ms >= _DEBUG_SLOW_MS)
-    return stream
+def _reconcile_input(enumerator) -> None:
+    global _endpoint_id, _device_name
+    with _lock:
+        if _shutdown.is_set():
+            return
+        endpoint_id, device_name, _follows_default = _resolve_input(enumerator)
+        stream = Cosmic.stream
+        healthy = stream is not None and (not _running or stream.active)
+        if endpoint_id == _endpoint_id and healthy:
+            _apply_capture_state()
+            return
+        previous_id = _endpoint_id
+        stream_close()
+        _reload_portaudio()
+        device = _find_wasapi_input(device_name)
+        Cosmic.stream = stream_open(device)
+        # Windows may have changed the target during the slow catalog scan.
+        if _resolve_input(enumerator)[0] != endpoint_id:
+            stream_close()
+            raise RuntimeError("音频设备刷新期间所选输入再次改变")
+        _endpoint_id, _device_name = endpoint_id, device_name
+        _apply_capture_state()
+        if previous_id != endpoint_id:
+            _LOGGER.info("已切换输入设备：%s", device_name)
+
+
+def _watch_default_input() -> None:
+    global _endpoint_id
+    comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+    enumerator = None
+    notifications = None
+    registered = False
+    failed = False
+    retry_delay = 0.5
+    try:
+        enumerator = AudioUtilities.GetDeviceEnumerator()
+        notifications = DefaultInputNotifications(_wake.set)
+        try:
+            enumerator.RegisterEndpointNotificationCallback(notifications)
+            registered = True
+        except Exception:
+            _LOGGER.warning("默认输入设备通知不可用，已切换定期校验", exc_info=True)
+        while not _shutdown.is_set():
+            _wake.clear()
+            try:
+                _reconcile_input(enumerator)
+                if failed:
+                    _LOGGER.info("输入设备已恢复：%s", _device_name)
+                failed = False
+                retry_delay = 0.5
+                delay = 5.0
+            except Exception:
+                try:
+                    stream_close()
+                except Exception:
+                    _LOGGER.debug("关闭失效输入流失败", exc_info=True)
+                if not failed:
+                    _LOGGER.warning(
+                        "输入设备暂不可用，保留录音并等待恢复", exc_info=True
+                    )
+                else:
+                    _LOGGER.debug("重试输入设备", exc_info=True)
+                failed = True
+                delay = retry_delay
+                retry_delay = min(5.0, retry_delay * 2)
+            if _wake.wait(delay):
+                # Bound the debounce so repeated notifications cannot starve capture.
+                _shutdown.wait(0.15)
+    finally:
+        try:
+            if registered and enumerator is not None:
+                enumerator.UnregisterEndpointNotificationCallback(notifications)
+        finally:
+            try:
+                stream_close()
+            finally:
+                _endpoint_id = None
+                notifications = None
+                enumerator = None
+                comtypes.CoUninitialize()
+
+
+async def watch_default_input() -> None:
+    """Own the COM worker for the supervised service's complete lifetime."""
+    _shutdown.clear()
+    worker = asyncio.create_task(asyncio.to_thread(_watch_default_input))
+    try:
+        await asyncio.shield(worker)
+    finally:
+        _shutdown.set()
+        _wake.set()
+        await asyncio.shield(worker)
