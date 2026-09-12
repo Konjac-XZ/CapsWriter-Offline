@@ -32,6 +32,7 @@ def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
         shortcut_handler, "_has_unfinished_nonrecording_task", lambda: False
     )
     monkeypatch.setattr(shortcut_handler.status, "start", lambda: None)
+    monkeypatch.setattr(shortcut_handler, "stream_start", lambda: True)
     monkeypatch.setattr(shortcut_handler, "_emit_status_overlay", lambda *_args: None)
     monkeypatch.setattr(shortcut_handler.Config, "play_start_music", False)
     monkeypatch.setattr(
@@ -70,7 +71,9 @@ def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
         else:
             del Cosmic.queue_in
 
-    assert events == [("INFO", "recording.listening_started", "正在聆听……")]
+    assert [event for event in events if event[0] == "INFO"] == [
+        ("INFO", "recording.listening_started", "正在聆听……")
+    ]
 
 
 def test_launch_does_not_overlap_unfinished_audio_consumer(monkeypatch) -> None:
@@ -100,3 +103,29 @@ def test_launch_does_not_overlap_unfinished_audio_consumer(monkeypatch) -> None:
 
     overlay.assert_called_once_with("show", "transcribing")
     launch_sound.assert_not_called()
+
+
+def test_abandon_current_task_plays_cancel_feedback(monkeypatch) -> None:
+    cancel_sound = Mock()
+    monkeypatch.setattr(
+        "src.keyboard.play_music.play_feedback_sound",
+        cancel_sound,
+    )
+    monkeypatch.setattr(shortcut_handler.Config, "mute_other_audio", False)
+    monkeypatch.setattr(shortcut_handler.Config, "pause_other_audio", False)
+    monkeypatch.setattr(shortcut_handler, "_emit_status_overlay", lambda *_args: None)
+    monkeypatch.setattr(shortcut_handler.status, "stop", lambda: None)
+    monkeypatch.setattr(Cosmic, "on", False)
+    monkeypatch.setattr(Cosmic, "active_task_id", "task")
+    monkeypatch.setattr(Cosmic, "active_send_task", None)
+    monkeypatch.setattr(Cosmic, "active_polish_task", None)
+    monkeypatch.setattr(Cosmic, "abandon_requested", False)
+    monkeypatch.setattr(Cosmic, "abandoned_task_ids", set())
+
+    shortcut_handler.abandon_current_task()
+
+    cancel_sound.assert_called_once_with(
+        "cancel",
+        shortcut_handler.Path("assets/SpeechDisambiguation.wav"),
+        "100",
+    )

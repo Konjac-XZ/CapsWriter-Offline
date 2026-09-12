@@ -19,6 +19,7 @@ public sealed class FeedbackSoundPlayer : IDisposable
     {
         Load("start", "SpeechOn.wav");
         Load("stop", "SpeechOff.wav");
+        Load("cancel", "SpeechDisambiguation.wav");
         Load("success", "bubble.wav");
     }
 

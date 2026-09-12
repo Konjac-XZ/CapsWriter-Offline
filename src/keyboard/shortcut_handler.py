@@ -3,6 +3,7 @@ import logging
 import time
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, cast
 
 import keyboard
@@ -258,34 +259,31 @@ def launch_task():
     Cosmic.on = t1
     Cosmic.first_audio_seen = False
 
-    if Config.only_enable_microphones_when_pressed_record_shortcut:
-        try:
-            with _timed_step("launch:stream_start"):
-                reused = stream_start()
-            _debug_log(f"launch:stream_reused={str(reused).lower()}")
-            log_event(
-                _LOGGER,
-                "DEBUG",
-                "recording.stream_started",
-                "录音流已启动",
-                stream_reused=reused,
-                key_to_stream_started_ms=max(0.0, (time.time() - t1) * 1000.0),
-            )
-        except Exception as exc:
-            Cosmic.on = False
-            submit_coroutine_threadsafe(
-                Cosmic.queue_in.put(
-                    {"type": "cancel", "time": time.time(), "data": None}
-                ),
-                Cosmic.loop,
-                operation="shortcut.queue_cancel_after_stream_failure",
-            )
-            _LOGGER.error(
-                "无法启动麦克风录音流 error_type=%s",
-                type(exc).__name__,
-                exc_info=True,
-            )
-            return
+    try:
+        with _timed_step("launch:stream_start"):
+            reused = stream_start()
+        _debug_log(f"launch:stream_reused={str(reused).lower()}")
+        log_event(
+            _LOGGER,
+            "DEBUG",
+            "recording.stream_started" if reused else "recording.waiting_for_input",
+            "录音流已启动" if reused else "等待默认输入设备就绪",
+            stream_reused=reused,
+            key_to_stream_started_ms=max(0.0, (time.time() - t1) * 1000.0),
+        )
+    except Exception as exc:
+        Cosmic.on = False
+        submit_coroutine_threadsafe(
+            Cosmic.queue_in.put({"type": "cancel", "time": time.time(), "data": None}),
+            Cosmic.loop,
+            operation="shortcut.queue_cancel_after_stream_failure",
+        )
+        _LOGGER.error(
+            "无法启动麦克风录音流 error_type=%s",
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return
 
     # 录音时静音其他音频播放
     if Config.mute_other_audio:
@@ -386,6 +384,14 @@ def abandon_current_task() -> None:
         _cancel_async_task(active_task)
 
     record_shortcut_pressed = False
+
+    from src.keyboard.play_music import play_feedback_sound
+
+    play_feedback_sound(
+        "cancel",
+        Path("assets/SpeechDisambiguation.wav"),
+        "100",
+    )
 
 
 def finish_task():

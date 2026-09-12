@@ -30,6 +30,7 @@ downloads/
 models/
 *.wav
 !assets/bubble.wav
+!assets/SpeechDisambiguation.wav
 !assets/SpeechOff.wav
 !assets/SpeechOn.wav
 *.mp3
