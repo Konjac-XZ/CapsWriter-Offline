@@ -111,6 +111,21 @@ def test_custom_input_uses_wasapi_and_persists_selection(monkeypatch) -> None:
     cast(Mock, audio.stream_open).assert_called_once_with(selected)
 
 
+def test_missing_custom_input_falls_back_to_default(monkeypatch) -> None:
+    persisted = []
+    audio._preferred_endpoint_id = "missing"
+    monkeypatch.setattr(
+        audio, "set_app_state", lambda key, value: persisted.append((key, value))
+    )
+
+    audio._reconcile_input(None)
+
+    assert persisted == [(audio.INPUT_DEVICE_STATE_KEY, "")]
+    assert audio._preferred_endpoint_id == ""
+    assert audio.get_input_device_snapshot()[0]["selected"] is True
+    assert Cosmic.stream is not None
+
+
 @pytest.mark.parametrize("pressed_only", [True, False])
 def test_capture_state_and_prepared_stream_reuse(pressed_only) -> None:
     audio.Config.only_enable_microphones_when_pressed_record_shortcut = pressed_only

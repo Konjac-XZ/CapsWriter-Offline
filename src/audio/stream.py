@@ -170,7 +170,7 @@ def set_input_device(endpoint_id: str) -> list[dict[str, object]]:
 
 
 def _resolve_input(enumerator) -> tuple[str, str, bool]:
-    global _input_devices
+    global _input_devices, _preferred_endpoint_id
     _input_devices = list_input_devices(enumerator)
     preferred = _preferred_input()
     if not preferred:
@@ -179,7 +179,11 @@ def _resolve_input(enumerator) -> tuple[str, str, bool]:
     for endpoint_id, name in _input_devices:
         if endpoint_id == preferred:
             return endpoint_id, name, False
-    raise RuntimeError("所选输入设备当前不可用")
+    set_app_state(INPUT_DEVICE_STATE_KEY, "")
+    _preferred_endpoint_id = ""
+    _LOGGER.warning("所选输入设备已丢失，已回落到系统默认")
+    endpoint_id, name = get_default_input(enumerator)
+    return endpoint_id, name, True
 
 
 def _find_wasapi_input(name: str) -> dict[str, Any]:
