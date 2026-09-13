@@ -129,3 +129,32 @@ def test_abandon_current_task_plays_cancel_feedback(monkeypatch) -> None:
         shortcut_handler.Path("assets/SpeechDisambiguation.wav"),
         "100",
     )
+
+
+def test_escape_hook_suppresses_only_the_press_that_cancels(monkeypatch) -> None:
+    hooks = {}
+
+    def hook_key(key, callback, *, suppress):
+        hooks[key] = (callback, suppress)
+
+    def abandon() -> None:
+        Cosmic.on = False
+
+    monkeypatch.setattr(shortcut_handler.keyboard, "hook_key", hook_key)
+    monkeypatch.setattr(shortcut_handler.Config, "toggle_textbox_context_shortcut", "")
+    monkeypatch.setattr(shortcut_handler, "abandon_current_task", abandon)
+    monkeypatch.setattr(shortcut_handler, "gui_event", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(shortcut_handler, "escape_abort_pressed", False)
+    monkeypatch.setattr(Cosmic, "on", True)
+
+    shortcut_handler.bond_shortcut()
+    handler, suppress = hooks["esc"]
+    key_down = shortcut_handler.keyboard.KeyboardEvent("down", 1, "esc")
+    key_up = shortcut_handler.keyboard.KeyboardEvent("up", 1, "esc")
+
+    assert suppress is True
+    assert handler(key_down) is False
+    assert handler(key_down) is False
+    assert handler(key_up) is False
+    assert handler(key_down) is True
+    assert handler(key_up) is True

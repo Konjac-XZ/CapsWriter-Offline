@@ -523,26 +523,31 @@ def textbox_context_toggle_handler(e: keyboard.KeyboardEvent) -> None:
     )
 
 
-def escape_abort_handler(e: keyboard.KeyboardEvent) -> None:
+def escape_abort_handler(e: keyboard.KeyboardEvent) -> bool:
     global escape_abort_pressed
 
     if e.event_type == keyboard.KEY_UP:
+        suppress = escape_abort_pressed
         escape_abort_pressed = False
-        return
-    if e.event_type != keyboard.KEY_DOWN or escape_abort_pressed:
-        return
+        return not suppress
+    if e.event_type != keyboard.KEY_DOWN:
+        return True
+    if escape_abort_pressed:
+        return False
+    if not Cosmic.on:
+        return True
 
     escape_abort_pressed = True
-    if Cosmic.on:
-        abandon_current_task()
-        gui_event(
-            "log_event",
-            level="INFO",
-            event="transcription.abandon_requested",
-            message="已请求放弃当前任务",
-            event_id=str(uuid.uuid4()),
-            fields={},
-        )
+    abandon_current_task()
+    gui_event(
+        "log_event",
+        level="INFO",
+        event="transcription.abandon_requested",
+        message="已请求放弃当前任务",
+        event_id=str(uuid.uuid4()),
+        fields={},
+    )
+    return False
 
 
 def bond_shortcut():
@@ -550,7 +555,7 @@ def bond_shortcut():
         Config.speech_recognition_shortcut, record_shortcut_handler, suppress=False
     )
 
-    keyboard.hook_key("esc", escape_abort_handler, suppress=False)
+    keyboard.hook_key("esc", escape_abort_handler, suppress=True)
 
     toggle_shortcut = Config.toggle_textbox_context_shortcut.strip()
     if not toggle_shortcut:
