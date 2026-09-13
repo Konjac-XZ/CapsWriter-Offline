@@ -4,7 +4,11 @@ import pytest
 
 from src.infra import state_db
 from src.polish.active_textbox_state import ActiveTextBoxState
-from src.polish.llm_polish import _build_messages
+from src.polish.llm_polish import (
+    _build_messages,
+    _match_context_rules,
+    _should_strip_trailing_sentence_punctuation,
+)
 from src.polish.markdown_context import MarkdownContext, MarkdownHeading
 from src.polish.session_constraint import (
     MAX_SESSION_CONSTRAINT_CHARS,
@@ -115,6 +119,81 @@ def test_notepad_plus_plus_control_name_placeholder_is_attached():
     state_message = messages[1]["content"]
     assert "- 控件名称：N/A" in state_message
     assert "- 控件类名：Scintilla" in state_message
+
+
+def test_context_rules_or_alternatives_and_attach_one_instruction_message():
+    state = ActiveTextBoxState(
+        source="uia",
+        process_name="RoxyChrome.exe",
+        control_name="Chat title",
+    )
+    instructions = _match_context_rules(
+        [
+            {
+                "match": [
+                    {"control_name": "Other"},
+                    {
+                        "process_name": "roxychrome.EXE",
+                        "control_name": "Chat title",
+                    },
+                ],
+                "instruction": "使用全角冒号，句末不得带标点。",
+            },
+            {
+                "match": {"control_name": "Other"},
+                "instruction": "不应命中。",
+            },
+        ],
+        state,
+    )
+
+    messages = _build_messages(
+        "校对",
+        "思考冒号测试内容",
+        None,
+        None,
+        active_textbox_state=state,
+        context_rule_instructions=instructions,
+    )
+
+    assert instructions == ["使用全角冒号，句末不得带标点。"]
+    assert [message["role"] for message in messages] == [
+        "system",
+        "user",
+        "user",
+        "user",
+    ]
+    assert "使用全角冒号，句末不得带标点。" in messages[2]["content"]
+    assert "不应命中" not in messages[2]["content"]
+
+
+def test_context_rule_can_enable_final_punctuation_guard_without_instruction():
+    state = ActiveTextBoxState(source="uia", control_name="Chat title")
+    rules = [
+        {
+            "match": {"control_name": "chat TITLE"},
+            "strip_trailing_sentence_punctuation": True,
+        },
+        {
+            "match": {"control_name": "Chat title"},
+            "strip_trailing_sentence_punctuation": False,
+        },
+    ]
+
+    assert _match_context_rules(rules, state) == []
+    assert _should_strip_trailing_sentence_punctuation(rules, state) is True
+    assert (
+        _should_strip_trailing_sentence_punctuation(
+            [
+                {
+                    "match": {"control_name": "Chat title"},
+                    "strip_trailing_sentence_punctuation": "true",
+                }
+            ],
+            state,
+        )
+        is False
+    )
 
 
 def test_markdown_heading_context_is_attached_as_an_independent_message():

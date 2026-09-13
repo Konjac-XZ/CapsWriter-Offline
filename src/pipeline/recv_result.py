@@ -24,6 +24,9 @@ from src.polish.llm_polish import (
     record_finalized_text,
     should_polish_text,
 )
+from src.polish.postprocessors.duplicate_sentence_end_punctuation import (
+    SENTENCE_END_PUNCTUATION,
+)
 from src.transcribe.events import (
     TranscriptionCancelledEvent,
     TranscriptionEmptyEvent,
@@ -44,6 +47,20 @@ class DeliveryOutcome(StrEnum):
     FALLBACK_PASTED = "fallback_pasted"
     SUPPRESSED = "suppressed"
     FAILED = "failed"
+
+
+def _apply_final_output_constraints(
+    text: str,
+    *,
+    strip_trailing_sentence_punctuation: bool,
+) -> str:
+    if not strip_trailing_sentence_punctuation:
+        return text
+
+    constrained = text.rstrip()
+    while constrained and constrained[-1] in SENTENCE_END_PUNCTUATION:
+        constrained = constrained[:-1].rstrip()
+    return constrained
 
 
 def _emit_status_overlay(action: str, state: str | None = None) -> None:
@@ -140,6 +157,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     polish_succeeded = False
     polish_textbox_context: str | None = None
     polish_history_context: list[str] | None = None
+    strip_trailing_sentence_punctuation = False
     if polish_requested:
         from src.audio.send_audio import _cancel_warmup_before_request
 
@@ -181,8 +199,12 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
 
         def capture_polish_context(context: PolishRequestContext) -> None:
             nonlocal polish_textbox_context, polish_history_context
+            nonlocal strip_trailing_sentence_punctuation
             polish_textbox_context = context.textbox_context
             polish_history_context = list(context.history)
+            strip_trailing_sentence_punctuation = (
+                context.strip_trailing_sentence_punctuation
+            )
 
         polish_task = asyncio.create_task(
             polish_text(
@@ -223,6 +245,21 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 Cosmic.active_polish_task = None
     polish_elapsed = time.monotonic() - polish_started
     text = pangu.spacing_text(regex_replace(text))
+    text = _apply_final_output_constraints(
+        text,
+        strip_trailing_sentence_punctuation=strip_trailing_sentence_punctuation,
+    )
+    if strip_trailing_sentence_punctuation and not text:
+        await _cancel_composition(tsf_bridge, event.task_id)
+        log_event(
+            logger,
+            "WARNING",
+            "delivery.final_output_suppressed",
+            "Final output was suppressed after applying context rule constraints",
+            task_id=event.task_id,
+            constraint="strip_trailing_sentence_punctuation",
+        )
+        return
     # Keep the final, post-processing result available even when delivery to
     # the foreground application cannot be confirmed.
     Cosmic.last_request_final_text = text

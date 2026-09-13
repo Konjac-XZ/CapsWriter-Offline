@@ -52,6 +52,24 @@ from src.polish.providers.base import PolishCompletionRequest, PolishStreamCallb
 
 _LOGGER = logging.getLogger("capswriter.polish.llm")
 
+_CONTEXT_RULE_FIELDS = frozenset(
+    {
+        "source",
+        "process_id",
+        "process_name",
+        "window_title",
+        "window_class_name",
+        "control_name",
+        "control_class_name",
+        "control_type",
+        "automation_id",
+        "is_enabled",
+        "is_keyboard_focusable",
+        "has_keyboard_focus",
+        "is_password",
+    }
+)
+
 
 @dataclass(slots=True)
 class PolishRequestContext:
@@ -77,6 +95,7 @@ class PolishRequestContext:
     prepared_at: float
     timing: dict[str, float]
     markdown_context: MarkdownContext | None = None
+    strip_trailing_sentence_punctuation: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1203,6 +1222,11 @@ def _prepare_polish_request_context(
         prepared_at=time.time(),
         timing=timings,
         markdown_context=markdown_context,
+        strip_trailing_sentence_punctuation=(
+            _should_strip_trailing_sentence_punctuation(
+                cfg.get("context_rules"), active_textbox_state
+            )
+        ),
     )
 
 
@@ -1313,6 +1337,73 @@ def _normalize_active_state_value(value: str | None) -> str | None:
     return normalized[:300]
 
 
+def _match_context_rules(
+    rules: object,
+    state: ActiveTextBoxState | None,
+) -> list[str]:
+    instructions: list[str] = []
+    for rule in _matching_context_rules(rules, state):
+        instruction = rule.get("instruction")
+        if not isinstance(instruction, str) or not instruction.strip():
+            continue
+        instructions.append(instruction.strip())
+    return instructions
+
+
+def _should_strip_trailing_sentence_punctuation(
+    rules: object,
+    state: ActiveTextBoxState | None,
+) -> bool:
+    return any(
+        rule.get("strip_trailing_sentence_punctuation") is True
+        for rule in _matching_context_rules(rules, state)
+    )
+
+
+def _matching_context_rules(
+    rules: object,
+    state: ActiveTextBoxState | None,
+) -> list[Mapping[str, object]]:
+    if state is None or not isinstance(rules, list):
+        return []
+
+    matched: list[Mapping[str, object]] = []
+    for rule in rules:
+        if not isinstance(rule, Mapping):
+            continue
+        typed_rule = cast(Mapping[str, object], rule)
+        conditions = typed_rule.get("match")
+        alternatives = conditions if isinstance(conditions, list) else [conditions]
+        if any(
+            _context_rule_condition_matches(condition, state)
+            for condition in alternatives
+        ):
+            matched.append(typed_rule)
+    return matched
+
+
+def _context_rule_condition_matches(
+    condition: object,
+    state: ActiveTextBoxState,
+) -> bool:
+    if not isinstance(condition, Mapping) or not condition:
+        return False
+    typed_condition = cast(Mapping[str, object], condition)
+    return all(
+        field in _CONTEXT_RULE_FIELDS
+        and _context_rule_values_equal(getattr(state, field), expected)
+        for field, expected in typed_condition.items()
+    )
+
+
+def _context_rule_values_equal(actual: object, expected: object) -> bool:
+    if actual is None or expected is None:
+        return False
+    if isinstance(actual, str) and isinstance(expected, str):
+        return actual.strip().casefold() == expected.strip().casefold()
+    return actual == expected
+
+
 def _build_messages(
     prompt: str,
     asr_text: str,
@@ -1325,6 +1416,7 @@ def _build_messages(
     learned_preference_message: str | None = None,
     active_textbox_state: ActiveTextBoxState | None = None,
     markdown_context: MarkdownContext | None = None,
+    context_rule_instructions: list[str] | None = None,
 ) -> list[dict[str, str]]:
     messages: list[dict[str, str]] = []
     if prompt.strip():
@@ -1351,6 +1443,17 @@ def _build_messages(
     active_state_message = _format_active_textbox_state_message(active_textbox_state)
     if active_state_message:
         messages.append({"role": "user", "content": active_state_message})
+    if context_rule_instructions:
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "# 当前控件的自定义处理规则\n\n"
+                    "以下内容来自用户的本地配置，是本次校对必须遵循的额外指令：\n\n"
+                    + "\n\n".join(context_rule_instructions)
+                ),
+            }
+        )
     markdown_message = format_markdown_context_message(markdown_context)
     if markdown_message:
         messages.append({"role": "user", "content": markdown_message})
@@ -1472,6 +1575,12 @@ async def polish_text(
     if context is None:
         return text
 
+    if on_request_context is not None:
+        try:
+            on_request_context(context)
+        except Exception:
+            pass
+
     # Context capture may have started before a diagnostics-page model switch.
     # Resolve the model again at request time so the next LLM request uses the
     # newly persisted setting without restarting the backend.
@@ -1512,6 +1621,10 @@ async def polish_text(
         learned_preference_message,
         context.active_textbox_state,
         context.markdown_context,
+        _match_context_rules(
+            context.cfg.get("context_rules"),
+            context.active_textbox_state,
+        ),
     )
     state_cfg = context.cfg.get("active_textbox_state", {})
     state_enabled = bool(state_cfg.get("enabled", False))
@@ -1564,11 +1677,6 @@ async def polish_text(
             )
         )
         try:
-            if on_request_context is not None:
-                try:
-                    on_request_context(context)
-                except Exception:
-                    pass
             result = await provider.complete(
                 request,
                 on_delta=on_delta,

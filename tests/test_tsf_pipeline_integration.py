@@ -2,6 +2,8 @@ import asyncio
 import time
 from typing import Any, cast
 
+import pytest
+
 from src.infra.cosmic import Cosmic
 from src.pipeline import recv_result as pipeline
 from src.provider.domain import (
@@ -203,6 +205,122 @@ def test_final_commit_gates_history_stats_and_completion_sound(monkeypatch):
     assert recorded and played == [True]
 
 
+def test_final_output_constraint_removes_only_sentence_end_punctuation():
+    apply = pipeline._apply_final_output_constraints
+
+    assert apply("标题？！  ", strip_trailing_sentence_punctuation=True) == "标题"
+    assert apply("标题……", strip_trailing_sentence_punctuation=True) == "标题"
+    assert apply("标题：", strip_trailing_sentence_punctuation=True) == "标题："
+    assert apply("“标题”", strip_trailing_sentence_punctuation=True) == "“标题”"
+    assert apply("标题。", strip_trailing_sentence_punctuation=False) == "标题。"
+
+
+@pytest.mark.parametrize("provider_failed", [False, True])
+def test_context_rule_guards_success_and_provider_fallback(
+    monkeypatch, provider_failed
+):
+    now = time.time()
+    bridge = FakeBridge()
+
+    async def fake_polish(text, **kwargs):
+        context = type(
+            "RequestContext",
+            (),
+            {
+                "textbox_context": None,
+                "history": [],
+                "strip_trailing_sentence_punctuation": True,
+            },
+        )()
+        kwargs["on_request_context"](context)
+        if provider_failed:
+            raise RuntimeError("provider unavailable")
+        return "润色标题？！"
+
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(pipeline, "regex_replace", lambda text: text)
+    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(
+        pipeline, "record_input_characters", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        pipeline, "record_finalized_text", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(pipeline.Config, "save_audio", False)
+    monkeypatch.setattr(pipeline.Config, "save_markdown", False)
+    monkeypatch.setattr("src.keyboard.play_music.play_completion_sound", lambda: None)
+
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="ASR 标题。",
+        ),
+        bridge,
+    )
+
+    expected = "ASR 标题" if provider_failed else "润色标题"
+    assert bridge.commits == [("task", expected)]
+    assert Cosmic.last_request_final_text == expected
+
+
+def test_empty_constrained_output_is_cancelled_without_side_effects(monkeypatch):
+    now = time.time()
+    bridge = FakeBridge()
+    recorded = []
+    played = []
+
+    async def fake_polish(_text, **kwargs):
+        context = type(
+            "RequestContext",
+            (),
+            {
+                "textbox_context": None,
+                "history": [],
+                "strip_trailing_sentence_punctuation": True,
+            },
+        )()
+        kwargs["on_request_context"](context)
+        return "？！"
+
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(pipeline, "regex_replace", lambda text: text)
+    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(
+        pipeline,
+        "record_input_characters",
+        lambda *_args, **_kwargs: recorded.append(1),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "record_finalized_text",
+        lambda *_args, **_kwargs: recorded.append(1),
+    )
+    monkeypatch.setattr(pipeline.Config, "save_audio", False)
+    monkeypatch.setattr(pipeline.Config, "save_markdown", False)
+    monkeypatch.setattr(
+        "src.keyboard.play_music.play_completion_sound", lambda: played.append(1)
+    )
+
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task-empty",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="ASR。",
+        ),
+        bridge,
+    )
+
+    assert bridge.commits == []
+    assert bridge.cancels == ["task-empty"]
+    assert recorded == [] and played == []
+    assert Cosmic.last_request_final_text == ""
+
+
 def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
     now = time.time()
     bridge = FakeBridge()
@@ -217,6 +335,7 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
             {
                 "textbox_context": "前文<|caret|>后文",
                 "history": ["更早上屏", "最近上屏"],
+                "strip_trailing_sentence_punctuation": False,
             },
         )()
         kwargs["on_request_context"](context)
