@@ -58,7 +58,13 @@ class SpeechTipBroker(Protocol):
 
     async def wait_for_lifecycle(self) -> None: ...
 
-    async def request(self, frame: Frame, timeout: float) -> BrokerReply | None: ...
+    async def request(
+        self,
+        frame: Frame,
+        timeout: float,
+        *,
+        client_handle: int | None = None,
+    ) -> BrokerReply | None: ...
 
     def broadcast(self, frame: Frame) -> int: ...
 
@@ -75,6 +81,7 @@ class _CompositionState:
     host: HostApplication
     processor: HostProcessor
     text: str
+    client_handle: int = 0
     defer_final: bool = False
 
 
@@ -103,6 +110,7 @@ class TsfSpeechTipBridge:
         self._tracking_tail_replacement_open: set[str] = set()
         self._tracking_processors: dict[str, HostProcessor] = {}
         self._active_tracked_session_id: str | None = None
+        self._active_tracked_client_handle = 0
         self._tracking_started_at = 0.0
         self._tracking_baselines: dict[str, TsfContextSnapshot] = {}
         self._tracking_incremental: dict[str, IncrementalTextTracker] = {}
@@ -603,7 +611,8 @@ class TsfSpeechTipBridge:
                         uuid.UUID(session_id),
                         request.revision,
                         request.physical_text,
-                    )
+                    ),
+                    client_handle=self._active_tracked_client_handle,
                 )
                 if ack is None:
                     _LOGGER.debug(
@@ -640,10 +649,23 @@ class TsfSpeechTipBridge:
     def _stop_tracking(self, session_id: str, *, reason: str) -> None:
         if session_id != self._active_tracked_session_id:
             return
+        client_handle = self._active_tracked_client_handle
+        revision = self._tracking_snapshot_revisions.get(session_id, 0) + 1
+        if client_handle:
+            try:
+                asyncio.get_running_loop().create_task(
+                    self._request_applied(
+                        Frame(Operation.STOP_TRACKING, uuid.UUID(session_id), revision),
+                        client_handle=client_handle,
+                    )
+                )
+            except RuntimeError:
+                pass
         if self._tracking_flush_handle is not None:
             self._tracking_flush_handle.cancel()
             self._tracking_flush_handle = None
         self._active_tracked_session_id = None
+        self._active_tracked_client_handle = 0
         self._cancel_tracking_rebases()
         self._tracking_started_at = 0.0
         self._tracked_text.clear()
@@ -779,14 +801,18 @@ class TsfSpeechTipBridge:
         frame: Frame,
         *,
         timeout: float | None = None,
+        client_handle: int = 0,
     ) -> BrokerReply | None:
         started = time.monotonic()
         clients_before = getattr(self._broker, "client_count", None)
         try:
-            ack = await self._broker.request(
-                frame,
-                self._ack_timeout() if timeout is None else timeout,
-            )
+            request_timeout = self._ack_timeout() if timeout is None else timeout
+            if client_handle:
+                ack = await self._broker.request(
+                    frame, request_timeout, client_handle=client_handle
+                )
+            else:
+                ack = await self._broker.request(frame, request_timeout)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - IPC diagnostics must not fail ASR
@@ -815,6 +841,42 @@ class TsfSpeechTipBridge:
             result = self._status_name(ack_frame.status)
         self._log_request_result(frame, started, result, clients_before)
         return ack if applied else None
+
+    async def _acquire_applied(
+        self, frame: Frame, *, timeout: float
+    ) -> BrokerReply | None:
+        acquire = getattr(self._broker, "acquire", None)
+        if acquire is None:
+            return await self._request_applied(frame, timeout=timeout)
+        started = time.monotonic()
+        clients_before = getattr(self._broker, "client_count", None)
+        try:
+            reply = await acquire(frame, timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - IPC diagnostics must not fail ASR
+            self._log_request_result(
+                frame,
+                started,
+                "transport_error",
+                clients_before,
+                error=type(exc).__name__,
+            )
+            return None
+        reply_frame = reply.frame if reply is not None else None
+        if not (
+            reply_frame
+            and reply_frame.is_ack
+            and reply_frame.acknowledged_operation == int(frame.operation)
+            and reply_frame.session_id == frame.session_id
+            and reply_frame.revision == frame.revision
+            and reply_frame.status == int(Status.APPLIED)
+        ):
+            return None
+        self._log_request_result(
+            frame, started, Status.APPLIED.name.lower(), clients_before
+        )
+        return reply
 
     async def query_context(self) -> TsfContextSnapshot | None:
         if not self.enabled:
@@ -846,7 +908,7 @@ class TsfSpeechTipBridge:
                     return None
         remaining = max(0.01, timeout - (time.monotonic() - started))
         async with self._lock:
-            reply = await self._request_applied(
+            reply = await self._acquire_applied(
                 Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1),
                 timeout=remaining,
             )
@@ -972,7 +1034,8 @@ class TsfSpeechTipBridge:
                         self._state.revision,
                         text,
                         status=style,
-                    )
+                    ),
+                    client_handle=self._state.client_handle,
                 )
                 if applied:
                     self._state.style = style
@@ -994,7 +1057,8 @@ class TsfSpeechTipBridge:
                         Operation.CANCEL,
                         self._state.session_id,
                         self._state.revision,
-                    )
+                    ),
+                    client_handle=self._state.client_handle,
                 )
                 if not cancelled:
                     return False
@@ -1002,7 +1066,21 @@ class TsfSpeechTipBridge:
             self._rollback_confirmed_tasks.discard(task_id)
             self._rollback_failed_tasks.discard(task_id)
             session_id = uuid.uuid4()
-            host = HostApplication()
+            acquire = getattr(self._broker, "acquire", None)
+            selected = (
+                await self._acquire_applied(
+                    Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1),
+                    timeout=self._context_timeout(),
+                )
+                if acquire is not None
+                else None
+            )
+            if acquire is not None and selected is None:
+                return False
+            host = HostApplication(
+                selected.process_id if selected is not None else 0,
+                selected.process_name if selected is not None else None,
+            )
             state = _CompositionState(
                 task_id,
                 session_id,
@@ -1012,6 +1090,7 @@ class TsfSpeechTipBridge:
                 host,
                 self._processor_registry.resolve(host),
                 text,
+                selected.client_handle if selected is not None else 0,
             )
             self._state = state
             reply = await self._request_applied(
@@ -1021,10 +1100,12 @@ class TsfSpeechTipBridge:
                     state.revision,
                     text,
                     status=style,
-                )
+                ),
+                client_handle=state.client_handle,
             )
             state.captured = reply is not None
             if reply is not None:
+                state.client_handle = reply.client_handle or state.client_handle
                 state.host = HostApplication(reply.process_id, reply.process_name)
                 state.processor = self._processor_registry.resolve(state.host)
                 trace(
@@ -1046,7 +1127,8 @@ class TsfSpeechTipBridge:
                 # with the legacy keyboard/paste fallback.
                 state.revision += 1
                 await self._request_applied(
-                    Frame(Operation.CANCEL, state.session_id, state.revision)
+                    Frame(Operation.CANCEL, state.session_id, state.revision),
+                    client_handle=state.client_handle,
                 )
             return state.captured
 
@@ -1063,7 +1145,8 @@ class TsfSpeechTipBridge:
         )
         state.revision += 1
         cancelled = await self._request_applied(
-            Frame(Operation.CANCEL, state.session_id, state.revision)
+            Frame(Operation.CANCEL, state.session_id, state.revision),
+            client_handle=state.client_handle,
         )
         if cancelled is not None:
             self._state = None
@@ -1100,7 +1183,8 @@ class TsfSpeechTipBridge:
                         state.revision,
                         final_text,
                         status=state.style,
-                    )
+                    ),
+                    client_handle=state.client_handle,
                 )
                 if not revised:
                     return False
@@ -1108,6 +1192,7 @@ class TsfSpeechTipBridge:
             state.revision += 1
             session_id = str(state.session_id)
             self._active_tracked_session_id = session_id
+            self._active_tracked_client_handle = state.client_handle
             self._tracking_started_at = time.monotonic()
             self._tracked_text.clear()
             self._tracked_text[session_id] = state.text
@@ -1118,7 +1203,8 @@ class TsfSpeechTipBridge:
             self._tracking_processors.clear()
             self._tracking_processors[session_id] = state.processor
             committed = await self._request_applied(
-                Frame(Operation.COMMIT, state.session_id, state.revision)
+                Frame(Operation.COMMIT, state.session_id, state.revision),
+                client_handle=state.client_handle,
             )
             if committed:
                 self._committed_sessions[task_id] = session_id
@@ -1135,7 +1221,8 @@ class TsfSpeechTipBridge:
             if state.captured:
                 state.revision += 1
                 cancelled = await self._request_applied(
-                    Frame(Operation.CANCEL, state.session_id, state.revision)
+                    Frame(Operation.CANCEL, state.session_id, state.revision),
+                    client_handle=state.client_handle,
                 )
                 if cancelled:
                     self._state = None

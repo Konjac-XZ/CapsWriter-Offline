@@ -170,6 +170,44 @@ def test_request_without_clients_returns_immediately():
     asyncio.run(exercise())
 
 
+def test_acquire_prefers_vscode_companion_and_returns_its_handle():
+    async def exercise() -> None:
+        broker = WindowsNamedPipeBroker("unused")
+        broker._loop = asyncio.get_running_loop()
+        native = _PipeClient(1, client_kind="tsf")
+        companion = _PipeClient(
+            2,
+            process_id=222,
+            process_name="Code.exe",
+            client_kind="vscode-companion/1",
+        )
+        broker._clients = {1: native, 2: companion}
+        request = Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1)
+
+        response_task = asyncio.create_task(broker.acquire(request, timeout=1.0))
+        await asyncio.sleep(0)
+        assert native.outgoing.empty()
+        queued = companion.outgoing.get_nowait()
+        assert queued is not None and queued[0] == request
+
+        broker._resolve_ack(
+            companion.handle,
+            Frame(
+                int(Operation.ACK_FLAG) | int(Operation.QUERY_CONTEXT),
+                request.session_id,
+                request.revision,
+                text="CWCTX1\n0\n0\n2\n",
+                status=Status.APPLIED,
+            ),
+        )
+        response = await response_task
+        assert response is not None
+        assert response.client_handle == companion.handle
+        assert response.client_kind == "vscode-companion/1"
+
+    asyncio.run(exercise())
+
+
 def test_negative_ack_waits_for_possible_applied_ack_from_another_client():
     async def exercise() -> None:
         broker = WindowsNamedPipeBroker("unused")

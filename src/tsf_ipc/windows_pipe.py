@@ -78,6 +78,7 @@ class _PipeClient:
     handle: int
     process_id: int = 0
     process_name: str | None = None
+    client_kind: str = "tsf"
     outgoing: queue.Queue[tuple[Frame, bytes] | None] = field(
         default_factory=lambda: queue.Queue(maxsize=256)
     )
@@ -99,6 +100,8 @@ class BrokerReply:
     frame: Frame
     process_id: int = 0
     process_name: str | None = None
+    client_handle: int = 0
+    client_kind: str = "tsf"
 
 
 class WindowsNamedPipeBroker:
@@ -135,6 +138,7 @@ class WindowsNamedPipeBroker:
                     {
                         "process_id": client.process_id,
                         "process_name": client.process_name or "unknown",
+                        "client_kind": client.client_kind,
                     }
                 )
             return tuple(snapshots)
@@ -223,13 +227,25 @@ class WindowsNamedPipeBroker:
             return False
         return self.client_count > 0
 
-    async def request(self, frame: Frame, timeout: float) -> BrokerReply | None:
+    async def request(
+        self,
+        frame: Frame,
+        timeout: float,
+        *,
+        client_handle: int | None = None,
+        client_kind: str | None = None,
+    ) -> BrokerReply | None:
         loop = self._loop or asyncio.get_running_loop()
         key = (frame.session_id, frame.revision, int(frame.operation))
         future: asyncio.Future[BrokerReply | None] = loop.create_future()
         encoded = encode_frame(frame)
         with self._clients_lock:
-            clients = list(self._clients.values())
+            clients = [
+                client
+                for client in self._clients.values()
+                if (client_handle is None or client.handle == client_handle)
+                and (client_kind is None or client.client_kind == client_kind)
+            ]
             if not clients:
                 return None
             pending = _PendingRequest(
@@ -254,6 +270,21 @@ class WindowsNamedPipeBroker:
             return None
         finally:
             self._remove_pending(key, pending)
+
+    async def acquire(self, frame: Frame, timeout: float) -> BrokerReply | None:
+        """Prefer a focused VS Code companion, then fall back to native TSF."""
+        preferred = await self.request(
+            frame,
+            timeout=max(0.01, timeout / 2),
+            client_kind="vscode-companion/1",
+        )
+        if preferred is not None and preferred.frame.status == int(Status.APPLIED):
+            return preferred
+        return await self.request(
+            frame,
+            timeout=max(0.01, timeout / 2),
+            client_kind="tsf",
+        )
 
     def broadcast(self, frame: Frame) -> int:
         encoded = encode_frame(frame)
@@ -597,11 +628,13 @@ class WindowsNamedPipeBroker:
                 if frame.operation == int(Operation.HELLO):
                     client.process_id = int(frame.status)
                     client.process_name = self._safe_process_name(client.process_id)
+                    client.client_kind = frame.text or "tsf"
                     trace(
                         _LOGGER,
-                        "TIP connected pid=%d process=%s handle=%d clients=%d",
+                        "TIP connected pid=%d process=%s kind=%s handle=%d clients=%d",
                         client.process_id,
                         client.process_name or "unknown",
+                        client.client_kind,
                         client.handle,
                         self.client_count,
                     )
@@ -661,6 +694,8 @@ class WindowsNamedPipeBroker:
                 frame,
                 process_id=client.process_id if client is not None else 0,
                 process_name=client.process_name if client is not None else None,
+                client_handle=client_handle,
+                client_kind=client.client_kind if client is not None else "tsf",
             )
         with self._pending_lock:
             requests = list(self._pending.get(key, ()))

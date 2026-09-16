@@ -27,6 +27,7 @@ class Operation(IntEnum):
     TRACKING_SNAPSHOT = 11
     NATIVE_DIAGNOSTIC = 12
     TRACKING_REBASE = 13
+    STOP_TRACKING = 14
     ACK_FLAG = 0x8000
 
 

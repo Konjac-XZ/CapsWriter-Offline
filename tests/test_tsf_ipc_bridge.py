@@ -84,6 +84,31 @@ class FakeBroker:
         self.event_handler(frame)
 
 
+class AffinityBroker(FakeBroker):
+    def __init__(self):
+        super().__init__(process_id=222, process_name="Code.exe")
+        self.client_handles = []
+
+    async def acquire(self, frame, timeout):
+        self.frames.append(frame)
+        return BrokerReply(
+            Frame(
+                int(Operation.ACK_FLAG) | int(frame.operation),
+                frame.session_id,
+                frame.revision,
+                status=Status.APPLIED,
+            ),
+            process_id=self.process_id,
+            process_name=self.process_name,
+            client_handle=77,
+            client_kind="vscode-companion/1",
+        )
+
+    async def request(self, frame, timeout, *, client_handle=None):
+        self.client_handles.append(client_handle)
+        return await super().request(frame, timeout)
+
+
 @pytest.fixture
 def enable_bridge(monkeypatch):
     monkeypatch.setattr("src.tsf_ipc.bridge.platform.system", lambda: "Windows")
@@ -131,6 +156,27 @@ def test_bridge_sends_full_text_revisions_then_commits(enable_bridge):
         CompositionStyle.POLISHING,
         0,
     ]
+
+
+def test_bridge_keeps_the_acquired_companion_handle_for_the_session(enable_bridge):
+    broker = AffinityBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("task-1", "第一版") is True
+        assert await bridge.begin_or_revise("task-1", "第二版") is True
+        assert await bridge.commit("task-1", "第二版") is True
+
+    asyncio.run(exercise())
+
+    assert [frame.operation for frame in broker.frames] == [
+        Operation.QUERY_CONTEXT,
+        Operation.BEGIN,
+        Operation.REVISE,
+        Operation.REVISE,
+        Operation.COMMIT,
+    ]
+    assert broker.client_handles == [77, 77, 77, 77]
 
 
 def test_bridge_exposes_broker_lifecycle(enable_bridge):
