@@ -1,8 +1,16 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const net = require('node:net');
 const vscode = require('vscode');
 const { rebaseRange } = require('./range');
+const {
+  chunkSymbolRecords,
+  MAX_TARGETED_SYMBOLS,
+  namingStyleProfile,
+  normalizeSymbolRecords,
+  workspaceSymbolRecallQueries,
+} = require('./symbols');
 
 const PIPE_NAME = String.raw`\\.\pipe\CapsWriter.TsfSpeechTip.v1`;
 const MAGIC = 0x50545743;
@@ -23,6 +31,9 @@ const OP = {
   TRACKING_SNAPSHOT: 11,
   TRACKING_REBASE: 13,
   STOP_TRACKING: 14,
+  WORKSPACE_SYMBOL_BATCH: 15,
+  WORKSPACE_SYMBOL_COMMIT: 16,
+  QUERY_WORKSPACE_SYMBOL_CONTEXT: 17,
 };
 const STATUS = {
   APPLIED: 0,
@@ -45,6 +56,15 @@ let tracking;
 let changeSubscription;
 let transcriptionDecoration;
 let polishingDecoration;
+let symbolRefreshTimer;
+let symbolRetryTimer;
+let symbolRefreshRunning = false;
+let symbolRefreshQueued = false;
+let emptySymbolRefreshes = 0;
+let latestSymbolSnapshot;
+
+const EMPTY_SYMBOL_RETRY_MS = 5000;
+const MAX_EMPTY_SYMBOL_REFRESHES = 24;
 
 function encodeFrame(operation, session, revision, text = '', status = 0) {
   const payload = Buffer.from(text, 'utf16le');
@@ -63,6 +83,100 @@ function writeFrame(operation, session, revision, text = '', status = 0) {
   if (socket?.writable) {
     socket.write(encodeFrame(operation, session, revision, text, status));
   }
+}
+
+function sendWorkspaceSymbolSnapshot() {
+  if (!latestSymbolSnapshot || !socket?.writable) {
+    return;
+  }
+  latestSymbolSnapshot.batches.forEach((batch, revision) => {
+    writeFrame(
+      OP.WORKSPACE_SYMBOL_BATCH,
+      latestSymbolSnapshot.session,
+      BigInt(revision),
+      batch,
+    );
+  });
+  writeFrame(
+    OP.WORKSPACE_SYMBOL_COMMIT,
+    latestSymbolSnapshot.session,
+    BigInt(latestSymbolSnapshot.batches.length),
+    JSON.stringify({
+      batches: latestSymbolSnapshot.batches.length,
+      symbols: latestSymbolSnapshot.symbols,
+    }),
+  );
+}
+
+function publishWorkspaceSymbols(records) {
+  const styleProfile = namingStyleProfile(records);
+  latestSymbolSnapshot = {
+    session: crypto.randomBytes(16),
+    batches: chunkSymbolRecords(records),
+    symbols: records.length,
+    namingStyleProfile: styleProfile,
+    namingStyles: styleProfile.map(([style]) => style),
+  };
+  sendWorkspaceSymbolSnapshot();
+}
+
+async function refreshWorkspaceSymbols() {
+  if (symbolRefreshRunning) {
+    symbolRefreshQueued = true;
+    return;
+  }
+  symbolRefreshRunning = true;
+  try {
+    const workspaceSymbolsPromise = vscode.commands.executeCommand(
+      'vscode.executeWorkspaceSymbolProvider',
+      '',
+    ).catch(() => []);
+    const documents = [];
+    const seen = new Set();
+    for (const editor of vscode.window.visibleTextEditors) {
+      const uri = editor.document.uri.toString();
+      if (seen.has(uri)) {
+        continue;
+      }
+      seen.add(uri);
+      const items = await vscode.commands.executeCommand(
+        'vscode.executeDocumentSymbolProvider',
+        editor.document.uri,
+      ).catch(() => []);
+      documents.push({ uri, items: items || [] });
+    }
+    const documentRecords = normalizeSymbolRecords([], documents);
+    if (documentRecords.length && !latestSymbolSnapshot?.symbols) {
+      publishWorkspaceSymbols(documentRecords);
+    }
+
+    const workspaceSymbols = await workspaceSymbolsPromise;
+    const records = normalizeSymbolRecords(workspaceSymbols || [], documents);
+    if (records.length) {
+      emptySymbolRefreshes = 0;
+      clearTimeout(symbolRetryTimer);
+      publishWorkspaceSymbols(records);
+    } else if (emptySymbolRefreshes < MAX_EMPTY_SYMBOL_REFRESHES) {
+      emptySymbolRefreshes += 1;
+      clearTimeout(symbolRetryTimer);
+      symbolRetryTimer = setTimeout(() => scheduleSymbolRefresh(0), EMPTY_SYMBOL_RETRY_MS);
+    } else if (!latestSymbolSnapshot) {
+      publishWorkspaceSymbols([]);
+    }
+  } finally {
+    symbolRefreshRunning = false;
+    if (symbolRefreshQueued) {
+      symbolRefreshQueued = false;
+      scheduleSymbolRefresh();
+    }
+  }
+}
+
+function scheduleSymbolRefresh(delay = 1000) {
+  clearTimeout(symbolRefreshTimer);
+  symbolRefreshTimer = setTimeout(() => {
+    refreshWorkspaceSymbols().catch(() => {});
+  }, delay);
 }
 
 function reply(frame, status, text = '') {
@@ -315,6 +429,48 @@ async function handle(frame) {
       );
       break;
     }
+    case OP.QUERY_WORKSPACE_SYMBOL_CONTEXT: {
+      if (!latestSymbolSnapshot) {
+        reply(frame, STATUS.NO_CONTEXT);
+        break;
+      }
+      const targetedSymbols = (
+        await Promise.all(
+          workspaceSymbolRecallQueries(frame.text, 12, latestSymbolSnapshot.namingStyles)
+            .map((query) => vscode.commands.executeCommand(
+            'vscode.executeWorkspaceSymbolProvider',
+            query,
+          ).catch(() => [])),
+        )
+      ).flat();
+      const targetedRecords = normalizeSymbolRecords(targetedSymbols, [])
+        .slice(0, MAX_TARGETED_SYMBOLS);
+      const editor = vscode.window.activeTextEditor;
+      reply(
+        frame,
+        STATUS.APPLIED,
+        JSON.stringify({
+          snapshot: latestSymbolSnapshot.session.toString('hex'),
+          workspace_name: vscode.workspace.name,
+          workspace_folders: (vscode.workspace.workspaceFolders || [])
+            .map((folder) => folder.name)
+            .slice(0, 16),
+          remote_name: vscode.env.remoteName,
+          active_language: editor?.document.languageId,
+          symbol_count: latestSymbolSnapshot.symbols,
+          active_uri: editor?.document.uri.toString(),
+          visible_uris: vscode.window.visibleTextEditors
+            .map((item) => item.document.uri.toString())
+            .slice(0, 64),
+          naming_styles: latestSymbolSnapshot.namingStyles,
+          naming_style_profile: Object.fromEntries(
+            latestSymbolSnapshot.namingStyleProfile,
+          ),
+          symbols: targetedRecords,
+        }),
+      );
+      break;
+    }
     case OP.BEGIN:
       await begin(frame);
       break;
@@ -379,6 +535,7 @@ function connect() {
   socket.on('connect', () => {
     incoming = Buffer.alloc(0);
     writeFrame(OP.HELLO, Buffer.alloc(16), 0n, 'vscode-companion/1', process.pid);
+    sendWorkspaceSymbolSnapshot();
   });
   socket.on('data', parseIncoming);
   socket.on('error', () => {});
@@ -435,13 +592,26 @@ function activate(context) {
     borderWidth: '0 0 1px 0',
   });
   changeSubscription = vscode.workspace.onDidChangeTextDocument(onDocumentChanged);
-  context.subscriptions.push(changeSubscription, transcriptionDecoration, polishingDecoration);
+  context.subscriptions.push(
+    changeSubscription,
+    vscode.workspace.onDidSaveTextDocument(() => scheduleSymbolRefresh()),
+    vscode.workspace.onDidCreateFiles(() => scheduleSymbolRefresh()),
+    vscode.workspace.onDidDeleteFiles(() => scheduleSymbolRefresh()),
+    vscode.workspace.onDidRenameFiles(() => scheduleSymbolRefresh()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => scheduleSymbolRefresh()),
+    transcriptionDecoration,
+    polishingDecoration,
+  );
+  publishWorkspaceSymbols([]);
   connect();
+  scheduleSymbolRefresh(0);
 }
 
 function deactivate() {
   stopped = true;
   clearTimeout(reconnectTimer);
+  clearTimeout(symbolRefreshTimer);
+  clearTimeout(symbolRetryTimer);
   socket?.destroy();
   clearDecoration(active);
   changeSubscription?.dispose();

@@ -27,6 +27,9 @@ enum class Operation : std::uint16_t {
     NativeDiagnostic = 12,
     TrackingRebase = 13,
     StopTracking = 14,
+    WorkspaceSymbolBatch = 15,
+    WorkspaceSymbolCommit = 16,
+    QueryWorkspaceSymbolContext = 17,
     AckFlag = 0x8000,
 };
 

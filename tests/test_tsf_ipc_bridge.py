@@ -6,6 +6,10 @@ import uuid
 import pytest
 
 from src.infra.runtime_logging import TRACE_LEVEL
+from src.polish.workspace_symbols import (
+    WORKSPACE_SYMBOL_CACHE,
+    WorkspaceSymbolContext,
+)
 from src.tsf_ipc.bridge import TsfSpeechTipBridge
 from src.tsf_ipc.context_snapshot import encode_context_snapshot
 from src.tsf_ipc.protocol import (
@@ -45,6 +49,7 @@ class FakeBroker:
         self.process_id = process_id
         self.process_name = process_name
         self.response_text = response_text
+        self.client_kinds = []
 
     def start(self, loop=None):
         return True
@@ -52,8 +57,16 @@ class FakeBroker:
     def stop(self):
         return None
 
-    async def request(self, frame, timeout):
+    async def request(
+        self,
+        frame,
+        timeout,
+        *,
+        client_handle=None,
+        client_kind=None,
+    ):
         self.frames.append(frame)
+        self.client_kinds.append(client_kind)
         responses = self.responses.get(int(frame.operation))
         response = responses.pop(0) if responses else self.default_status
         if isinstance(response, Exception):
@@ -104,9 +117,21 @@ class AffinityBroker(FakeBroker):
             client_kind="vscode-companion/1",
         )
 
-    async def request(self, frame, timeout, *, client_handle=None):
+    async def request(
+        self,
+        frame,
+        timeout,
+        *,
+        client_handle=None,
+        client_kind=None,
+    ):
         self.client_handles.append(client_handle)
-        return await super().request(frame, timeout)
+        return await super().request(
+            frame,
+            timeout,
+            client_handle=client_handle,
+            client_kind=client_kind,
+        )
 
 
 @pytest.fixture
@@ -717,8 +742,20 @@ def test_empty_snapshot_stops_tracking_without_marking_history_deleted(
 
 def test_empty_snapshot_during_commit_does_not_reactivate_tracking(enable_bridge):
     class EmptyDuringCommitBroker(FakeBroker):
-        async def request(self, frame, timeout):
-            reply = await super().request(frame, timeout)
+        async def request(
+            self,
+            frame,
+            timeout,
+            *,
+            client_handle=None,
+            client_kind=None,
+        ):
+            reply = await super().request(
+                frame,
+                timeout,
+                client_handle=client_handle,
+                client_kind=client_kind,
+            )
             if frame.operation == int(Operation.COMMIT):
                 self.emit_event(
                     Frame(
@@ -1051,6 +1088,97 @@ def test_bridge_rejects_invalid_context_payload(enable_bridge):
     bridge = TsfSpeechTipBridge(FakeBroker(response_text="invalid"))
 
     assert asyncio.run(bridge.query_context()) is None
+
+
+def test_bridge_queries_symbol_context_only_from_vscode_companion(enable_bridge):
+    snapshot_id = uuid.uuid4()
+    broker = FakeBroker(
+        response_text=json.dumps(
+            {
+                "snapshot": snapshot_id.hex,
+                "active_uri": "vscode-remote://ssh/project/main.py",
+                "visible_uris": ["vscode-remote://ssh/project/main.py"],
+            }
+        )
+    )
+    bridge = TsfSpeechTipBridge(broker)
+
+    context = asyncio.run(bridge.query_workspace_symbol_context())
+
+    assert context is not None
+    assert context.snapshot_id == snapshot_id
+    assert broker.client_kinds == ["vscode-companion/1"]
+    assert [frame.operation for frame in broker.frames] == [
+        Operation.QUERY_WORKSPACE_SYMBOL_CONTEXT
+    ]
+
+
+def test_bridge_collects_symbol_context_from_every_vscode_companion(enable_bridge):
+    snapshot_ids = (uuid.uuid4(), uuid.uuid4())
+
+    class MultiWorkspaceBroker(FakeBroker):
+        async def request_all(self, frame, _timeout, *, client_kind=None):
+            self.frames.append(frame)
+            self.client_kinds.append(client_kind)
+            return tuple(
+                BrokerReply(
+                    Frame(
+                        int(Operation.ACK_FLAG) | int(frame.operation),
+                        frame.session_id,
+                        frame.revision,
+                        text=json.dumps({"snapshot": snapshot_id.hex}),
+                        status=Status.APPLIED,
+                    ),
+                    client_handle=index,
+                    client_kind="vscode-companion/1",
+                )
+                for index, snapshot_id in enumerate(snapshot_ids, start=1)
+            )
+
+    broker = MultiWorkspaceBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    contexts = asyncio.run(
+        bridge.query_workspace_symbol_contexts("register validator controller tools")
+    )
+
+    assert tuple(context.snapshot_id for context in contexts) == snapshot_ids
+    assert broker.client_kinds == ["vscode-companion/1"]
+    assert [frame.operation for frame in broker.frames] == [
+        Operation.QUERY_WORKSPACE_SYMBOL_CONTEXT
+    ]
+    assert broker.frames[0].text == "register validator controller tools"
+
+
+def test_bridge_commits_unsolicited_workspace_symbol_batches():
+    WORKSPACE_SYMBOL_CACHE.clear()
+    broker = FakeBroker()
+    TsfSpeechTipBridge(broker)
+    snapshot_id = uuid.uuid4()
+
+    broker.emit_event(
+        Frame(
+            Operation.WORKSPACE_SYMBOL_BATCH,
+            snapshot_id,
+            0,
+            json.dumps([["run_low_level_round", 6, "file:///main.py"]]),
+        )
+    )
+    broker.emit_event(
+        Frame(
+            Operation.WORKSPACE_SYMBOL_COMMIT,
+            snapshot_id,
+            1,
+            json.dumps({"batches": 1, "symbols": 1}),
+        )
+    )
+
+    matches = WORKSPACE_SYMBOL_CACHE.retrieve(
+        "run low level round",
+        WorkspaceSymbolContext(snapshot_id),
+    )
+    assert matches[0].symbols == ("run_low_level_round",)
+    WORKSPACE_SYMBOL_CACHE.clear()
 
 
 def test_context_query_waits_for_first_foreground_tip_connection(enable_bridge):

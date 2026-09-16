@@ -1437,6 +1437,7 @@ def _build_messages(
     active_textbox_state: ActiveTextBoxState | None = None,
     markdown_context: MarkdownContext | None = None,
     context_rule_instructions: list[str] | None = None,
+    workspace_symbol_message: str | None = None,
 ) -> list[dict[str, str]]:
     messages: list[dict[str, str]] = []
     if prompt.strip():
@@ -1460,6 +1461,8 @@ def _build_messages(
                 "content": lexicon_message,
             }
         )
+    if workspace_symbol_message:
+        messages.append({"role": "user", "content": workspace_symbol_message})
     active_state_message = _format_active_textbox_state_message(active_textbox_state)
     if active_state_message:
         messages.append({"role": "user", "content": active_state_message})
@@ -1629,6 +1632,71 @@ async def polish_text(
     except Exception:
         learned_preference_message = None
 
+    workspace_symbol_message: str | None = None
+    try:
+        from src.polish.workspace_symbols import (
+            WORKSPACE_SYMBOL_CACHE,
+            format_workspace_symbol_message,
+            has_latin_identifier_fragment,
+        )
+        from src.tsf_ipc import get_tsf_speech_tip_bridge
+
+        symbol_started = time.perf_counter()
+        symbol_contexts = (
+            await get_tsf_speech_tip_bridge().query_workspace_symbol_contexts()
+            if has_latin_identifier_fragment(text)
+            else ()
+        )
+        symbol_matches = (
+            WORKSPACE_SYMBOL_CACHE.retrieve_many(text, symbol_contexts)
+            if symbol_contexts
+            else []
+        )
+        targeted_symbol_query = False
+        if symbol_contexts and not symbol_matches:
+            targeted_symbol_query = True
+            targeted_contexts = (
+                await get_tsf_speech_tip_bridge().query_workspace_symbol_contexts(text)
+            )
+            if targeted_contexts:
+                symbol_contexts = targeted_contexts
+                symbol_matches = WORKSPACE_SYMBOL_CACHE.retrieve_many(
+                    text,
+                    symbol_contexts,
+                )
+        workspace_symbol_message = format_workspace_symbol_message(
+            symbol_matches,
+            symbol_contexts,
+        )
+        symbol_log_args = (
+            len(symbol_matches),
+            workspace_symbol_message is not None,
+            targeted_symbol_query,
+            len(symbol_contexts),
+            (time.perf_counter() - symbol_started) * 1000.0,
+        )
+        if workspace_symbol_message:
+            _LOGGER.debug(
+                "Workspace symbol retrieval matched_phrases=%d attached=%s "
+                "targeted=%s companions=%d elapsed_ms=%.1f",
+                *symbol_log_args,
+            )
+        else:
+            trace(
+                _LOGGER,
+                "Workspace symbol retrieval matched_phrases=%d attached=%s "
+                "targeted=%s companions=%d elapsed_ms=%.1f",
+                *symbol_log_args,
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        trace(
+            _LOGGER,
+            "Workspace symbol retrieval unavailable error=%s",
+            type(exc).__name__,
+        )
+
     messages = _build_messages(
         context.prompt,
         text,
@@ -1645,6 +1713,7 @@ async def polish_text(
             context.cfg.get("context_rules"),
             context.active_textbox_state,
         ),
+        workspace_symbol_message,
     )
     state_cfg = context.cfg.get("active_textbox_state", {})
     state_enabled = bool(state_cfg.get("enabled", False))

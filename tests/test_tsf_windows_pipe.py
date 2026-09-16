@@ -12,6 +12,7 @@ import pytest
 from src.tsf_ipc.protocol import Frame, Operation, Status
 from src.tsf_ipc.windows_pipe import (
     PIPE_UNLIMITED_INSTANCES,
+    BrokerReply,
     WindowsNamedPipeBroker,
     _PipeClient,
 )
@@ -168,6 +169,39 @@ def test_request_without_clients_returns_immediately():
         assert await broker.request(request, timeout=1.0) is None
 
     asyncio.run(exercise())
+
+
+def test_request_all_queries_each_matching_client_concurrently(monkeypatch):
+    broker = WindowsNamedPipeBroker("unused")
+    broker._clients = {
+        1: _PipeClient(1, client_kind="vscode-companion/1"),
+        2: _PipeClient(2, client_kind="vscode-companion/1"),
+        3: _PipeClient(3, client_kind="tsf"),
+    }
+    requested_handles = []
+
+    async def fake_request(frame, _timeout, *, client_handle=None, client_kind=None):
+        requested_handles.append(client_handle)
+        await asyncio.sleep(0)
+        return BrokerReply(
+            Frame(
+                int(Operation.ACK_FLAG) | int(frame.operation),
+                frame.session_id,
+                frame.revision,
+                status=Status.APPLIED,
+            ),
+            client_handle=client_handle or 0,
+        )
+
+    monkeypatch.setattr(broker, "request", fake_request)
+    frame = Frame(Operation.QUERY_WORKSPACE_SYMBOL_CONTEXT, uuid.uuid4(), 1)
+
+    replies = asyncio.run(
+        broker.request_all(frame, 0.1, client_kind="vscode-companion/1")
+    )
+
+    assert requested_handles == [1, 2]
+    assert [reply.client_handle for reply in replies] == [1, 2]
 
 
 def test_acquire_prefers_vscode_companion_and_returns_its_handle():

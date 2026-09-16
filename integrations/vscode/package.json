@@ -2,9 +2,10 @@
   "name": "capswriter-offline-companion",
   "displayName": "CapsWriter Offline Companion",
   "description": "Reliable CapsWriter input and correction tracking for VS Code editors.",
-  "version": "0.1.0",
+  "version": "0.1.10",
   "publisher": "capswriter-offline",
   "license": "MIT",
+  "icon": "icon.png",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -23,6 +24,8 @@
   },
   "files": [
     "extension.js",
-    "range.js"
+    "icon.png",
+    "range.js",
+    "symbols.js"
   ]
 }

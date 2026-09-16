@@ -8,7 +8,7 @@ import platform
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from src.infra.config import config as Config
 from src.infra.runtime_logging import TRACE_LEVEL, log_event, trace
@@ -38,6 +38,9 @@ from .text_reconciler import (
 )
 from .windows_pipe import BrokerReply, WindowsNamedPipeBroker
 
+if TYPE_CHECKING:
+    from src.polish.workspace_symbols import WorkspaceSymbolContext
+
 
 _LOGGER = logging.getLogger("capswriter.tsf.bridge")
 TRACKING_MAX_LIFETIME_SECONDS = 120.0
@@ -64,6 +67,7 @@ class SpeechTipBroker(Protocol):
         timeout: float,
         *,
         client_handle: int | None = None,
+        client_kind: str | None = None,
     ) -> BrokerReply | None: ...
 
     def broadcast(self, frame: Frame) -> int: ...
@@ -125,6 +129,21 @@ class TsfSpeechTipBridge:
             set_event_handler(self._handle_event)
 
     def _handle_event(self, frame: Frame) -> None:
+        if frame.operation in {
+            int(Operation.WORKSPACE_SYMBOL_BATCH),
+            int(Operation.WORKSPACE_SYMBOL_COMMIT),
+        }:
+            from src.polish.workspace_symbols import WORKSPACE_SYMBOL_CACHE
+
+            if frame.operation == int(Operation.WORKSPACE_SYMBOL_BATCH):
+                WORKSPACE_SYMBOL_CACHE.ingest_batch(
+                    frame.session_id,
+                    frame.revision,
+                    frame.text,
+                )
+            else:
+                WORKSPACE_SYMBOL_CACHE.commit(frame.session_id, frame.text)
+            return
         if frame.operation == int(Operation.NATIVE_DIAGNOSTIC):
             try:
                 payload = json.loads(frame.text)
@@ -802,6 +821,7 @@ class TsfSpeechTipBridge:
         *,
         timeout: float | None = None,
         client_handle: int = 0,
+        client_kind: str | None = None,
     ) -> BrokerReply | None:
         started = time.monotonic()
         clients_before = getattr(self._broker, "client_count", None)
@@ -810,6 +830,12 @@ class TsfSpeechTipBridge:
             if client_handle:
                 ack = await self._broker.request(
                     frame, request_timeout, client_handle=client_handle
+                )
+            elif client_kind:
+                ack = await self._broker.request(
+                    frame,
+                    request_timeout,
+                    client_kind=client_kind,
                 )
             else:
                 ack = await self._broker.request(frame, request_timeout)
@@ -882,6 +908,7 @@ class TsfSpeechTipBridge:
         if not self.enabled:
             trace(_LOGGER, "TSF context query unavailable reason=bridge_disabled")
             return None
+
         timeout = self._context_timeout()
         started = time.monotonic()
         if getattr(self._broker, "client_count", None) == 0:
@@ -948,6 +975,82 @@ class TsfSpeechTipBridge:
             )
             return None
 
+    async def query_workspace_symbol_contexts(
+        self,
+        text: str = "",
+    ) -> tuple[WorkspaceSymbolContext, ...]:
+        """Return every VS Code companion's small symbol-cache selector."""
+        from src.polish.workspace_symbols import decode_workspace_symbol_context
+
+        if not self.enabled:
+            return ()
+        frame = Frame(
+            Operation.QUERY_WORKSPACE_SYMBOL_CONTEXT,
+            uuid.uuid4(),
+            1,
+            text=text,
+        )
+        timeout = (
+            self._context_timeout() if text else min(self._context_timeout(), 0.15)
+        )
+        request_all = getattr(self._broker, "request_all", None)
+        if request_all is None:
+            reply = await self._request_applied(
+                frame,
+                timeout=timeout,
+                client_kind="vscode-companion/1",
+            )
+            replies = (reply,) if reply is not None else ()
+        else:
+            try:
+                replies = await request_all(
+                    frame,
+                    timeout,
+                    client_kind="vscode-companion/1",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - symbol context is optional
+                trace(
+                    _LOGGER,
+                    "Workspace symbol context query failed error=%s",
+                    type(exc).__name__,
+                )
+                return ()
+
+        contexts: list[WorkspaceSymbolContext] = []
+        for reply in replies:
+            reply_frame = reply.frame
+            if (
+                not reply_frame.text
+                or not reply_frame.is_ack
+                or reply_frame.acknowledged_operation != int(frame.operation)
+                or reply_frame.session_id != frame.session_id
+                or reply_frame.revision != frame.revision
+                or reply_frame.status != int(Status.APPLIED)
+            ):
+                continue
+            try:
+                contexts.append(decode_workspace_symbol_context(reply_frame.text))
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                trace(
+                    _LOGGER,
+                    "Workspace symbol context rejected error=%s",
+                    type(exc).__name__,
+                )
+        trace(
+            _LOGGER,
+            "Workspace symbol contexts collected companions=%d targeted_symbols=%d",
+            len(contexts),
+            sum(len(context.symbols) for context in contexts),
+        )
+        return tuple(contexts)
+
+    async def query_workspace_symbol_context(self) -> WorkspaceSymbolContext | None:
+        """Return one selector for compatibility with existing callers."""
+        contexts = await self.query_workspace_symbol_contexts()
+        return contexts[0] if contexts else None
+
     @staticmethod
     def _status_name(status: int) -> str:
         try:
@@ -988,7 +1091,10 @@ class TsfSpeechTipBridge:
         )
         if result == Status.APPLIED.name.lower():
             trace(_LOGGER, message, *args)
-        elif int(frame.operation) == int(Operation.TRACKING_REBASE):
+        elif int(frame.operation) in {
+            int(Operation.TRACKING_REBASE),
+            int(Operation.QUERY_WORKSPACE_SYMBOL_CONTEXT),
+        }:
             _LOGGER.debug(message, *args)
         else:
             _LOGGER.warning(message, *args)

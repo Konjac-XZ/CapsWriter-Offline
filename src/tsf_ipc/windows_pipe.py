@@ -271,6 +271,27 @@ class WindowsNamedPipeBroker:
         finally:
             self._remove_pending(key, pending)
 
+    async def request_all(
+        self,
+        frame: Frame,
+        timeout: float,
+        *,
+        client_kind: str | None = None,
+    ) -> tuple[BrokerReply, ...]:
+        """Request every matching client concurrently and retain all replies."""
+        with self._clients_lock:
+            handles = tuple(
+                client.handle
+                for client in self._clients.values()
+                if client_kind is None or client.client_kind == client_kind
+            )
+        if not handles:
+            return ()
+        replies = await asyncio.gather(
+            *(self.request(frame, timeout, client_handle=handle) for handle in handles)
+        )
+        return tuple(reply for reply in replies if reply is not None)
+
     async def acquire(self, frame: Frame, timeout: float) -> BrokerReply | None:
         """Prefer a focused VS Code companion, then fall back to native TSF."""
         preferred = await self.request(
