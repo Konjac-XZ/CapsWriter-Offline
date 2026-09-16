@@ -725,6 +725,11 @@ class TsfSpeechTipBridge:
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> bool:
         return self.enabled and self._broker.start(loop)
 
+    def reset_route_log(self) -> None:
+        reset = getattr(self._broker, "reset_vscode_route_log", None)
+        if reset is not None:
+            reset()
+
     @property
     def startup_error(self) -> Exception | None:
         return self._broker.startup_error

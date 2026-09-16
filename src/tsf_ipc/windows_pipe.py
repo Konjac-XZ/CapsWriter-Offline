@@ -140,6 +140,7 @@ class WindowsNamedPipeBroker:
         self._lifecycle_future: asyncio.Future[None] | None = None
         self._lifecycle_error: BaseException | None = None
         self._lifecycle_notified = threading.Event()
+        self._vscode_route_logged = False
 
     @property
     def client_count(self) -> int:
@@ -344,11 +345,11 @@ class WindowsNamedPipeBroker:
                 if preferred is not None and preferred.frame.status == int(
                     Status.APPLIED
                 ):
-                    _LOGGER.info(
+                    self._log_vscode_route(
                         "前台进程为 Code.exe，检测到 Monaco，使用 VS Code Companion 输入"
                     )
                     return preferred
-                _LOGGER.info(
+                self._log_vscode_route(
                     "前台进程为 Code.exe，检测到 Monaco，但 Companion 不可用，改用原生 TSF 输入"
                 )
             else:
@@ -356,7 +357,7 @@ class WindowsNamedPipeBroker:
                     state is not None
                     and (state.process_name or "").casefold() == "code.exe"
                 ):
-                    _LOGGER.info(
+                    self._log_vscode_route(
                         "前台进程为 Code.exe，未检测到 Monaco，使用原生 TSF 输入"
                     )
                 trace(
@@ -376,10 +377,18 @@ class WindowsNamedPipeBroker:
             and reply is not None
             and (reply.process_name or "").casefold() == "code.exe"
         ):
-            _LOGGER.info(
+            self._log_vscode_route(
                 "前台进程为 Code.exe，Companion 未连接，无法判断是否为 Monaco，使用原生 TSF 输入"
             )
         return reply
+
+    def _log_vscode_route(self, message: str) -> None:
+        log = _LOGGER.debug if self._vscode_route_logged else _LOGGER.info
+        self._vscode_route_logged = True
+        log(message)
+
+    def reset_vscode_route_log(self) -> None:
+        self._vscode_route_logged = False
 
     def broadcast(self, frame: Frame) -> int:
         encoded = encode_frame(frame)

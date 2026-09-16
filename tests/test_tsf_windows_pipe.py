@@ -314,6 +314,24 @@ def test_acquire_skips_vscode_companion_for_sidebar_input(monkeypatch, caplog):
     assert "前台进程为 Code.exe，未检测到 Monaco，使用原生 TSF 输入" in caplog.messages
 
 
+def test_vscode_route_logs_once_per_input_task(caplog):
+    broker = WindowsNamedPipeBroker("unused")
+
+    with caplog.at_level(logging.DEBUG, logger="capswriter.tsf.pipe"):
+        broker._log_vscode_route("native")
+        broker._log_vscode_route("companion")
+        broker.reset_vscode_route_log()
+        broker._log_vscode_route("native")
+        broker._log_vscode_route("native")
+
+    assert [record.levelno for record in caplog.records] == [
+        logging.INFO,
+        logging.DEBUG,
+        logging.INFO,
+        logging.DEBUG,
+    ]
+
+
 def test_negative_ack_waits_for_possible_applied_ack_from_another_client():
     async def exercise() -> None:
         broker = WindowsNamedPipeBroker("unused")

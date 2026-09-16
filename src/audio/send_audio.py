@@ -45,6 +45,7 @@ from src.transcribe.context_builder import (
 )
 from src.transcribe.providers import make_provider
 from src.transcribe.streaming import StreamingTranscriptionSession
+from src.tsf_ipc import get_tsf_speech_tip_bridge
 from src.polish.llm_polish import (
     PolishRequestContext,
     prefetch_request_context,
@@ -647,6 +648,7 @@ async def send_audio():
     task_id = str(uuid.uuid1())
     machine = TranscriptionTaskMachine(task_id, Cosmic.queue_out)
     await machine.begin()
+    get_tsf_speech_tip_bridge().reset_route_log()
     message_queued = False
     polish_prefetch_task: asyncio.Task | None = None
     archive_task: asyncio.Task[tuple[bytes, str, float, int, int]] | None = None
@@ -854,6 +856,7 @@ async def retry_latest_audio() -> None:
     task_id = str(uuid.uuid1())
     machine = TranscriptionTaskMachine(task_id, Cosmic.queue_out)
     await machine.begin()
+    get_tsf_speech_tip_bridge().reset_route_log()
     latest_path = get_latest_audio_path()
     if latest_path is None:
         logger.warning("没有可重试的最近录音")
