@@ -360,7 +360,7 @@ async def transcribe_with_retries(
     except Exception as exc:
         completed = time.time()
         _LOGGER.error(
-            "Gemini request preparation failed exception_type=%s",
+            "Gemini 请求准备失败 exception_type=%s",
             type(exc).__name__,
             exc_info=True,
         )

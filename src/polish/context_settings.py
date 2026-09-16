@@ -127,6 +127,14 @@ def set_history_context_enabled(enabled: bool) -> bool:
     return _set_section_bool("history", "enabled", enabled)
 
 
+def get_vscode_workspace_context_enabled(default: bool = True) -> bool:
+    return _get_section_bool("vscode_workspace_context", "enabled", default)
+
+
+def set_vscode_workspace_context_enabled(enabled: bool) -> bool:
+    return _set_section_bool("vscode_workspace_context", "enabled", enabled)
+
+
 def toggle_textbox_context_enabled() -> bool | None:
     current = get_textbox_context_enabled(default=False)
     next_enabled = not current

@@ -58,6 +58,11 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     )
     monkeypatch.setattr(
         service,
+        "get_active_input_device_name",
+        lambda: "USB Microphone (USB Condenser Microphone)",
+    )
+    monkeypatch.setattr(
+        service,
         "get_reflection_status_snapshot",
         lambda: {"enabled": True, "phase": "idle"},
     )
@@ -82,6 +87,9 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     assert models[0]["input_mode"] == "live_audio"
     assert snapshot["daily_input_count"] == 1234
     assert snapshot["session_constraint"] == "保持简短"
+    assert snapshot["active_input_device_name"] == (
+        "USB Microphone (USB Condenser Microphone)"
+    )
     assert cast(list[dict[str, Any]], snapshot["input_devices"])[0]["selected"] is True
     assert "api_key" not in repr(snapshot).casefold()
 

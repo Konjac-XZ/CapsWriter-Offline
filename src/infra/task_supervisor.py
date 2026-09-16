@@ -174,7 +174,7 @@ class TaskSupervisor:
         self._primary_failure = CriticalTaskFailure(name, error)
         self._accepting = False
         self._fatal_event.set()
-        _LOGGER.critical("Critical task failed task=%s", name, exc_info=error)
+        _LOGGER.critical("关键任务执行失败 task=%s", name, exc_info=error)
         current = asyncio.current_task()
         for task in tuple(self._tasks.values()):
             if task is not current and not task.done():
@@ -225,7 +225,7 @@ class TaskSupervisor:
                     raise
                 except Exception:
                     _LOGGER.warning(
-                        "Restartable task failed task=%s",
+                        "可重启任务执行失败 task=%s",
                         name,
                         exc_info=True,
                     )
@@ -278,7 +278,7 @@ class TaskSupervisor:
             self._health_callback(event)
         except Exception:
             _LOGGER.exception(
-                "Task health callback failed task=%s state=%s",
+                "任务健康状态回调失败 task=%s state=%s",
                 event.task,
                 event.state,
             )
@@ -292,7 +292,7 @@ class TaskSupervisor:
         except asyncio.CancelledError:
             return
         if error is not None:
-            _LOGGER.error("One-shot task failed task=%s", name, exc_info=error)
+            _LOGGER.error("一次性任务执行失败 task=%s", name, exc_info=error)
 
     def _discard(self, name: str, task: asyncio.Task[Any]) -> None:
         if self._tasks.get(name) is task:

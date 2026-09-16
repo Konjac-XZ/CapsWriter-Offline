@@ -251,7 +251,7 @@ async def _incremental_results_run(
                     )
     except Exception as exc:
         completed = time.time()
-        logger.exception("Replicate streaming transcription failed")
+        logger.exception("Replicate 流式转录失败")
         return _failure_result(
             exc,
             time_start,
@@ -301,7 +301,7 @@ async def _nonstream_run(
         )
     except Exception as exc:
         t_complete = time.time()
-        logger.exception("Replicate transcription failed")
+        logger.exception("Replicate 转录失败")
         return _failure_result(
             exc,
             time_start,
@@ -421,7 +421,7 @@ async def transcribe_with_retries(
         payload_bytes = _payload_bytes(payload_buf)
     except Exception as exc:
         completed = time.time()
-        logger.exception("Replicate request preparation failed")
+        logger.exception("Replicate 请求准备失败")
         return _failure_result(exc, time_start, None, completed)
 
     transport_mode = _get_audio_transport_mode()
@@ -478,7 +478,7 @@ async def transcribe_with_retries(
         except Exception as exc:
             completed = time.time()
             logger.exception(
-                "Replicate transcription attempt failed",
+                "Replicate 转录尝试失败",
                 extra={"attempt": attempt + 1, "max_retries": max_retries},
             )
             last_result = _failure_result(exc, time_start, None, completed)

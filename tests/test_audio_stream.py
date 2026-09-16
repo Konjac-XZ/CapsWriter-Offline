@@ -108,6 +108,7 @@ def test_custom_input_uses_wasapi_and_persists_selection(monkeypatch) -> None:
 
     assert persisted == [(audio.INPUT_DEVICE_STATE_KEY, "new")]
     assert snapshot[1]["selected"] is True
+    assert audio.get_active_input_device_name() == "Wireless Mic Rx"
     cast(Mock, audio.stream_open).assert_called_once_with(selected)
 
 
@@ -239,11 +240,10 @@ def test_notification_filters_default_role_and_never_opens_stream() -> None:
 def test_channel_changes_keep_one_queue_format(monkeypatch) -> None:
     queue = asyncio.Queue()
     monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
-    monkeypatch.setattr(Cosmic, "loop", cast(Any, object()))
+    loop = Mock()
+    loop.call_soon_threadsafe.side_effect = lambda callback, *args: callback(*args)
+    monkeypatch.setattr(Cosmic, "loop", loop)
     monkeypatch.setattr(Cosmic, "first_audio_seen", True)
-    monkeypatch.setattr(
-        audio, "submit_coroutine_threadsafe", lambda coro, *a, **kw: asyncio.run(coro)
-    )
     Cosmic.on = True
     audio.record_callback(
         np.array([[1], [0]], dtype=np.float32), 2, None, cast(Any, None)
@@ -261,11 +261,6 @@ def test_callback_status_warning_is_deferred_and_throttled(monkeypatch) -> None:
     monkeypatch.setattr(Cosmic, "loop", loop)
     monkeypatch.setattr(Cosmic, "queue_in", asyncio.Queue(), raising=False)
     monkeypatch.setattr(Cosmic, "first_audio_seen", True)
-    monkeypatch.setattr(
-        audio,
-        "submit_coroutine_threadsafe",
-        lambda coroutine, *_args, **_kwargs: coroutine.close(),
-    )
     monkeypatch.setattr(audio.time, "time", Mock(side_effect=[10.0, 12.0, 16.0]))
     Cosmic.on = True
     status = Mock()
@@ -276,8 +271,13 @@ def test_callback_status_warning_is_deferred_and_throttled(monkeypatch) -> None:
     audio.record_callback(data, 1, None, status)
     audio.record_callback(data, 1, None, status)
 
-    assert loop.call_soon_threadsafe.call_count == 2
-    assert loop.call_soon_threadsafe.call_args.args[2] == "input overflow"
+    warnings = [
+        call
+        for call in loop.call_soon_threadsafe.call_args_list
+        if call.args[0] == audio._LOGGER.warning
+    ]
+    assert len(warnings) == 2
+    assert warnings[-1].args[2] == "input overflow"
 
 
 def test_old_callbacks_and_intentional_close_do_not_trigger_recovery(
@@ -292,6 +292,7 @@ def test_old_callbacks_and_intentional_close_do_not_trigger_recovery(
     monkeypatch.setattr(audio, "record_callback", callback)
     Cosmic.stream = _REAL_STREAM_OPEN()
     assert ctor.call_args.kwargs["device"] == 17
+    assert ctor.call_args.kwargs["blocksize"] == 800
     old_callback = ctor.call_args.kwargs["callback"]
     old_finished = ctor.call_args.kwargs["finished_callback"]
     audio._running = True

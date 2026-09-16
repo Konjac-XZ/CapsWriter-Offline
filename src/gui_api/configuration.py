@@ -7,9 +7,11 @@ from src.polish.context_settings import (
     get_active_textbox_state_enabled,
     get_history_context_enabled,
     get_textbox_context_enabled,
+    get_vscode_workspace_context_enabled,
     set_active_textbox_state_enabled,
     set_history_context_enabled,
     set_textbox_context_enabled,
+    set_vscode_workspace_context_enabled,
 )
 from src.polish.llm_polish import (
     get_polish_model_name,
@@ -43,6 +45,7 @@ def get_configuration_snapshot() -> dict[str, object]:
         "history_context_enabled": get_history_context_enabled(default=False),
         "textbox_context_enabled": get_textbox_context_enabled(default=False),
         "active_textbox_state_enabled": get_active_textbox_state_enabled(default=False),
+        "vscode_workspace_context_enabled": get_vscode_workspace_context_enabled(),
         "vision_context_enabled": is_vision_context_enabled(),
         "lexicon_text": get_lexicon_editor_text(),
     }
@@ -92,11 +95,15 @@ def update_context_setting(name: str, enabled: bool) -> dict[str, object]:
             set_active_textbox_state_enabled,
             lambda: get_active_textbox_state_enabled(default=False),
         ),
+        "vscode_workspace": (
+            set_vscode_workspace_context_enabled,
+            get_vscode_workspace_context_enabled,
+        ),
         "vision": (set_vision_context_enabled, is_vision_context_enabled),
     }
     setting = settings.get(name)
     if setting is None:
-        _LOGGER.warning("Context setting rejected name=%s reason=unsupported", name)
+        _LOGGER.warning("上下文设置被拒绝 name=%s reason=unsupported", name)
         raise ValueError(f"unsupported context setting: {name}")
     setter, getter = setting
     trace(
@@ -107,7 +114,7 @@ def update_context_setting(name: str, enabled: bool) -> dict[str, object]:
     )
     if not setter(enabled):
         _LOGGER.error(
-            "Context setting update failed name=%s enabled=%s stage=write",
+            "上下文设置更新失败 name=%s enabled=%s stage=write",
             name,
             enabled,
         )
@@ -115,7 +122,7 @@ def update_context_setting(name: str, enabled: bool) -> dict[str, object]:
     persisted = bool(getter())
     if persisted != enabled:
         _LOGGER.error(
-            "Context setting update failed name=%s requested=%s persisted=%s stage=readback",
+            "上下文设置更新后校验失败 name=%s requested=%s persisted=%s stage=readback",
             name,
             enabled,
             persisted,

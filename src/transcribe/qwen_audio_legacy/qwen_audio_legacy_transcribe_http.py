@@ -469,7 +469,7 @@ async def transcribe_with_retries(
                 detail=f"{exc.__class__.__name__}: {exc}",
             )
             _LOGGER.warning(
-                "qwen-audio-legacy network issue attempt=%s max_retries=%s error=%s",
+                "qwen-audio-legacy 网络异常 attempt=%s max_retries=%s error=%s",
                 attempt + 1,
                 max_retries,
                 exc,
@@ -484,7 +484,7 @@ async def transcribe_with_retries(
                 except Exception:
                     pass
         if attempt + 1 >= max(1, max_retries):
-            _LOGGER.error("qwen-audio-legacy reached max retry count")
+            _LOGGER.error("qwen-audio-legacy 已达到最大重试次数")
             break
         delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
         import asyncio
@@ -492,9 +492,7 @@ async def transcribe_with_retries(
         await asyncio.sleep(delay)
 
     if not text_result:
-        _LOGGER.warning(
-            "qwen-audio-legacy returned empty transcript status=%s", status_code
-        )
+        _LOGGER.warning("qwen-audio-legacy 返回了空转录结果 status=%s", status_code)
     timing = TranscriptionTiming(time_start, t_submit, t_complete)
     if text_result:
         return TranscriptionResult.success(
@@ -507,7 +505,7 @@ async def transcribe_with_retries(
             _LOGGER,
             "ERROR",
             "transcription.request_failed",
-            "Qwen Audio Legacy transcription request failed",
+            "Qwen Audio Legacy 转录请求失败",
             last_exception,
             provider_id="qwen-audio-legacy",
         )

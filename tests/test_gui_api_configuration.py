@@ -99,6 +99,24 @@ def test_native_gui_adds_active_textbox_state_setting_to_older_config(
     )
 
 
+def test_native_gui_can_disable_vscode_workspace_context(monkeypatch, tmp_path: Path):
+    config_path = tmp_path / "polish.yaml"
+    config_path.write_text(
+        "vscode_workspace_context:\n  enabled: true\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(context_settings, "polish_config_path", lambda: config_path)
+    monkeypatch.setattr(llm_polish, "reload_polish_config", lambda: True)
+
+    result = configuration.update_context_setting("vscode_workspace", False)
+
+    assert result == {
+        "name": "vscode_workspace",
+        "enabled": False,
+        "apply_mode": "immediate",
+    }
+    assert context_settings.get_vscode_workspace_context_enabled() is False
+
+
 def test_context_setting_rejects_readback_mismatch(monkeypatch, caplog):
     monkeypatch.setattr(
         configuration,

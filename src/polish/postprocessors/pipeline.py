@@ -54,7 +54,7 @@ def run_polish_postprocessors(
                 _LOGGER,
                 "WARNING",
                 "polish.postprocessor_failed",
-                "Polish postprocessor failed; preserving its input",
+                "润色后处理器执行失败，保留原输入",
                 processor=processor.name,
                 error_type=type(exc).__name__,
             )
@@ -65,7 +65,7 @@ def run_polish_postprocessors(
                 _LOGGER,
                 "WARNING",
                 "polish.postprocessor_invalid_result",
-                "Polish postprocessor returned a non-string result; preserving its input",
+                "润色后处理器返回了非字符串结果，保留原输入",
                 processor=processor.name,
                 result_type=type(candidate).__name__,
             )
@@ -75,7 +75,7 @@ def run_polish_postprocessors(
                 _LOGGER,
                 "WARNING",
                 "polish.postprocessor_empty_result",
-                "Polish postprocessor returned empty text; preserving its input",
+                "润色后处理器返回了空文本，保留原输入",
                 processor=processor.name,
             )
             continue

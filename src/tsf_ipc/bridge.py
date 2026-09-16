@@ -169,7 +169,7 @@ class TsfSpeechTipBridge:
                     _LOGGER,
                     "WARNING",
                     "tsf.native_diagnostic_invalid",
-                    "Received an invalid native TSF diagnostic frame",
+                    "收到无效的原生 TSF 诊断帧",
                     error_type=type(exc).__name__,
                     payload_chars=len(frame.text),
                 )
@@ -218,7 +218,7 @@ class TsfSpeechTipBridge:
             self._rollback_failed_tasks.add(state.task_id)
             self._rollback_confirmed_tasks.discard(state.task_id)
         _LOGGER.warning(
-            "TSF composition terminated session=%s revision=%d rollback=%s "
+            "TSF 输入会话已终止 session=%s revision=%d rollback=%s "
             "trusted=%s host=%s processor=%s",
             frame.session_id.hex[:8],
             frame.revision,
@@ -235,7 +235,7 @@ class TsfSpeechTipBridge:
             kind = TrackingSnapshotKind(frame.status)
         except (ValueError, UnicodeError):
             _LOGGER.exception(
-                "TSF tracking snapshot rejected session=%s revision=%d",
+                "TSF 跟踪快照被拒绝 session=%s revision=%d",
                 frame.session_id.hex[:8],
                 frame.revision,
             )
@@ -254,8 +254,7 @@ class TsfSpeechTipBridge:
         if kind is TrackingSnapshotKind.BASELINE:
             if session_id != self._active_tracked_session_id:
                 _LOGGER.warning(
-                    "TSF tracking baseline ignored inactive session=%s "
-                    "active_session=%s",
+                    "已忽略非活动会话的 TSF 跟踪基线 session=%s active_session=%s",
                     frame.session_id.hex[:8],
                     (
                         self._active_tracked_session_id[:8]
@@ -273,7 +272,7 @@ class TsfSpeechTipBridge:
             return
         if session_id != self._active_tracked_session_id:
             _LOGGER.warning(
-                "TSF tracking snapshot ignored inactive session=%s active_session=%s",
+                "已忽略非活动会话的 TSF 跟踪快照 session=%s active_session=%s",
                 frame.session_id.hex[:8],
                 (
                     self._active_tracked_session_id[:8]
@@ -449,7 +448,7 @@ class TsfSpeechTipBridge:
             matched = update_finalized_text(session_id, normalized_text)
         except Exception:  # noqa: BLE001 - edit feedback is best-effort
             _LOGGER.exception(
-                "Failed to update reconciled TSF history session=%s", session_id[:8]
+                "更新已协调的 TSF 历史记录失败 session=%s", session_id[:8]
             )
             self._stop_tracking(session_id, reason="history_update_failed")
             return
@@ -642,9 +641,7 @@ class TsfSpeechTipBridge:
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - tracking recovery is best-effort
-            _LOGGER.exception(
-                "TSF tracking rebase worker failed session=%s", session_id[:8]
-            )
+            _LOGGER.exception("TSF 跟踪重定位任务失败 session=%s", session_id[:8])
         finally:
             current_task = asyncio.current_task()
             if self._tracking_rebase_tasks.get(session_id) is current_task:
@@ -967,7 +964,7 @@ class TsfSpeechTipBridge:
             return snapshot
         except ValueError as exc:
             _LOGGER.warning(
-                "TSF context response rejected process=%s pid=%d error=%s payload=%r",
+                "TSF 上下文响应被拒绝 process=%s pid=%d error=%s payload=%r",
                 reply.process_name or "unknown",
                 reply.process_id,
                 type(exc).__name__,

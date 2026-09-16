@@ -95,7 +95,7 @@ class ContextProviderRegistry:
                 raise
             except Exception as exc:  # noqa: BLE001 - context is best effort
                 _LOGGER.warning(
-                    "Context provider failed provider=%s error=%s fallback_next=%s",
+                    "上下文提供器执行失败 provider=%s error=%s fallback_next=%s",
                     provider.name,
                     type(exc).__name__,
                     provider_index + 1 < len(self._providers),

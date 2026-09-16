@@ -45,7 +45,7 @@ if _bootstrap_error is not None:
         _LOGGER,
         "WARNING",
         "bootstrap.environment_load_failed",
-        "Environment files could not be loaded; defaults remain active",
+        "环境变量文件加载失败，继续使用默认配置",
         _bootstrap_error,
     )
 
@@ -278,7 +278,7 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                     _LOGGER,
                     "ERROR",
                     "control_request.watcher_failed",
-                    "Control request watcher iteration failed",
+                    "控制请求监听循环执行失败",
                     exc,
                 )
 
@@ -434,7 +434,7 @@ async def main_mic():
                 _LOGGER,
                 "CRITICAL",
                 "runtime.critical_task_failed",
-                "A critical core task failed; shutting down",
+                "核心任务发生严重错误，正在关闭服务",
                 failure.error,
                 task=failure.task,
             )
@@ -454,7 +454,7 @@ async def main_mic():
                 _LOGGER,
                 "CRITICAL",
                 "runtime.shutdown_deadline_exceeded",
-                "Core shutdown exceeded the ten second deadline",
+                "核心服务关闭超过 10 秒期限",
             )
         tsf_bridge.stop()
         stream_close()

@@ -46,13 +46,12 @@
             <KeyboardAccelerator Key="L" Modifiers="Control" Invoked="ClearLogAccelerator_Invoked" />
         </Grid.KeyboardAccelerators>
         <Grid.RowDefinitions>
+            <RowDefinition Height="240" />
             <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <Border
-            MinHeight="320"
             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
             BorderThickness="1"
@@ -66,7 +65,6 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <Grid Height="24" VerticalAlignment="Center" ColumnSpacing="8">
@@ -86,37 +84,8 @@
                             LineHeight="20"
                             Text="运行日志" />
                     </Grid>
-                    <TextBlock
-                        x:Name="DailyInputText"
-                        Grid.Column="1"
-                        Margin="0,0,4,0"
-                        HorizontalAlignment="Right"
-                        VerticalAlignment="Center"
-                        FontSize="12"
-                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                        LineHeight="18"
-                        LineStackingStrategy="BlockLineHeight"
-                        Text="今日已输入 0 字" />
-                    <Border
-                        Grid.Column="2"
-                        Height="24"
-                        Padding="10,0"
-                        VerticalAlignment="Center"
-                        Background="{ThemeResource ControlFillColorDefaultBrush}"
-                        CornerRadius="12">
-                        <TextBlock
-                            x:Name="ConnectionStateText"
-                            VerticalAlignment="Center"
-                            FontSize="12"
-                            LineHeight="18"
-                            LineStackingStrategy="BlockLineHeight"
-                            MaxWidth="220"
-                            TextTrimming="CharacterEllipsis"
-                            TextWrapping="NoWrap"
-                            Text="正在启动…" />
-                    </Border>
                     <Button
-                        Grid.Column="3"
+                        Grid.Column="2"
                         HorizontalAlignment="Right"
                         VerticalAlignment="Center"
                         Click="ClearLog_Click"
@@ -171,29 +140,63 @@
             </Grid>
         </Border>
 
-        <Border
-            Grid.Row="1"
-            Padding="14,10"
-            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-            BorderThickness="1"
-            CornerRadius="10">
-            <Grid>
-                <StackPanel Spacing="7">
+        <Grid Grid.Row="1" ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="2*" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <Border
+                Padding="14,10"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="10">
+                <Grid RowSpacing="7">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <TextBlock FontWeight="SemiBold" Text="当前任务临时指示" />
                         <TextBlock x:Name="ConstraintStateText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="等待连接" />
                     </StackPanel>
                     <TextBox
                         x:Name="SessionConstraintBox"
+                        Grid.Row="1"
                         AcceptsReturn="True"
-                        MinHeight="58"
-                        MaxHeight="96"
                         TextChanged="SessionConstraintBox_TextChanged"
                         TextWrapping="Wrap" />
+                </Grid>
+            </Border>
+            <Border
+                Grid.Column="1"
+                Padding="14,10"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="10">
+                <StackPanel Spacing="9">
+                    <TextBlock FontWeight="SemiBold" Text="当前状态" />
+                    <Grid ColumnSpacing="12" RowSpacing="7">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="后台状态" />
+                        <TextBlock x:Name="ConnectionStateText" Grid.Column="1" Text="正在启动…" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                        <TextBlock Grid.Row="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="麦克风" />
+                        <TextBlock x:Name="CurrentMicrophoneText" Grid.Row="1" Grid.Column="1" Text="等待连接" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                        <TextBlock Grid.Row="2" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日输入" />
+                        <TextBlock x:Name="DailyInputText" Grid.Row="2" Grid.Column="1" Text="0 字" />
+                    </Grid>
                 </StackPanel>
-            </Grid>
-        </Border>
+            </Border>
+        </Grid>
 
         <Grid Grid.Row="2" ColumnSpacing="8">
             <Grid.ColumnDefinitions>

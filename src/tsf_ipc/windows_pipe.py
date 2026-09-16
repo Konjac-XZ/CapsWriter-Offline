@@ -12,6 +12,10 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from src.infra.runtime_logging import trace
+from src.polish.active_textbox_state import (
+    ActiveTextBoxState,
+    get_active_textbox_state,
+)
 
 from .protocol import (
     HEADER,
@@ -45,6 +49,19 @@ TOKEN_USER = 1
 SDDL_REVISION_1 = 1
 
 _LOGGER = logging.getLogger("capswriter.tsf.pipe")
+_VSCODE_COMPANION_KIND = "vscode-companion/1"
+
+
+def _is_vscode_monaco_editor(state: ActiveTextBoxState | None) -> bool:
+    return bool(
+        state is not None
+        and state.source == "uia"
+        and (state.process_name or "").casefold() == "code.exe"
+        and (state.control_type or "").casefold() == "editor"
+        and (state.control_class_name or "").casefold() == "native-edit-context"
+        and state.has_keyboard_focus is True
+        and state.is_password is not True
+    )
 
 
 class SECURITY_ATTRIBUTES(ctypes.Structure):
@@ -293,19 +310,76 @@ class WindowsNamedPipeBroker:
         return tuple(reply for reply in replies if reply is not None)
 
     async def acquire(self, frame: Frame, timeout: float) -> BrokerReply | None:
-        """Prefer a focused VS Code companion, then fall back to native TSF."""
-        preferred = await self.request(
+        """Use the companion only when UIA confirms the focused Monaco editor."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with self._clients_lock:
+            has_companion = any(
+                client.client_kind == _VSCODE_COMPANION_KIND
+                for client in self._clients.values()
+            )
+        if has_companion:
+            try:
+                state = await asyncio.wait_for(
+                    asyncio.to_thread(get_active_textbox_state),
+                    timeout=max(0.01, timeout / 2),
+                )
+            except TimeoutError:
+                state = None
+                trace(_LOGGER, "VS Code companion skipped reason=uia_timeout")
+            except Exception as exc:  # noqa: BLE001 - native TSF remains available
+                state = None
+                trace(
+                    _LOGGER,
+                    "VS Code companion skipped reason=uia_error error=%s",
+                    type(exc).__name__,
+                )
+            if _is_vscode_monaco_editor(state):
+                remaining = max(0.01, timeout - (loop.time() - started))
+                preferred = await self.request(
+                    frame,
+                    timeout=max(0.01, remaining / 2),
+                    client_kind=_VSCODE_COMPANION_KIND,
+                )
+                if preferred is not None and preferred.frame.status == int(
+                    Status.APPLIED
+                ):
+                    _LOGGER.info(
+                        "前台进程为 Code.exe，检测到 Monaco，使用 VS Code Companion 输入"
+                    )
+                    return preferred
+                _LOGGER.info(
+                    "前台进程为 Code.exe，检测到 Monaco，但 Companion 不可用，改用原生 TSF 输入"
+                )
+            else:
+                if (
+                    state is not None
+                    and (state.process_name or "").casefold() == "code.exe"
+                ):
+                    _LOGGER.info(
+                        "前台进程为 Code.exe，未检测到 Monaco，使用原生 TSF 输入"
+                    )
+                trace(
+                    _LOGGER,
+                    "VS Code companion skipped reason=focus_not_monaco class=%s type=%s",
+                    state.control_class_name if state is not None else "unknown",
+                    state.control_type if state is not None else "unknown",
+                )
+        remaining = max(0.01, timeout - (loop.time() - started))
+        reply = await self.request(
             frame,
-            timeout=max(0.01, timeout / 2),
-            client_kind="vscode-companion/1",
-        )
-        if preferred is not None and preferred.frame.status == int(Status.APPLIED):
-            return preferred
-        return await self.request(
-            frame,
-            timeout=max(0.01, timeout / 2),
+            timeout=remaining,
             client_kind="tsf",
         )
+        if (
+            not has_companion
+            and reply is not None
+            and (reply.process_name or "").casefold() == "code.exe"
+        ):
+            _LOGGER.info(
+                "前台进程为 Code.exe，Companion 未连接，无法判断是否为 Monaco，使用原生 TSF 输入"
+            )
+        return reply
 
     def broadcast(self, frame: Frame) -> int:
         encoded = encode_frame(frame)
@@ -515,7 +589,7 @@ class WindowsNamedPipeBroker:
                     "TSF named-pipe accept thread exited unexpectedly"
                 )
             if error is not None and not self._stop.is_set():
-                _LOGGER.error("TSF accept thread stopped", exc_info=error)
+                _LOGGER.error("TSF 接收线程已停止", exc_info=error)
             self._notify_lifecycle_exit(error)
 
     def _accept_loop_impl(self) -> None:
@@ -664,7 +738,7 @@ class WindowsNamedPipeBroker:
                 else:
                     if frame.operation == int(Operation.EDIT_SESSION_WATCHDOG):
                         _LOGGER.warning(
-                            "TIP edit session watchdog recovered pid=%d process=%s "
+                            "TIP 编辑会话已由看门狗恢复 pid=%d process=%s "
                             "session=%s revision=%d",
                             client.process_id,
                             client.process_name or "unknown",
@@ -674,7 +748,7 @@ class WindowsNamedPipeBroker:
                     self._dispatch_event(frame)
         except Exception:
             _LOGGER.exception(
-                "TIP client service failed pid=%d process=%s handle=%d",
+                "TIP 客户端服务失败 pid=%d process=%s handle=%d",
                 client.process_id,
                 client.process_name or "unknown",
                 client.handle,

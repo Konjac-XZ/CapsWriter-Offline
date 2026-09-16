@@ -562,7 +562,7 @@ async def transcribe_with_retries(
         headers = build_headers(api_key, stream=stream_enabled)
     except Exception:
         completed = time.time()
-        _LOGGER.exception("Xiaomi request preparation failed")
+        _LOGGER.exception("小米转录请求准备失败")
         return TranscriptionResult.failure(
             TranscriptionFailure.create(
                 FailureCategory.INTERNAL,
@@ -662,7 +662,7 @@ async def transcribe_with_retries(
             log_level = logging.DEBUG if attempt + 1 < retry_count else logging.ERROR
             _LOGGER.log(
                 log_level,
-                "Xiaomi request attempt failed attempt=%d/%d exception_type=%s",
+                "小米转录请求尝试失败 attempt=%d/%d exception_type=%s",
                 attempts,
                 retry_count,
                 type(exc).__name__,
@@ -677,7 +677,7 @@ async def transcribe_with_retries(
             last_status = 0
             last_failure = _failure_for_exception(exc)
             _LOGGER.error(
-                "Xiaomi request failed with local exception exception_type=%s",
+                "小米转录请求发生本地异常 exception_type=%s",
                 type(exc).__name__,
                 exc_info=True,
             )

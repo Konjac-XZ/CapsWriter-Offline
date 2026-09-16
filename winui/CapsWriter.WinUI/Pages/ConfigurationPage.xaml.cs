@@ -107,6 +107,7 @@ public sealed partial class ConfigurationPage : Page
             HistoryToggle.IsOn = state.HistoryContextEnabled;
             TextboxToggle.IsOn = state.TextboxContextEnabled;
             TextboxStateToggle.IsOn = state.ActiveTextboxStateEnabled;
+            VscodeWorkspaceToggle.IsOn = state.VscodeWorkspaceContextEnabled;
             VisionToggle.IsOn = state.VisionContextEnabled;
             LexiconBox.Text = state.LexiconText;
             // TextBox can normalize multiline text (notably line endings). Use the
@@ -427,7 +428,9 @@ public sealed partial class ConfigurationPage : Page
                 ? "textbox"
                 : ReferenceEquals(toggle, TextboxStateToggle)
                     ? "textbox_state"
-                    : "vision";
+                    : ReferenceEquals(toggle, VscodeWorkspaceToggle)
+                        ? "vscode_workspace"
+                        : "vision";
         bool requested = toggle.IsOn;
         _client.ReportLocalLog(
             $"上下文设置请求：{name}={requested}",
@@ -454,7 +457,7 @@ public sealed partial class ConfigurationPage : Page
                     $"配置读回不一致：请求 {requested}，实际 {persisted}");
             }
             _client.ReportLocalLog(
-                $"已{(persisted ? "启用" : "关闭")}{ContextSettingDisplayName(name)}",
+                $"已{(persisted ? "启用" : "关闭")} {ContextSettingDisplayName(name)}",
                 "INFO",
                 "configuration.context_applied");
             ShowStatus("上下文设置已保存并立即生效", InfoBarSeverity.Success);
@@ -480,6 +483,7 @@ public sealed partial class ConfigurationPage : Page
         "history" => "最近上屏内容上下文",
         "textbox" => "文本框上下文",
         "textbox_state" => "活动文本框状态",
+        "vscode_workspace" => "VS Code 工程上下文",
         "vision" => "视觉上下文",
         _ => "上下文设置",
     };

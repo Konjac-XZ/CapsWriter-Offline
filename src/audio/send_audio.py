@@ -487,7 +487,8 @@ async def _gather_audio_once(
     """
     time_start = 0.0
     cache: list[np.ndarray] = []
-    all_data: list[np.ndarray] = []
+    audio_bytes = bytearray()
+    audio_channels = 1
     duration = 0.0
     file_path, file = "", None
     streaming_session: StreamingTranscriptionSession | None = None
@@ -545,11 +546,8 @@ async def _gather_audio_once(
                 cache.clear()
             else:
                 data = task["data"]
-            # Queue data already owns its memory (the PortAudio callback copied
-            # it before crossing threads), while concatenated threshold data is
-            # also newly allocated.  Retaining another full copy here only
-            # increases memory traffic and the recording's peak footprint.
-            all_data.append(data)
+            audio_channels = data.shape[1]
+            audio_bytes.extend(memoryview(data).cast("B"))
             duration += len(data) / 48000
             if streaming_session is not None:
                 try:
@@ -591,8 +589,10 @@ async def _gather_audio_once(
             t_finish_entry = time.time()
             if Config.save_audio and file is not None:
                 finish_file(file)
-            if all_data:
-                audio_concat = np.concatenate(all_data)
+            if audio_bytes:
+                audio_concat = np.frombuffer(audio_bytes, dtype=np.float32).reshape(
+                    -1, audio_channels
+                )
             else:
                 audio_concat = np.zeros((0, 1), dtype=np.float32)
             return (
@@ -700,7 +700,7 @@ async def send_audio():
                     logger,
                     "WARNING",
                     "transcription.streaming_finish_failed",
-                    "Streaming transcription failed; attempting file fallback",
+                    "流式转录失败，正在尝试回退到文件转录",
                     exc,
                     task_id=task_id,
                 )
@@ -790,7 +790,7 @@ async def send_audio():
             logger,
             "ERROR",
             "transcription.orchestration_failed",
-            "Transcription orchestration failed",
+            "转录流程执行失败",
             e,
             task_id=task_id,
         )
@@ -889,7 +889,7 @@ async def retry_latest_audio() -> None:
             logger,
             "ERROR",
             "transcription.retry_failed",
-            "Retrying the latest recording failed",
+            "重试最近录音失败",
             e,
             task_id=task_id,
         )

@@ -200,7 +200,7 @@ async def _do_transcribe(
     status = resp.status_code
     if status >= 400:
         logger.warning(
-            "ElevenLabs returned HTTP error",
+            "ElevenLabs 返回 HTTP 错误",
             extra={"http_status": status},
         )
         return None, status, t_complete, False
@@ -311,7 +311,7 @@ async def transcribe_with_retries(
         form = build_transcription_form(extensions)
     except Exception as exc:
         completed = time.time()
-        logger.exception("ElevenLabs request configuration failed")
+        logger.exception("ElevenLabs 请求配置失败")
         missing_key = isinstance(exc, RuntimeError) and "ELEVENLABS_API_KEY" in str(exc)
         return _failed(
             started=time_start,
@@ -358,7 +358,7 @@ async def transcribe_with_retries(
             client = await get_http_client()
         except Exception as exc:
             t_complete = time.time()
-            logger.exception("ElevenLabs HTTP client initialization failed")
+            logger.exception("ElevenLabs HTTP 客户端初始化失败")
             missing_key = isinstance(exc, RuntimeError) and "ELEVENLABS_API_KEY" in str(
                 exc
             )
@@ -428,7 +428,7 @@ async def transcribe_with_retries(
         ) as exc:
             t_complete = time.time()
             logger.exception(
-                "ElevenLabs transport attempt failed",
+                "ElevenLabs 传输尝试失败",
                 extra={"attempt": attempt + 1, "max_retries": max_retries},
             )
             if isinstance(exc, (ReadTimeout, ConnectTimeout)):
@@ -452,7 +452,7 @@ async def transcribe_with_retries(
                 pass
         except Exception as exc:
             t_complete = time.time()
-            logger.exception("ElevenLabs unexpected transcription failure")
+            logger.exception("ElevenLabs 转录发生意外错误")
             return _failed(
                 started=time_start,
                 submitted=t_submit,

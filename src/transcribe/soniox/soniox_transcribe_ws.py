@@ -171,7 +171,7 @@ async def _ws_transcribe(
                     break
                 except websockets.exceptions.ConnectionClosedError as exc:
                     completed = time.time()
-                    logger.exception("Soniox WebSocket closed unexpectedly")
+                    logger.exception("Soniox WebSocket 意外关闭")
                     return _failed(
                         time_start,
                         t_submit,
@@ -193,7 +193,7 @@ async def _ws_transcribe(
                     obj = json.loads(s)
                 except Exception as exc:
                     completed = time.time()
-                    logger.exception("Soniox WebSocket returned malformed JSON")
+                    logger.exception("Soniox WebSocket 返回了格式错误的 JSON")
                     return _failed(
                         time_start,
                         t_submit,
@@ -264,7 +264,7 @@ async def _ws_transcribe(
         )
     except Exception as exc:
         completed = time.time()
-        logger.exception("Soniox WebSocket transcription failed")
+        logger.exception("Soniox WebSocket 转录失败")
         return _failed(
             time_start,
             t_submit,
@@ -406,7 +406,7 @@ async def transcribe_with_retries(
             )
         except RuntimeError as exc:
             completed = time.time()
-            logger.exception("Soniox WebSocket configuration failed")
+            logger.exception("Soniox WebSocket 配置失败")
             missing_key = "SONIOX_API_KEY" in str(exc)
             return _failed(
                 time_start,
@@ -423,7 +423,7 @@ async def transcribe_with_retries(
             )
         except Exception as exc:
             completed = time.time()
-            logger.exception("Soniox WebSocket retry attempt failed")
+            logger.exception("Soniox WebSocket 重试失败")
             last_result = _failed(
                 time_start,
                 None,

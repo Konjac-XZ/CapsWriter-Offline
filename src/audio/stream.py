@@ -14,8 +14,7 @@ from src.audio.default_input import (
     get_default_input,
     list_input_devices,
 )
-from src.audio.level_publisher import update_latest_level
-from src.infra.async_submission import submit_coroutine_threadsafe
+from src.audio.level_publisher import notify_level_available, update_latest_level
 from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic
 from src.infra.state_db import get_app_state, set_app_state
@@ -33,6 +32,11 @@ _stream_token: object | None = None
 _running: bool = False
 _last_callback_warning = 0.0
 INPUT_DEVICE_STATE_KEY = "audio.input_device_id"
+
+
+def _enqueue_audio(item: dict[str, object]) -> None:
+    Cosmic.queue_in.put_nowait(item)
+    notify_level_available()
 
 
 def record_callback(
@@ -56,11 +60,12 @@ def record_callback(
     # Keep the queue format stable when devices have different channel counts.
     data = indata.mean(axis=1, keepdims=True, dtype=np.float32)
     update_latest_level(data)
-    submit_coroutine_threadsafe(
-        Cosmic.queue_in.put({"type": "data", "time": now, "data": data}),
-        Cosmic.loop,
-        operation="audio.queue_data",
-    )
+    try:
+        Cosmic.loop.call_soon_threadsafe(
+            _enqueue_audio, {"type": "data", "time": now, "data": data}
+        )
+    except RuntimeError:
+        pass
 
 
 def _warn_builtin_microphone() -> None:
@@ -122,7 +127,7 @@ def stream_open(device: dict[str, Any] | None = None):
 
     stream = sd.InputStream(
         samplerate=48000,
-        blocksize=2400,
+        blocksize=800,
         device=device["index"],
         dtype="float32",
         channels=channels,
@@ -155,6 +160,11 @@ def get_input_device_snapshot() -> list[dict[str, object]]:
                 }
             )
         return devices
+
+
+def get_active_input_device_name() -> str:
+    with _lock:
+        return _device_name
 
 
 def set_input_device(endpoint_id: str) -> list[dict[str, object]]:

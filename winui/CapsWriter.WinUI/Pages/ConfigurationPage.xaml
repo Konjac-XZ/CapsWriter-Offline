@@ -27,6 +27,8 @@
                         <Setter Target="TextboxToggle.(Grid.Column)" Value="0" />
                         <Setter Target="VisionToggle.(Grid.Row)" Value="2" />
                         <Setter Target="VisionToggle.(Grid.Column)" Value="0" />
+                        <Setter Target="VscodeWorkspaceToggle.(Grid.Row)" Value="2" />
+                        <Setter Target="VscodeWorkspaceToggle.(Grid.Column)" Value="0" />
                         <Setter Target="TextboxStateToggle.(Grid.Row)" Value="3" />
                         <Setter Target="TextboxStateToggle.(Grid.Column)" Value="0" />
                     </VisualState.Setters>
@@ -50,6 +52,8 @@
                         <Setter Target="TextboxToggle.(Grid.Column)" Value="1" />
                         <Setter Target="VisionToggle.(Grid.Row)" Value="1" />
                         <Setter Target="VisionToggle.(Grid.Column)" Value="0" />
+                        <Setter Target="VscodeWorkspaceToggle.(Grid.Row)" Value="1" />
+                        <Setter Target="VscodeWorkspaceToggle.(Grid.Column)" Value="0" />
                         <Setter Target="TextboxStateToggle.(Grid.Row)" Value="1" />
                         <Setter Target="TextboxStateToggle.(Grid.Column)" Value="1" />
                     </VisualState.Setters>
@@ -73,6 +77,8 @@
                         <Setter Target="TextboxToggle.(Grid.Column)" Value="1" />
                         <Setter Target="VisionToggle.(Grid.Row)" Value="0" />
                         <Setter Target="VisionToggle.(Grid.Column)" Value="3" />
+                        <Setter Target="VscodeWorkspaceToggle.(Grid.Row)" Value="0" />
+                        <Setter Target="VscodeWorkspaceToggle.(Grid.Column)" Value="3" />
                         <Setter Target="TextboxStateToggle.(Grid.Row)" Value="0" />
                         <Setter Target="TextboxStateToggle.(Grid.Column)" Value="2" />
                     </VisualState.Setters>
@@ -170,6 +176,7 @@
                         <ToggleSwitch x:Name="HistoryToggle" Header="最近上屏内容" Toggled="ContextToggle_Toggled" OnContent="启用" OffContent="关闭" />
                         <ToggleSwitch x:Name="TextboxToggle" Grid.Column="1" Header="当前文本框" Toggled="ContextToggle_Toggled" OnContent="启用" OffContent="关闭" />
                         <ToggleSwitch x:Name="TextboxStateToggle" Grid.Column="2" Header="活动输入控件状态" Toggled="ContextToggle_Toggled" OnContent="启用" OffContent="关闭" />
+                        <ToggleSwitch x:Name="VscodeWorkspaceToggle" Grid.Column="3" Header="VS Code 工程上下文" Toggled="ContextToggle_Toggled" OnContent="启用" OffContent="关闭" />
                         <ToggleSwitch x:Name="VisionToggle" Grid.Column="3" Header="活动窗口视觉摘要" Toggled="ContextToggle_Toggled" OnContent="启用" OffContent="关闭" Visibility="Collapsed" />
                     </Grid>
                 </StackPanel>

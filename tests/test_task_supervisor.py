@@ -155,7 +155,7 @@ def test_one_shot_failure_is_owned_and_observed(caplog):
         task = supervisor.start_one_shot("write-cache", fail())
         await asyncio.gather(task, return_exceptions=True)
         await asyncio.sleep(0)
-        assert "One-shot task failed task=write-cache" in caplog.text
+        assert "一次性任务执行失败 task=write-cache" in caplog.text
         assert "write-cache" not in supervisor._tasks
         await supervisor.shutdown()
 

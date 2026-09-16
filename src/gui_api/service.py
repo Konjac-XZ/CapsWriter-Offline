@@ -9,7 +9,11 @@ import threading
 from typing import Any
 
 from src.infra.cosmic import Cosmic
-from src.audio.stream import get_input_device_snapshot, set_input_device
+from src.audio.stream import (
+    get_active_input_device_name,
+    get_input_device_snapshot,
+    set_input_device,
+)
 from src.infra.daily_input_stats import get_today_input_count
 from src.infra.finalized_history import load_finalized_history
 from src.infra.gui_output import gui_event
@@ -122,6 +126,7 @@ def build_service_snapshot() -> dict[str, object]:
         "active_model": active_model,
         "models": models,
         "input_devices": get_input_device_snapshot(),
+        "active_input_device_name": get_active_input_device_name(),
         "daily_input_count": get_today_input_count(),
         "session_constraint": read_session_constraint(),
         "reflection": get_reflection_status_snapshot(),

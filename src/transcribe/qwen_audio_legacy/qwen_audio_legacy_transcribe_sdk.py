@@ -37,7 +37,7 @@ def _rt_log(message: str, style: str = "bright_black") -> None:
     if not settings.should_show_realtime_logs():
         return
     if "yellow" in style or "red" in style:
-        _LOGGER.warning("[qwen-audio-legacy][realtime] %s", message)
+        _LOGGER.warning("[qwen-audio-legacy][realtime] 实时转录警告：%s", message)
     else:
         _LOGGER.debug("[qwen-audio-legacy][realtime] %s", message)
 
@@ -440,7 +440,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
                 _LOGGER,
                 "ERROR",
                 "transcription.streaming_finish_timed_out",
-                "Qwen Audio Legacy streaming finish timed out",
+                "Qwen Audio Legacy 流式转录结束超时",
                 provider_id="qwen-audio-legacy",
             )
         except asyncio.CancelledError:
@@ -455,7 +455,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
                 _LOGGER,
                 "ERROR",
                 "transcription.streaming_finish_failed",
-                "Qwen Audio Legacy streaming finish failed",
+                "Qwen Audio Legacy 流式转录结束失败",
                 exc,
                 provider_id="qwen-audio-legacy",
             )
@@ -471,8 +471,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         meta = self._metadata()
         if not text and settings.should_show_debug_logs():
             _LOGGER.warning(
-                "qwen-audio-legacy realtime returned empty transcript "
-                "audio_bytes_sent=%s events=%s",
+                "qwen-audio-legacy 实时转录返回了空结果 audio_bytes_sent=%s events=%s",
                 self._audio_bytes_sent,
                 self._event_types,
             )
@@ -572,7 +571,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
                 _LOGGER,
                 "ERROR",
                 "transcription.provider_error",
-                "Qwen Audio Legacy streaming provider reported an error",
+                "Qwen Audio Legacy 流式转录服务返回错误",
                 provider_id="qwen-audio-legacy",
             )
             self._session_ready.set()

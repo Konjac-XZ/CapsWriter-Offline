@@ -248,7 +248,7 @@ async def _create_transcription(
     status = resp.status_code
     if status >= 400:
         logger.warning(
-            "Soniox REST create request returned HTTP error",
+            "Soniox REST 创建请求返回 HTTP 错误",
             extra={"http_status": status},
         )
         return None, status, None
@@ -437,7 +437,7 @@ async def transcribe_with_retries(
             )
         except ValueError as exc:
             t_complete = time.time()
-            logger.exception("Soniox REST rejected local request input")
+            logger.exception("Soniox REST 拒绝了本地请求输入")
             return _failed(
                 time_start,
                 t_submit,
@@ -449,7 +449,7 @@ async def transcribe_with_retries(
             )
         except _ResponseParseError as exc:
             t_complete = time.time()
-            logger.exception("Soniox REST returned an invalid response")
+            logger.exception("Soniox REST 返回了无效响应")
             return _failed(
                 time_start,
                 t_submit,
@@ -461,7 +461,7 @@ async def transcribe_with_retries(
             )
         except _ProviderJobError as exc:
             t_complete = time.time()
-            logger.exception("Soniox REST transcription job failed")
+            logger.exception("Soniox REST 转录任务失败")
             return _failed(
                 time_start,
                 t_submit,
@@ -481,7 +481,7 @@ async def transcribe_with_retries(
         ) as exc:
             t_complete = time.time()
             logger.exception(
-                "Soniox REST transport attempt failed",
+                "Soniox REST 传输尝试失败",
                 extra={"attempt": attempt + 1, "max_retries": max_retries},
             )
             if isinstance(exc, (ReadTimeout, ConnectTimeout, asyncio.TimeoutError)):
@@ -501,7 +501,7 @@ async def transcribe_with_retries(
             )
         except RuntimeError as exc:
             t_complete = time.time()
-            logger.exception("Soniox REST configuration failed")
+            logger.exception("Soniox REST 配置失败")
             missing_key = "SONIOX_API_KEY" in str(exc)
             return _failed(
                 time_start,
@@ -518,7 +518,7 @@ async def transcribe_with_retries(
             )
         except Exception as exc:
             t_complete = time.time()
-            logger.exception("Soniox REST unexpected transcription failure")
+            logger.exception("Soniox REST 转录发生意外错误")
             return _failed(
                 time_start,
                 t_submit,

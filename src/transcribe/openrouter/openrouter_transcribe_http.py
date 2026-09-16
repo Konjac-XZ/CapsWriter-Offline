@@ -724,7 +724,7 @@ async def stream_transcribe(
         failure = _exception_failure(exc)
         log = _LOGGER.debug if failure.retryable else _LOGGER.error
         log(
-            "OpenRouter transcription transport failed request_error_type=%s",
+            "OpenRouter 转录传输失败 request_error_type=%s",
             type(exc).__name__,
             exc_info=True,
         )
@@ -840,7 +840,7 @@ async def transcribe_with_retries(
         headers = build_headers(api_key)
     except Exception as exc:
         _LOGGER.exception(
-            "OpenRouter transcription request preparation failed error_type=%s",
+            "OpenRouter 转录请求准备失败 error_type=%s",
             type(exc).__name__,
         )
         failure = TranscriptionFailure.create(
@@ -890,7 +890,7 @@ async def transcribe_with_retries(
             raise
         except Exception as exc:
             _LOGGER.exception(
-                "OpenRouter transcription attempt setup failed "
+                "OpenRouter 转录尝试初始化失败 "
                 "request_id=%s task_id=%s attempt=%d error_type=%s",
                 request_id,
                 task_id,
@@ -911,7 +911,7 @@ async def transcribe_with_retries(
                 await close_http_client()
             except Exception as exc:
                 _LOGGER.warning(
-                    "OpenRouter HTTP client cleanup failed request_id=%s error_type=%s",
+                    "OpenRouter HTTP 客户端清理失败 request_id=%s error_type=%s",
                     request_id,
                     type(exc).__name__,
                     exc_info=True,

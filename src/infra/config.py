@@ -77,7 +77,7 @@ _LOGGER = logging.getLogger("capswriter.config")
 def print_config():
     """Record the effective client configuration for diagnostics."""
     _LOGGER.info(
-        "Effective client configuration: %s",
+        "当前生效的客户端配置：%s",
         {name: getattr(config, name) for name in ClientConfig.model_fields},
     )
 

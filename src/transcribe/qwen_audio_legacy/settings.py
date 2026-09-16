@@ -441,8 +441,7 @@ def build_request_body(
     if get_incremental_results_enabled():
         if not _STREAM_WARNED:
             _LOGGER.warning(
-                "qwen-audio-legacy file upload does not support incremental results; "
-                "falling back to final-only results"
+                "qwen-audio-legacy 文件上传不支持增量结果，已回退为仅返回最终结果"
             )
             _STREAM_WARNED = True
         body["stream"] = False

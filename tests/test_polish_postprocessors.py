@@ -346,6 +346,46 @@ def test_polish_text_runs_postprocessors_once_after_valid_provider_result(monkey
     assert config is context.cfg
 
 
+def test_polish_text_skips_workspace_query_when_context_source_is_disabled(
+    monkeypatch,
+):
+    context = _request_context()
+    context.cfg["vscode_workspace_context"] = {"enabled": False}
+    retrieval_started = []
+
+    class Provider:
+        async def complete(self, _request, **_kwargs):
+            return PolishCompletionResult("完成", 200)
+
+    class Bridge:
+        query_workspace_symbol_contexts = pytest.fail
+
+    async def get_provider(_config):
+        return Provider()
+
+    async def no_preference(**_kwargs):
+        return None
+
+    monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
+    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
+    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", lambda text, *_: text)
+    monkeypatch.setattr(
+        "src.personalization.retrieval.retrieve_preference_message", no_preference
+    )
+    monkeypatch.setattr("src.tsf_ipc.get_tsf_speech_tip_bridge", lambda: Bridge())
+
+    result = asyncio.run(
+        llm_polish.polish_text(
+            "调用 workspace symbol",
+            prepared_context=context,
+            on_symbol_retrieval_start=lambda: retrieval_started.append(True),
+        )
+    )
+
+    assert result == "完成"
+    assert retrieval_started == []
+
+
 @pytest.mark.parametrize("provider_text", ["", " \n"])
 def test_polish_text_does_not_postprocess_empty_provider_results(
     monkeypatch,

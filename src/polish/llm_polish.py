@@ -1307,7 +1307,7 @@ async def prefetch_request_context() -> PolishRequestContext | None:
         )
     except Exception as exc:
         _LOGGER.warning(
-            "Polish request context prefetch failed error_type=%s",
+            "润色请求的上下文预取失败 error_type=%s",
             type(exc).__name__,
         )
         return None
@@ -1566,6 +1566,8 @@ async def polish_text(
     on_delta: PolishStreamCallback | None = None,
     on_text: PolishStreamCallback | None = None,
     on_request_context: Callable[[PolishRequestContext], None] | None = None,
+    on_symbol_retrieval_start: Callable[[], None] | None = None,
+    on_request_ready: Callable[[], None] | None = None,
     prepared_context: PolishRequestContext
     | Awaitable[PolishRequestContext | None]
     | None = None,
@@ -1644,9 +1646,14 @@ async def polish_text(
         symbol_started = time.perf_counter()
         symbol_contexts = (
             await get_tsf_speech_tip_bridge().query_workspace_symbol_contexts()
-            if has_latin_identifier_fragment(text)
+            if bool(
+                context.cfg.get("vscode_workspace_context", {}).get("enabled", True)
+            )
+            and has_latin_identifier_fragment(text)
             else ()
         )
+        if symbol_contexts and on_symbol_retrieval_start is not None:
+            on_symbol_retrieval_start()
         symbol_matches = (
             WORKSPACE_SYMBOL_CACHE.retrieve_many(text, symbol_contexts)
             if symbol_contexts
@@ -1715,6 +1722,8 @@ async def polish_text(
         ),
         workspace_symbol_message,
     )
+    if on_request_ready is not None:
+        on_request_ready()
     state_cfg = context.cfg.get("active_textbox_state", {})
     state_enabled = bool(state_cfg.get("enabled", False))
     state_attached = (

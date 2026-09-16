@@ -96,7 +96,7 @@ def dump_request_json(
             _LOGGER,
             "WARNING",
             "transcription.request_dump_failed",
-            "Transcription request dump could not be written",
+            "转录请求转储写入失败",
             exc,
             provider_id=provider,
             request_id=request_id,

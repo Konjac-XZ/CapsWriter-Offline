@@ -116,7 +116,7 @@ class LatestTextRevisionCoalescer:
                 except Exception as exc:  # noqa: BLE001 - progress is best effort
                     self._failures += 1
                     _LOGGER.warning(
-                        "TSF revision dispatch failed stream=%s chars=%d error=%s",
+                        "TSF 修订分发失败 stream=%s chars=%d error=%s",
                         self._label,
                         len(text),
                         type(exc).__name__,

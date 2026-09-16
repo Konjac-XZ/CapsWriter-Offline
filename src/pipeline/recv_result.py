@@ -80,7 +80,7 @@ async def _cancel_composition(tsf_bridge, task_id: str) -> bool:
             logger,
             "WARNING",
             "delivery.composition_cancel_failed",
-            "Failed to cancel unfinished TSF composition",
+            "取消未完成的 TSF 输入失败",
             exc,
             task_id=task_id,
         )
@@ -130,7 +130,7 @@ async def _deliver_final(tsf_bridge, task_id: str, text: str) -> DeliveryOutcome
             logger,
             "ERROR",
             "delivery.fallback_paste_failed",
-            "Failed to paste the final transcription",
+            "粘贴最终转录结果失败",
             exc,
             task_id=task_id,
         )
@@ -151,7 +151,6 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         task_id=event.task_id,
         chars=len(raw_asr),
     )
-    _emit_status_overlay("show", "polishing")
     polish_started = time.monotonic()
     polish_requested = should_polish_text(text)
     polish_succeeded = False
@@ -211,6 +210,10 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 text,
                 on_text=on_polished_text,
                 on_request_context=capture_polish_context,
+                on_symbol_retrieval_start=lambda: _emit_status_overlay(
+                    "show", "retrieving"
+                ),
+                on_request_ready=lambda: _emit_status_overlay("show", "polishing"),
                 prepared_context=event.polish_prefetch_task,
             ),
             name=f"polish:{event.task_id}",
@@ -234,7 +237,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 logger,
                 "WARNING",
                 "polish.request_failed",
-                "Text polishing failed; using the recognized transcript",
+                "文本润色失败，改用原始识别结果",
                 exc,
                 task_id=event.task_id,
             )
@@ -255,7 +258,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             logger,
             "WARNING",
             "delivery.final_output_suppressed",
-            "Final output was suppressed after applying context rule constraints",
+            "应用上下文规则后，最终输出已被抑制",
             task_id=event.task_id,
             constraint="strip_trailing_sentence_punctuation",
         )
@@ -298,7 +301,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             logger,
             "ERROR",
             "delivery.final_failed",
-            "Final transcription could not be delivered safely",
+            "无法安全上屏最终转录结果",
             task_id=event.task_id,
             delivery=delivery.value,
         )
@@ -369,7 +372,7 @@ async def _handle_failure(tsf_bridge, event: TranscriptionFailureEvent) -> None:
         logger,
         "ERROR",
         "transcription.request_failed",
-        "Transcription request failed",
+        "转录请求失败",
         task_id=event.task_id,
         failure_event_id=failure.event_id,
         category=failure.category.value,

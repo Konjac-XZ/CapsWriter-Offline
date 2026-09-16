@@ -29,7 +29,7 @@ def submit_coroutine_threadsafe(
     if loop.is_closed() or not loop.is_running():
         coroutine.close()
         target_logger.warning(
-            "Async submission rejected operation=%s reason=loop_unavailable",
+            "异步任务提交被拒绝 operation=%s reason=loop_unavailable",
             operation,
         )
         return None
@@ -39,7 +39,7 @@ def submit_coroutine_threadsafe(
     except Exception:
         coroutine.close()
         target_logger.exception(
-            "Async submission rejected operation=%s reason=submit_failed",
+            "异步任务提交被拒绝 operation=%s reason=submit_failed",
             operation,
         )
         return None
@@ -51,7 +51,7 @@ def submit_coroutine_threadsafe(
             return
         except Exception:
             target_logger.exception(
-                "Async submission failed operation=%s",
+                "异步任务执行失败 operation=%s",
                 operation,
             )
 

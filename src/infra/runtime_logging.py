@@ -1125,7 +1125,7 @@ def _log_unhandled_exception(
         return
     logger = logging.getLogger("capswriter.unhandled")
     logger.error(
-        "Unhandled exception",
+        "发生未处理异常",
         exc_info=(exc_type, exc_value, exc_traceback),
         extra={"diagnostic_event": "runtime.unhandled_exception"},
     )

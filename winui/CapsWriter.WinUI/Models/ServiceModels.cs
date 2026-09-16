@@ -24,6 +24,9 @@ public sealed class ServiceSnapshot
     [JsonPropertyName("input_devices")]
     public List<InputDeviceState> InputDevices { get; init; } = [];
 
+    [JsonPropertyName("active_input_device_name")]
+    public string ActiveInputDeviceName { get; init; } = string.Empty;
+
     [JsonPropertyName("daily_input_count")]
     public int DailyInputCount { get; init; }
 
@@ -432,6 +435,9 @@ public sealed class ConfigurationState
     [JsonPropertyName("active_textbox_state_enabled")]
     public bool ActiveTextboxStateEnabled { get; init; }
 
+    [JsonPropertyName("vscode_workspace_context_enabled")]
+    public bool VscodeWorkspaceContextEnabled { get; init; }
+
     [JsonPropertyName("vision_context_enabled")]
     public bool VisionContextEnabled { get; init; }
 
@@ -607,4 +613,7 @@ public sealed class StatusOverlayEvent
 
     [JsonPropertyName("level")]
     public double? Level { get; init; }
+
+    [JsonPropertyName("peak_db")]
+    public double? PeakDb { get; init; }
 }

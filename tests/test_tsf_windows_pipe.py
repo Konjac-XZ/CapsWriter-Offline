@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import logging
 import platform
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from src.polish.active_textbox_state import ActiveTextBoxState
 from src.tsf_ipc.protocol import Frame, Operation, Status
 from src.tsf_ipc.windows_pipe import (
     PIPE_UNLIMITED_INSTANCES,
@@ -20,6 +22,14 @@ from src.tsf_ipc.windows_pipe import (
 pytestmark = pytest.mark.skipif(
     platform.system() != "Windows", reason="Windows named pipes are required"
 )
+
+
+async def _wait_for_outgoing(client: _PipeClient):
+    for _ in range(100):
+        if not client.outgoing.empty():
+            return client.outgoing.get_nowait()
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out waiting for queued pipe frame")
 
 
 def test_pipe_server_does_not_cap_loaded_tip_clients_at_sixteen():
@@ -204,7 +214,18 @@ def test_request_all_queries_each_matching_client_concurrently(monkeypatch):
     assert [reply.client_handle for reply in replies] == [1, 2]
 
 
-def test_acquire_prefers_vscode_companion_and_returns_its_handle():
+def test_acquire_prefers_vscode_companion_for_focused_monaco(monkeypatch, caplog):
+    monkeypatch.setattr(
+        "src.tsf_ipc.windows_pipe.get_active_textbox_state",
+        lambda: ActiveTextBoxState(
+            source="uia",
+            process_name="Code.exe",
+            control_type="editor",
+            control_class_name="native-edit-context",
+            has_keyboard_focus=True,
+        ),
+    )
+
     async def exercise() -> None:
         broker = WindowsNamedPipeBroker("unused")
         broker._loop = asyncio.get_running_loop()
@@ -219,9 +240,8 @@ def test_acquire_prefers_vscode_companion_and_returns_its_handle():
         request = Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1)
 
         response_task = asyncio.create_task(broker.acquire(request, timeout=1.0))
-        await asyncio.sleep(0)
+        queued = await _wait_for_outgoing(companion)
         assert native.outgoing.empty()
-        queued = companion.outgoing.get_nowait()
         assert queued is not None and queued[0] == request
 
         broker._resolve_ack(
@@ -239,7 +259,59 @@ def test_acquire_prefers_vscode_companion_and_returns_its_handle():
         assert response.client_handle == companion.handle
         assert response.client_kind == "vscode-companion/1"
 
-    asyncio.run(exercise())
+    with caplog.at_level(logging.INFO, logger="capswriter.tsf.pipe"):
+        asyncio.run(exercise())
+
+    assert (
+        "前台进程为 Code.exe，检测到 Monaco，使用 VS Code Companion 输入"
+        in caplog.messages
+    )
+
+
+def test_acquire_skips_vscode_companion_for_sidebar_input(monkeypatch, caplog):
+    monkeypatch.setattr(
+        "src.tsf_ipc.windows_pipe.get_active_textbox_state",
+        lambda: ActiveTextBoxState(
+            source="uia",
+            process_name="Code.exe",
+            control_type="edit",
+            control_class_name="ProseMirror ProseMirror-focused",
+            has_keyboard_focus=True,
+        ),
+    )
+
+    async def exercise() -> None:
+        broker = WindowsNamedPipeBroker("unused")
+        broker._loop = asyncio.get_running_loop()
+        native = _PipeClient(1, client_kind="tsf")
+        companion = _PipeClient(2, client_kind="vscode-companion/1")
+        broker._clients = {1: native, 2: companion}
+        request = Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1)
+
+        response_task = asyncio.create_task(broker.acquire(request, timeout=1.0))
+        queued = await _wait_for_outgoing(native)
+        assert companion.outgoing.empty()
+        assert queued is not None and queued[0] == request
+
+        broker._resolve_ack(
+            native.handle,
+            Frame(
+                int(Operation.ACK_FLAG) | int(Operation.QUERY_CONTEXT),
+                request.session_id,
+                request.revision,
+                text="CWCTX1\n0\n0\n2\n",
+                status=Status.APPLIED,
+            ),
+        )
+        response = await response_task
+        assert response is not None
+        assert response.client_handle == native.handle
+        assert response.client_kind == "tsf"
+
+    with caplog.at_level(logging.INFO, logger="capswriter.tsf.pipe"):
+        asyncio.run(exercise())
+
+    assert "前台进程为 Code.exe，未检测到 Monaco，使用原生 TSF 输入" in caplog.messages
 
 
 def test_negative_ack_waits_for_possible_applied_ack_from_another_client():

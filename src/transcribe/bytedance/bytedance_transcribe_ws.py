@@ -438,7 +438,7 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
                 _LOGGER,
                 "ERROR",
                 "transcription.streaming_failed",
-                "ByteDance streaming transcription failed",
+                "字节跳动流式转录失败",
                 error,
                 provider_id="bytedance",
             )

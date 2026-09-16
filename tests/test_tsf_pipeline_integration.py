@@ -397,6 +397,7 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
 
 def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
     now = time.time()
+    overlay_events = []
 
     class OrderedBridge(FakeBridge):
         def __init__(self):
@@ -413,8 +414,20 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
 
     bridge = OrderedBridge()
 
-    async def fake_polish(_text, *, on_text=None, **_kwargs):
+    async def fake_polish(
+        _text,
+        *,
+        on_text=None,
+        on_symbol_retrieval_start=None,
+        on_request_ready=None,
+        **_kwargs,
+    ):
         assert on_text is not None
+        assert on_symbol_retrieval_start is not None
+        assert on_request_ready is not None
+        assert overlay_events == []
+        on_symbol_retrieval_start()
+        on_request_ready()
         await on_text("润")
         await on_text("润色中")
         await on_text("润色完成")
@@ -422,6 +435,11 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
 
     monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
     monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(
+        pipeline,
+        "_emit_status_overlay",
+        lambda action, state=None: overlay_events.append((action, state)),
+    )
     monkeypatch.setattr(
         pipeline, "record_input_characters", lambda *_args, **_kwargs: None
     )
@@ -459,6 +477,11 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
         ("revision", "润色完成", CompositionStyle.POLISHING),
     ]
     assert bridge.order[-1] == ("commit", "润色完成（后处理）")
+    assert overlay_events == [
+        ("show", "retrieving"),
+        ("show", "polishing"),
+        ("hide", None),
+    ]
     assert Cosmic.active_polish_task is None
 
 

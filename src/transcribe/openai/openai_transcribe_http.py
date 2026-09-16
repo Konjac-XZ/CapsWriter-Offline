@@ -576,7 +576,7 @@ async def transcribe_with_retries(
             _LOGGER,
             "ERROR",
             "transcription.request_prepare_failed",
-            "OpenAI transcription request preparation failed",
+            "OpenAI 转录请求准备失败",
             exc,
             task_id=task_id,
         )
@@ -598,7 +598,7 @@ async def transcribe_with_retries(
                 _LOGGER,
                 "ERROR",
                 "transcription.payload_seek_failed",
-                "OpenAI transcription audio payload could not be read",
+                "OpenAI 转录音频载荷读取失败",
                 exc,
                 task_id=task_id,
             )

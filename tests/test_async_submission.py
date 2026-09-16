@@ -53,7 +53,7 @@ def test_detached_failure_is_consumed_and_logged(caplog):
         except RuntimeError:
             pass
         asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=1.0)
-        assert "Async submission failed operation=test.detached" in caplog.text
+        assert "异步任务执行失败 operation=test.detached" in caplog.text
     finally:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=1.0)

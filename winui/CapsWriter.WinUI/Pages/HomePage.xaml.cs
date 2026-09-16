@@ -137,7 +137,9 @@ public sealed partial class HomePage : Page
             {
                 _requestedInputDeviceId = null;
             }
-            SelectInputDevice(_requestedInputDeviceId ?? selectedInputId);
+            SelectInputDevice(
+                _requestedInputDeviceId ?? selectedInputId,
+                snapshot.ActiveInputDeviceName);
             ModelState? active = snapshot.ActiveModel;
             ApplyRealtimeToggleState(active);
             SetDailyInputCount(snapshot.DailyInputCount);
@@ -263,13 +265,19 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private void SelectInputDevice(string? id)
+    private void SelectInputDevice(string? id, string? activeName = null)
     {
-        if ((InputDeviceComboBox.SelectedItem as InputDeviceState)?.Id == id)
+        InputDeviceState? selected = InputDeviceOptions.FirstOrDefault(item => item.Id == id);
+        if ((InputDeviceComboBox.SelectedItem as InputDeviceState)?.Id != id)
         {
-            return;
+            InputDeviceComboBox.SelectedItem = selected;
         }
-        InputDeviceComboBox.SelectedItem = InputDeviceOptions.FirstOrDefault(item => item.Id == id);
+        string fullName = string.IsNullOrWhiteSpace(activeName) ? selected?.Name ?? "" : activeName;
+        int detailsStart = fullName.IndexOf(" (", StringComparison.Ordinal);
+        CurrentMicrophoneText.Text = detailsStart > 0
+            ? fullName[..detailsStart]
+            : fullName.Length > 0 ? fullName : "未选择";
+        ToolTipService.SetToolTip(CurrentMicrophoneText, fullName);
     }
 
     private void ApplyRealtimeToggleState(ModelState? model)
@@ -306,7 +314,7 @@ public sealed partial class HomePage : Page
     }
 
     private void SetDailyInputCount(int count) =>
-        DailyInputText.Text = $"今日已输入 {Math.Max(0, count):N0} 字";
+        DailyInputText.Text = $"{Math.Max(0, count):N0} 字";
 
     private async void ModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {

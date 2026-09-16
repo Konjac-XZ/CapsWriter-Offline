@@ -18,6 +18,11 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     // Use 16 ms animation steps with 22% attack and 10% release.
     private const double LevelAttackTimeConstantSeconds = 0.064;
     private const double LevelReleaseTimeConstantSeconds = 0.152;
+    private const double ClippingThresholdDb = -3.0;
+    private static readonly Windows.UI.Color ListeningBackground =
+        Windows.UI.Color.FromArgb(235, 20, 24, 28);
+    private static readonly Windows.UI.Color ClippingBackground =
+        Windows.UI.Color.FromArgb(235, 214, 64, 64);
     private const int MonitorDefaultToNearest = 2;
     private const int GwlExStyle = -20;
     private const int GwlpWndProc = -4;
@@ -32,6 +37,9 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private const uint DwmBlurBehindEnable = 0x00000001;
     private const uint DwmBlurBehindBlurRegion = 0x00000002;
     private readonly PythonServiceClient _client;
+    private readonly object _levelDispatchLock = new();
+    private readonly SolidColorBrush _listeningBackground = new(ListeningBackground);
+    private readonly SolidColorBrush _clippingBackground = new(ClippingBackground);
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private readonly Stopwatch _elapsed = new();
     private double _targetLevel;
@@ -39,7 +47,10 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private long _lastRenderTimestamp;
     private bool _isLevelRendering;
     private bool _isListeningVisible;
+    private bool _isClipping;
+    private bool _levelDispatchQueued;
     private bool _disposed;
+    private StatusOverlayEvent? _pendingLevelEvent;
     private IntPtr _windowHandle;
     private IntPtr _originalWindowProcedure;
     private IntPtr _backgroundBrush;
@@ -169,8 +180,53 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
     }
 
-    private void Client_StatusOverlayReceived(object? sender, StatusOverlayEvent overlayEvent) =>
-        DispatcherQueue.TryEnqueue(() => ApplyEvent(overlayEvent));
+    private void Client_StatusOverlayReceived(object? sender, StatusOverlayEvent overlayEvent)
+    {
+        if (overlayEvent.Action != "level")
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_disposed)
+                {
+                    ApplyEvent(overlayEvent);
+                }
+            });
+            return;
+        }
+
+        lock (_levelDispatchLock)
+        {
+            _pendingLevelEvent = overlayEvent;
+            if (_levelDispatchQueued)
+            {
+                return;
+            }
+            _levelDispatchQueued = true;
+        }
+        if (!DispatcherQueue.TryEnqueue(ApplyPendingLevelEvent))
+        {
+            lock (_levelDispatchLock)
+            {
+                _pendingLevelEvent = null;
+                _levelDispatchQueued = false;
+            }
+        }
+    }
+
+    private void ApplyPendingLevelEvent()
+    {
+        StatusOverlayEvent? overlayEvent;
+        lock (_levelDispatchLock)
+        {
+            overlayEvent = _pendingLevelEvent;
+            _pendingLevelEvent = null;
+            _levelDispatchQueued = false;
+        }
+        if (!_disposed && overlayEvent is not null)
+        {
+            ApplyEvent(overlayEvent);
+        }
+    }
 
     public void ApplyExternalEvent(StatusOverlayEvent overlayEvent) => ApplyEvent(overlayEvent);
 
@@ -184,6 +240,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             _targetLevel = Math.Clamp(overlayEvent.Level ?? 0, 0, 1);
             if (_isListeningVisible)
             {
+                SetClippingWarning(overlayEvent.PeakDb is >= ClippingThresholdDb);
                 StartLevelRendering();
             }
             return;
@@ -202,18 +259,21 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         StateText.Text = state switch
         {
             "transcribing" => "转录中",
+            "retrieving" => "检索中",
             "polishing" => "润色中",
             _ => "正在监听",
         };
-        SolidColorBrush stateBackground = new(state switch
+        SolidColorBrush stateBackground = state switch
         {
-            "transcribing" => Windows.UI.Color.FromArgb(235, 166, 111, 0),
-            "polishing" => Windows.UI.Color.FromArgb(235, 24, 121, 78),
-            _ => Windows.UI.Color.FromArgb(235, 20, 24, 28),
-        });
+            "transcribing" => new(Windows.UI.Color.FromArgb(235, 166, 111, 0)),
+            "retrieving" => new(Windows.UI.Color.FromArgb(235, 0, 120, 212)),
+            "polishing" => new(Windows.UI.Color.FromArgb(235, 24, 121, 78)),
+            _ => _listeningBackground,
+        };
         StatusPane.Background = stateBackground;
         AbandonButton.Background = stateBackground;
         _isListeningVisible = state == "listening";
+        _isClipping = false;
         LevelFill.Visibility = _isListeningVisible ? Visibility.Visible : Visibility.Collapsed;
         ResetLevelMeter();
         if (_isListeningVisible)
@@ -225,6 +285,20 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         UpdateElapsed();
         MoveToCursorDisplay();
         AppWindow.Show(false);
+    }
+
+    private void SetClippingWarning(bool clipping)
+    {
+        if (_isClipping == clipping)
+        {
+            return;
+        }
+        _isClipping = clipping;
+        SolidColorBrush background = clipping
+            ? _clippingBackground
+            : _listeningBackground;
+        StatusPane.Background = background;
+        AbandonButton.Background = background;
     }
 
     private void HideOverlay()
@@ -337,6 +411,10 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
         _disposed = true;
         _client.StatusOverlayReceived -= Client_StatusOverlayReceived;
+        lock (_levelDispatchLock)
+        {
+            _pendingLevelEvent = null;
+        }
         _timer.Stop();
         StopLevelRendering();
         if (_windowHandle != IntPtr.Zero && _originalWindowProcedure != IntPtr.Zero)

@@ -755,7 +755,7 @@ def _should_retry(status_code: int) -> bool:
 
 
 def _report_error(message: str) -> None:
-    _LOGGER.error("%s", message)
+    _LOGGER.error("Qwen Audio 转录错误：%s", message)
 
 
 async def transcribe_with_retries(
@@ -935,7 +935,7 @@ async def transcribe_with_retries(
                 _LOGGER,
                 "ERROR",
                 "transcription.request_failed",
-                "Qwen Audio transcription request failed",
+                "Qwen Audio 转录请求失败",
                 last_exception,
                 provider_id="qwen-audio",
             )

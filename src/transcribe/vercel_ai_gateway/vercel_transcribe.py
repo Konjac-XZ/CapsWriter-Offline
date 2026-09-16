@@ -233,7 +233,7 @@ async def transcribe_with_retries(
     except Exception as exc:
         completed = time.time()
         _LOGGER.error(
-            "Vercel AI Gateway request preparation failed exception_type=%s",
+            "Vercel AI Gateway 请求准备失败 exception_type=%s",
             type(exc).__name__,
             exc_info=True,
         )
@@ -658,7 +658,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
             self.t_complete = time.time()
             failure = _failure_for_exception(exc)
             _LOGGER.error(
-                "Vercel AI Gateway streaming request failed exception_type=%s",
+                "Vercel AI Gateway 流式请求失败 exception_type=%s",
                 type(exc).__name__,
                 exc_info=True,
             )

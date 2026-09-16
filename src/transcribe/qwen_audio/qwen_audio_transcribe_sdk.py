@@ -577,7 +577,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                     _LOGGER,
                     "ERROR",
                     "transcription.streaming_send_failed",
-                    "Qwen Audio streaming final frame failed",
+                    "Qwen Audio 流式转录最终帧处理失败",
                     exc,
                     provider_id="qwen-audio",
                 )
@@ -614,7 +614,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 _LOGGER,
                 "ERROR",
                 "transcription.streaming_stop_timed_out",
-                "Qwen Audio streaming stop timed out",
+                "Qwen Audio 流式转录停止超时",
                 provider_id="qwen-audio",
             )
         except asyncio.CancelledError:
@@ -630,7 +630,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 _LOGGER,
                 "ERROR",
                 "transcription.streaming_stop_failed",
-                "Qwen Audio streaming stop failed",
+                "Qwen Audio 流式转录停止失败",
                 exc,
                 provider_id="qwen-audio",
             )
@@ -720,7 +720,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                     _LOGGER,
                     "ERROR",
                     "transcription.provider_error",
-                    "Qwen Audio streaming provider reported an error",
+                    "Qwen Audio 流式转录服务返回错误",
                     provider_id="qwen-audio",
                 )
             elif kind == "complete":

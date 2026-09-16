@@ -278,7 +278,7 @@ async def run_reflection_worker() -> None:
                     last_error_type=type(exc).__name__,
                 )
                 _LOGGER.exception(
-                    "Personalization reflection worker iteration failed: %s",
+                    "个性化反思后台任务执行失败：%s",
                     type(exc).__name__,
                 )
             wait_seconds = (

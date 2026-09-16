@@ -405,7 +405,7 @@ async def transcribe_with_retries(
         _LOGGER,
         "ERROR",
         "transcription.request_failed",
-        "ByteDance transcription request failed",
+        "字节跳动转录请求失败",
         last_error,
         provider_id="bytedance",
     )

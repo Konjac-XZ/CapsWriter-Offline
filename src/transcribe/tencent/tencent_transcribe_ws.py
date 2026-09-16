@@ -385,7 +385,7 @@ class TencentStreamingSession(StreamingTranscriptionSession):
                 _LOGGER,
                 "ERROR",
                 "transcription.streaming_failed",
-                "Tencent streaming transcription failed",
+                "腾讯流式转录失败",
                 error,
                 provider_id="tencent",
             )
