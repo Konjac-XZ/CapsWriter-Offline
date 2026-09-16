@@ -26,6 +26,7 @@
 #include "context_snapshot.h"
 #include "diagnostic_log.h"
 #include "edit_session_watchdog.h"
+#include "notepadpp_scintilla_adapter.h"
 #include "outgoing_frame_queue.h"
 #include "protocol.h"
 #include "scintilla_access.h"
@@ -73,10 +74,12 @@ constexpr wchar_t kWindowClassName[] = L"CapsWriter.TsfSpeechTip.Dispatch.v1";
 constexpr UINT kPipeFrameMessage = WM_APP + 0x341;
 constexpr UINT kPumpEditQueueMessage = WM_APP + 0x342;
 constexpr UINT kForegroundChangedMessage = WM_APP + 0x343;
+constexpr UINT kProcessScintillaEventsMessage = WM_APP + 0x344;
 constexpr UINT_PTR kEditSessionWatchdogTimer = 1;
 constexpr UINT_PTR kScintillaTrackingTimer = 2;
 constexpr UINT kEditSessionWatchdogTimeoutMs = 750;
 constexpr UINT kScintillaTrackingPollMs = 250;
+constexpr UINT kScintillaTrackingHealthCheckMs = 2000;
 constexpr ULONGLONG kEditSessionRetryCooldownMs = 1000;
 constexpr ULONGLONG kTrackingMaximumLifetimeMs = 120000;
 constexpr std::size_t kTrackingMaximumPrefixRecoveryCharacters = 16;
@@ -95,6 +98,7 @@ constexpr std::size_t kScintillaCommitSearchRadiusBytes = 64 * 1024;
 constexpr std::size_t kScintillaTrackingSurroundingBytes = 64 * 1024;
 constexpr std::size_t kScintillaMaximumTrackedBytes = 256 * 1024;
 constexpr unsigned int kScintillaInitializationAttempts = 12;
+constexpr std::size_t kMaximumScintillaEventBatch = 256;
 
 HINSTANCE g_instance = nullptr;
 std::atomic<long> g_object_count{0};
@@ -349,7 +353,9 @@ class TextService final
       public ITfDisplayAttributeProvider {
 public:
     TextService() noexcept
-        : scintilla_adapter_enabled_(IsNotepadPlusPlusProcess()) {
+        : scintilla_adapter_enabled_(
+              caps_writer::tsf::NotepadPlusPlusScintillaAdapter::
+                  IsTargetProcess()) {
         ++g_object_count;
     }
 
@@ -989,6 +995,12 @@ private:
             }
             return 0;
         }
+        if (message == kProcessScintillaEventsMessage) {
+            if (service != nullptr && service->scintilla_adapter_enabled_) {
+                service->ProcessScintillaEvents();
+            }
+            return 0;
+        }
         if (message == WM_TIMER && wparam == kEditSessionWatchdogTimer) {
             if (service != nullptr) {
                 service->HandleEditSessionTimeout();
@@ -1148,25 +1160,6 @@ private:
             ? std::move(path)
             : path.substr(separator + 1);
         return !name->empty();
-    }
-
-    static bool IsNotepadPlusPlusProcess() noexcept {
-        static const bool enabled = []() noexcept {
-            std::array<wchar_t, 32768> path{};
-            const DWORD length = GetModuleFileNameW(
-                nullptr, path.data(), static_cast<DWORD>(path.size()));
-            if (length == 0 || length >= path.size()) {
-                return false;
-            }
-            const wchar_t* name = path.data();
-            for (DWORD index = 0; index < length; ++index) {
-                if (path[index] == L'\\' || path[index] == L'/') {
-                    name = path.data() + index + 1;
-                }
-            }
-            return _wcsicmp(name, L"notepad++.exe") == 0;
-        }();
-        return enabled;
     }
 
     bool TryHandleScintillaContextQuery(const Frame& frame) {
@@ -1425,6 +1418,15 @@ private:
     void QueueEdit(Frame frame) {
         const auto operation = static_cast<Operation>(frame.header.operation);
         if (operation == Operation::Ping) {
+            SendAck(frame, Status::Applied);
+            return;
+        }
+        if (operation == Operation::StopTracking) {
+            if (!SameSession(tracked_session_, frame.header.session_id)) {
+                SendAck(frame, Status::InactiveSession);
+                return;
+            }
+            ClearTrackedTextState();
             SendAck(frame, Status::Applied);
             return;
         }
@@ -2468,6 +2470,291 @@ private:
         }
     }
 
+    bool EnableScintillaEventTracking() noexcept {
+        if (!notepadpp_scintilla_adapter_.Attach(
+                dispatch_window_,
+                scintilla_tracking_.window,
+                scintilla_tracking_.document_pointer,
+                kProcessScintillaEventsMessage,
+                kMaximumScintillaEventBatch,
+                kScintillaMaximumTrackedBytes)) {
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"scintilla_event_tracking unavailable fallback=polling");
+            return false;
+        }
+        scintilla_tracking_.selection_window = scintilla_tracking_.window;
+        scintilla_tracking_.event_driven = true;
+        if (SetTimer(
+                dispatch_window_,
+                kScintillaTrackingTimer,
+                kScintillaTrackingHealthCheckMs,
+                nullptr) == 0) {
+            notepadpp_scintilla_adapter_.Detach();
+            scintilla_tracking_.event_driven = false;
+            SetTimer(
+                dispatch_window_,
+                kScintillaTrackingTimer,
+                kScintillaTrackingPollMs,
+                nullptr);
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"scintilla_event_tracking health_timer_failed "
+                L"fallback=polling");
+            return false;
+        }
+        SendTrackingDiagnostic(
+            tracked_session_,
+            tracked_revision_,
+            Status::Applied,
+            L"scintilla_event_tracking started health_check_ms=" +
+                std::to_wstring(kScintillaTrackingHealthCheckMs));
+        return true;
+    }
+
+    void DisableScintillaEventTracking() noexcept {
+        notepadpp_scintilla_adapter_.Detach();
+        scintilla_tracking_.event_driven = false;
+        scintilla_tracking_.selection_window = nullptr;
+    }
+
+    void ProcessScintillaEvents() {
+        auto batch = notepadpp_scintilla_adapter_.TakeEventBatch();
+        if (batch.document_window != nullptr) {
+            scintilla_tracking_.window = batch.document_window;
+        }
+        if (batch.selection_window != nullptr) {
+            scintilla_tracking_.selection_window = batch.selection_window;
+        }
+        if (scintilla_tracking_.pending) {
+            PollScintillaTracking();
+            return;
+        }
+        if (!scintilla_tracking_.active) {
+            return;
+        }
+        if (batch.desynchronized) {
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"scintilla_event_tracking desynchronized action=snapshot_resync");
+            PollScintillaTracking();
+            return;
+        }
+        if (batch.edits.empty()) {
+            if (scintilla_tracking_.tail_recovery.active()) {
+                HWND selection_window = scintilla_tracking_.selection_window;
+                if (!notepadpp_scintilla_adapter_.HasTrackedDocument(
+                        selection_window)) {
+                    selection_window = scintilla_tracking_.window;
+                }
+                const LRESULT current = SendMessageW(
+                    selection_window,
+                    caps_writer::tsf::kSciGetCurrentPos,
+                    0,
+                    0);
+                const LRESULT anchor = SendMessageW(
+                    selection_window, caps_writer::tsf::kSciGetAnchor, 0, 0);
+                if (current < 0 || anchor < 0 ||
+                    !caps_writer::tsf::IsScintillaTailRecoveryCaretAtEnd(
+                        static_cast<std::size_t>(current),
+                        static_cast<std::size_t>(anchor),
+                        scintilla_tracking_.tracked_range.end)) {
+                    scintilla_tracking_.tail_recovery.Reset();
+                    SendTrackingDiagnostic(
+                        tracked_session_,
+                        tracked_revision_,
+                        Status::Applied,
+                        L"scintilla_tail_recovery closed "
+                        L"reason=selection_update");
+                }
+            }
+            return;
+        }
+
+        auto range = scintilla_tracking_.tracked_range;
+        auto document_length = scintilla_tracking_.document_length;
+        auto tail_recovery = scintilla_tracking_.tail_recovery;
+        const std::size_t event_count = batch.edits.size();
+        bool invalid = false;
+        for (const auto& pending : batch.edits) {
+            const auto previous_range = range;
+            const bool is_insert = pending.edit.kind ==
+                caps_writer::tsf::ScintillaTextEditKind::Insert;
+            const bool trailing_deletion =
+                !is_insert && pending.lines_added == 0 &&
+                pending.edit.position < previous_range.end &&
+                pending.edit.length <=
+                    std::numeric_limits<std::size_t>::max() -
+                        pending.edit.position &&
+                pending.edit.position + pending.edit.length ==
+                    previous_range.end;
+            if (trailing_deletion) {
+                std::wstring deleted_text;
+                if (!pending.has_text ||
+                    !caps_writer::tsf::DecodeScintillaBytes(
+                        pending.text,
+                        scintilla_tracking_.code_page,
+                        &deleted_text) ||
+                    deleted_text.empty()) {
+                    invalid = true;
+                    break;
+                }
+                tail_recovery.kind =
+                    caps_writer::tsf::ClassifyScintillaTailDeletion(
+                        deleted_text);
+                tail_recovery.captured_units = 0;
+                tail_recovery.terminal_seen = false;
+            }
+            if (!caps_writer::tsf::ApplyScintillaTextEdit(
+                    &range, &document_length, pending.edit)) {
+                invalid = true;
+                break;
+            }
+            const bool boundary_insertion =
+                is_insert && pending.edit.position == previous_range.end;
+            if (tail_recovery.active() && boundary_insertion) {
+                std::wstring inserted_text;
+                if (!pending.has_text || pending.lines_added != 0 ||
+                    !caps_writer::tsf::DecodeScintillaBytes(
+                        pending.text,
+                        scintilla_tracking_.code_page,
+                        &inserted_text)) {
+                    invalid = true;
+                    break;
+                }
+                const auto selection =
+                    caps_writer::tsf::SelectScintillaTailRecoveryInsertion(
+                        tail_recovery, inserted_text);
+                if (selection.reject) {
+                    StopScintillaTracking(
+                        Status::InactiveSession,
+                        L"scintilla_tracking_stopped tail_recovery_limit");
+                    return;
+                }
+                std::string accepted_bytes;
+                if (!caps_writer::tsf::EncodeScintillaText(
+                        inserted_text.substr(0, selection.accepted_units),
+                        scintilla_tracking_.code_page,
+                        &accepted_bytes) ||
+                    !pending.text.starts_with(accepted_bytes)) {
+                    invalid = true;
+                    break;
+                }
+                range.end = previous_range.end + accepted_bytes.size();
+                tail_recovery.captured_units += selection.accepted_units;
+                tail_recovery.terminal_seen = selection.terminal_seen;
+                if (selection.close) {
+                    tail_recovery.Reset();
+                }
+            } else if (tail_recovery.active() && !trailing_deletion) {
+                tail_recovery.Reset();
+            }
+        }
+        if (invalid) {
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"scintilla_event_tracking invalid_batch action=snapshot_resync");
+            PollScintillaTracking();
+            return;
+        }
+        if (range.end - range.start > kScintillaMaximumTrackedBytes) {
+            StopScintillaTracking(
+                Status::InactiveSession,
+                L"scintilla_tracking_stopped target_span_exceeded_bound");
+            return;
+        }
+        const LRESULT raw_length = SendMessageW(
+            scintilla_tracking_.window,
+            caps_writer::tsf::kSciGetLength,
+            0,
+            0);
+        if (raw_length < 0 ||
+            static_cast<std::size_t>(raw_length) != document_length) {
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"scintilla_event_tracking length_mismatch action=snapshot_resync");
+            PollScintillaTracking();
+            return;
+        }
+        caps_writer::tsf::ScintillaDocumentSnapshot snapshot;
+        if (!caps_writer::tsf::ReadScintillaDocumentWindow(
+                scintilla_tracking_.window,
+                range.start,
+                range.end,
+                kScintillaTrackingSurroundingBytes,
+                kScintillaMaximumTrackedBytes,
+                &snapshot) ||
+            snapshot.document_pointer != scintilla_tracking_.document_pointer ||
+            snapshot.code_page != scintilla_tracking_.code_page) {
+            PollScintillaTracking();
+            return;
+        }
+        HWND selection_window = scintilla_tracking_.selection_window;
+        if (!notepadpp_scintilla_adapter_.HasTrackedDocument(
+                selection_window)) {
+            selection_window = scintilla_tracking_.window;
+        }
+        if (tail_recovery.active()) {
+            const LRESULT current = SendMessageW(
+                selection_window, caps_writer::tsf::kSciGetCurrentPos, 0, 0);
+            const LRESULT anchor = SendMessageW(
+                selection_window, caps_writer::tsf::kSciGetAnchor, 0, 0);
+            if (current < 0 || anchor < 0 ||
+                !caps_writer::tsf::IsScintillaTailRecoveryCaretAtEnd(
+                    static_cast<std::size_t>(current),
+                    static_cast<std::size_t>(anchor),
+                    range.end)) {
+                tail_recovery.Reset();
+            }
+        }
+        std::wstring payload;
+        std::wstring observed;
+        if (!caps_writer::tsf::BuildScintillaTrackingPayload(
+                snapshot,
+                range.start,
+                range.end,
+                kTrackingSnapshotSurroundingCharacters,
+                &payload,
+                &observed)) {
+            PollScintillaTracking();
+            return;
+        }
+        const std::size_t old_chars = tracked_text_.size();
+        const bool changed = observed != tracked_text_;
+        scintilla_tracking_.tracked_range = range;
+        scintilla_tracking_.document_length = snapshot.document_length;
+        scintilla_tracking_.document_bytes = std::move(snapshot.bytes);
+        scintilla_tracking_.window_offset = snapshot.byte_offset;
+        scintilla_tracking_.tail_recovery = tail_recovery;
+        tracked_text_ = std::move(observed);
+        if (!changed) {
+            return;
+        }
+        ++tracked_revision_;
+        SendScintillaTrackingSnapshot(payload, false);
+        SendTrackingDiagnostic(
+            tracked_session_,
+            tracked_revision_,
+            Status::Applied,
+            L"scintilla_event_tracking changed events=" +
+                std::to_wstring(event_count) + L" old_chars=" +
+                std::to_wstring(old_chars) + L" new_chars=" +
+                std::to_wstring(tracked_text_.size()) + L" start_byte=" +
+                std::to_wstring(range.start) + L" end_byte=" +
+                std::to_wstring(range.end));
+        SendTrackedTextChanged();
+    }
+
     bool InitializeScintillaTracking() {
         const LRESULT raw_caret = SendMessageW(
             scintilla_tracking_.window,
@@ -2546,6 +2833,7 @@ private:
                 L" end_byte=" +
                 std::to_wstring(scintilla_tracking_.tracked_range.end) +
                 L" text=\"" + EscapeDiagnosticText(tracked_text_) + L"\"");
+        EnableScintillaEventTracking();
         return true;
     }
 
@@ -2714,6 +3002,14 @@ private:
         const bool document_window_changed =
             snapshot.bytes != scintilla_tracking_.document_bytes ||
             snapshot.document_length != scintilla_tracking_.document_length;
+        if (scintilla_tracking_.event_driven && document_window_changed) {
+            SendTrackingDiagnostic(
+                tracked_session_,
+                tracked_revision_,
+                Status::Applied,
+                L"scintilla_event_tracking health_check_changed "
+                L"action=snapshot_resync");
+        }
         const bool recovery_caret_at_end =
             caps_writer::tsf::IsScintillaTailRecoveryCaretAtEnd(
                 snapshot.current_position,
@@ -3179,6 +3475,7 @@ private:
         if (dispatch_window_ != nullptr) {
             KillTimer(dispatch_window_, kScintillaTrackingTimer);
         }
+        DisableScintillaEventTracking();
         try {
             SendTrackingPerformanceSummary(false);
         } catch (...) {
@@ -3841,7 +4138,9 @@ private:
     struct ScintillaTrackingState {
         bool pending = false;
         bool active = false;
+        bool event_driven = false;
         HWND window = nullptr;
+        HWND selection_window = nullptr;
         std::intptr_t document_pointer = 0;
         UINT code_page = CP_UTF8;
         std::wstring expected_text;
@@ -3853,6 +4152,8 @@ private:
         unsigned int initialization_attempts = 0;
         unsigned int read_failures = 0;
     } scintilla_tracking_;
+    caps_writer::tsf::NotepadPlusPlusScintillaAdapter
+        notepadpp_scintilla_adapter_;
     const bool scintilla_adapter_enabled_;
     ITfContext* tracked_context_ = nullptr;
     ITfRange* tracked_range_ = nullptr;

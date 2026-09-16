@@ -4,6 +4,7 @@ project(CapsWriterSpeechTip LANGUAGES CXX)
 add_library(CapsWriterSpeechTip SHARED
     CapsWriterSpeechTip.def
     src/diagnostic_log.cpp
+    src/notepadpp_scintilla_adapter.cpp
     src/speech_tip.cpp
 )
 
@@ -15,7 +16,7 @@ target_compile_definitions(CapsWriterSpeechTip PRIVATE
     NOMINMAX
 )
 target_compile_options(CapsWriterSpeechTip PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(CapsWriterSpeechTip PRIVATE ole32 oleaut32 advapi32 uuid)
+target_link_libraries(CapsWriterSpeechTip PRIVATE ole32 oleaut32 advapi32 uuid comctl32)
 
 set_target_properties(CapsWriterSpeechTip PROPERTIES
     PREFIX ""
@@ -66,14 +67,21 @@ if(BUILD_TESTING)
     add_test(NAME ContextSnapshotTest COMMAND ContextSnapshotTest)
 
     add_executable(ScintillaTrackingTest
+        src/notepadpp_scintilla_adapter.cpp
         tests/scintilla_tracking_test.cpp
     )
     target_compile_features(ScintillaTrackingTest PRIVATE cxx_std_20)
+    target_compile_definitions(ScintillaTrackingTest PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+    )
     if(MSVC)
         target_compile_options(ScintillaTrackingTest PRIVATE /W4 /WX /permissive-)
     endif()
     target_include_directories(ScintillaTrackingTest PRIVATE src)
-    target_link_libraries(ScintillaTrackingTest PRIVATE User32)
+    target_link_libraries(ScintillaTrackingTest PRIVATE User32 comctl32)
     add_test(NAME ScintillaTrackingTest COMMAND ScintillaTrackingTest)
 
     add_executable(EditRecordPolicyTest

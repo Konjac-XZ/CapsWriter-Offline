@@ -22,6 +22,17 @@ struct ScintillaDocumentChange {
     std::size_t new_end = 0;
 };
 
+enum class ScintillaTextEditKind {
+    Insert,
+    Delete,
+};
+
+struct ScintillaTextEdit {
+    ScintillaTextEditKind kind = ScintillaTextEditKind::Insert;
+    std::size_t position = 0;
+    std::size_t length = 0;
+};
+
 enum class ScintillaTailRecoveryKind {
     None,
     Punctuation,
@@ -225,6 +236,36 @@ inline ScintillaByteRange RebaseScintillaTrackedRange(
         std::min(rebased_start, current_size),
         std::min(std::max(rebased_start, rebased_end), current_size),
     });
+}
+
+inline bool ApplyScintillaTextEdit(
+    ScintillaByteRange* tracked,
+    std::size_t* document_size,
+    const ScintillaTextEdit& edit) noexcept {
+    if (tracked == nullptr || document_size == nullptr || edit.length == 0 ||
+        tracked->start > tracked->end || tracked->end > *document_size ||
+        edit.position > *document_size) {
+        return false;
+    }
+    ScintillaDocumentChange change{};
+    std::size_t current_size = *document_size;
+    if (edit.kind == ScintillaTextEditKind::Insert) {
+        if (edit.length > std::numeric_limits<std::size_t>::max() - current_size) {
+            return false;
+        }
+        change = {edit.position, edit.position, edit.position + edit.length};
+        current_size += edit.length;
+    } else {
+        if (edit.length > current_size - edit.position) {
+            return false;
+        }
+        change = {
+            edit.position, edit.position + edit.length, edit.position};
+        current_size -= edit.length;
+    }
+    *tracked = RebaseScintillaTrackedRange(*tracked, change, current_size);
+    *document_size = current_size;
+    return true;
 }
 
 // The post-commit caret is the primary positional evidence. Searching only a

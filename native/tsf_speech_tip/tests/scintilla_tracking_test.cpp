@@ -3,10 +3,37 @@
 #include <iostream>
 #include <string>
 
+#include "notepadpp_scintilla_adapter.h"
 #include "scintilla_access.h"
 #include "scintilla_tracking.h"
 
 namespace {
+
+constexpr UINT kTestProcessMessage = WM_APP + 1;
+
+struct TestScintillaNotification {
+    NMHDR header{};
+    std::intptr_t position = 0;
+    int ch = 0;
+    int modifiers = 0;
+    int modification_type = 0;
+    const char* text = nullptr;
+    std::intptr_t length = 0;
+    std::intptr_t lines_added = 0;
+    int message = 0;
+    std::uintptr_t wparam = 0;
+    std::intptr_t lparam = 0;
+    std::intptr_t line = 0;
+    int fold_level_now = 0;
+    int fold_level_previous = 0;
+    int margin = 0;
+    int list_type = 0;
+    int x = 0;
+    int y = 0;
+    int token = 0;
+    std::intptr_t annotation_lines_added = 0;
+    int updated = 0;
+};
 
 void Check(bool condition, const char* message) {
     if (!condition) {
@@ -60,6 +87,8 @@ LRESULT CALLBACK MockScintillaWindowProc(
             return CP_UTF8;
         case caps_writer::tsf::kSciGetDocPointer:
             return 0x1234;
+        case 2378:  // SCI_GETMODEVENTMASK
+            return 0x3;
         case caps_writer::tsf::kSciPositionBefore: {
             std::size_t position = (std::min)(
                 static_cast<std::size_t>(wparam), document.size());
@@ -98,6 +127,7 @@ LRESULT CALLBACK MockScintillaWindowProc(
 
 int main() {
     using caps_writer::tsf::BuildScintillaContextPayload;
+    using caps_writer::tsf::ApplyScintillaTextEdit;
     using caps_writer::tsf::ClassifyScintillaTailDeletion;
     using caps_writer::tsf::EncodeContextSnapshot;
     using caps_writer::tsf::FindScintillaDocumentChange;
@@ -106,6 +136,8 @@ int main() {
     using caps_writer::tsf::ScintillaByteRange;
     using caps_writer::tsf::ScintillaTailRecoveryKind;
     using caps_writer::tsf::ScintillaTailRecoveryState;
+    using caps_writer::tsf::ScintillaTextEdit;
+    using caps_writer::tsf::ScintillaTextEditKind;
     using caps_writer::tsf::IsScintillaTailRecoveryCaretAtEnd;
     using caps_writer::tsf::SelectScintillaTailRecoveryInsertion;
 
@@ -147,6 +179,45 @@ int main() {
         ScintillaByteRange{3, 7}, *deletion, 6);
     Check(deleted.start == 3 && deleted.end == 3,
           "real document deletion must produce an empty target");
+
+    std::size_t event_document_size = 10;
+    ScintillaByteRange event_range{3, 7};
+    Check(ApplyScintillaTextEdit(
+              &event_range,
+              &event_document_size,
+              ScintillaTextEdit{ScintillaTextEditKind::Insert, 1, 2}) &&
+              event_range.start == 5 && event_range.end == 9 &&
+              event_document_size == 12,
+          "an exact insertion event before the range must shift both anchors");
+    Check(ApplyScintillaTextEdit(
+              &event_range,
+              &event_document_size,
+              ScintillaTextEdit{ScintillaTextEditKind::Insert, 7, 1}) &&
+              event_range.start == 5 && event_range.end == 10 &&
+              event_document_size == 13,
+          "an exact insertion event inside the range must extend its end");
+
+    std::size_t replacement_size = 4;
+    ScintillaByteRange replacement_range{0, 4};
+    Check(ApplyScintillaTextEdit(
+              &replacement_range,
+              &replacement_size,
+              ScintillaTextEdit{ScintillaTextEditKind::Delete, 0, 4}) &&
+              replacement_range.start == 0 && replacement_range.end == 0,
+          "a replacement delete may temporarily collapse the range");
+    Check(ApplyScintillaTextEdit(
+              &replacement_range,
+              &replacement_size,
+              ScintillaTextEdit{ScintillaTextEditKind::Insert, 0, 5}) &&
+              replacement_range.start == 5 && replacement_range.end == 5,
+          "inward gravity must leave a boundary insert outside by default");
+    ScintillaByteRange invalid_event_range{0, 5};
+    std::size_t invalid_event_size = 4;
+    Check(!ApplyScintillaTextEdit(
+              &invalid_event_range,
+              &invalid_event_size,
+              ScintillaTextEdit{ScintillaTextEditKind::Delete, 0, 1}),
+          "an invalid tracked range must force snapshot resynchronization");
 
     const auto terminal_deletion = FindScintillaDocumentChange(
         "prefix-sentence!", "prefix-sentence");
@@ -201,6 +272,28 @@ int main() {
           "the rebased EOF range must end on a valid UTF-8 boundary");
     Check(eof_observed.ends_with(L"\u5F53\u4E2D\u63D0\u4F9B\u3002"),
           "the UTF-8 suffix after an internal deletion was truncated");
+
+    const std::string flow_bytes = "Flow";
+    const std::string appendix_bytes = "\xE9\x99\x84\xE5\xBD\x95";
+    std::size_t flow_event_size = flow_sentence.size();
+    ScintillaByteRange flow_event_range{0, flow_event_size};
+    Check(ApplyScintillaTextEdit(
+              &flow_event_range,
+              &flow_event_size,
+              ScintillaTextEdit{
+                  ScintillaTextEditKind::Delete, flow_start, flow_bytes.size()}) &&
+              ApplyScintillaTextEdit(
+                  &flow_event_range,
+                  &flow_event_size,
+                  ScintillaTextEdit{
+                      ScintillaTextEditKind::Insert,
+                      flow_start,
+                      appendix_bytes.size()}) &&
+              flow_event_size == flow_sentence.size() - flow_bytes.size() +
+                      appendix_bytes.size() &&
+              flow_event_range.start == 0 &&
+              flow_event_range.end == flow_event_size,
+          "Flow replacement events must update the byte length exactly once");
 
     ScintillaTailRecoveryState punctuation{
         ScintillaTailRecoveryKind::Punctuation};
@@ -281,16 +374,37 @@ int main() {
     window_class.lpszClassName = L"Scintilla";
     const ATOM atom = RegisterClassExW(&window_class);
     Check(atom != 0, "mock Scintilla window class was not registered");
-    HWND window = CreateWindowExW(
+    WNDCLASSEXW parent_class{};
+    parent_class.cbSize = sizeof(parent_class);
+    parent_class.lpfnWndProc = DefWindowProcW;
+    parent_class.hInstance = window_class.hInstance;
+    parent_class.lpszClassName = L"CapsWriterScintillaTestParent";
+    const ATOM parent_atom = RegisterClassExW(&parent_class);
+    Check(parent_atom != 0, "mock parent window class was not registered");
+    HWND parent = CreateWindowExW(
         0,
-        L"Scintilla",
+        parent_class.lpszClassName,
         L"",
         0,
         0,
         0,
         0,
         0,
-        HWND_MESSAGE,
+        nullptr,
+        nullptr,
+        parent_class.hInstance,
+        nullptr);
+    Check(parent != nullptr, "mock parent window was not created");
+    HWND window = CreateWindowExW(
+        0,
+        L"Scintilla",
+        L"",
+        WS_CHILD,
+        0,
+        0,
+        0,
+        0,
+        parent,
         nullptr,
         window_class.hInstance,
         nullptr);
@@ -321,8 +435,48 @@ int main() {
     Check(tracked_payload == EncodeContextSnapshot(
                                  L"x-", L"\x4E2D\x6587", L"-s", 2),
           "bounded tracking surroundings changed");
+
+    caps_writer::tsf::NotepadPlusPlusScintillaAdapter adapter;
+    Check(adapter.Attach(
+              parent, window, 0x1234, kTestProcessMessage, 8, 32),
+          "Scintilla notification adapter did not attach");
+    std::string inserted = "text";
+    TestScintillaNotification notification{};
+    notification.header.hwndFrom = window;
+    notification.header.code = 2008;  // SCN_MODIFIED
+    notification.position = 7;
+    notification.modification_type = 0x1;  // SC_MOD_INSERTTEXT
+    notification.text = inserted.data();
+    notification.length = static_cast<std::intptr_t>(inserted.size());
+    SendMessageW(
+        parent,
+        WM_NOTIFY,
+        0,
+        reinterpret_cast<LPARAM>(&notification));
+    inserted[0] = 'X';
+    MSG posted{};
+    Check(PeekMessageW(
+              &posted,
+              parent,
+              kTestProcessMessage,
+              kTestProcessMessage,
+              PM_REMOVE) != FALSE,
+          "Scintilla notification adapter did not defer processing");
+    const auto batch = adapter.TakeEventBatch();
+    Check(!batch.desynchronized && batch.edits.size() == 1,
+          "Scintilla notification adapter did not queue one edit");
+    Check(batch.document_window == window,
+          "Scintilla notification adapter lost the document window");
+    Check(batch.edits[0].edit.kind == ScintillaTextEditKind::Insert &&
+              batch.edits[0].edit.position == 7 &&
+              batch.edits[0].edit.length == 4 &&
+              batch.edits[0].text == "text",
+          "Scintilla notification adapter did not preserve the edit payload");
+    adapter.Detach();
     DestroyWindow(window);
+    DestroyWindow(parent);
     UnregisterClassW(L"Scintilla", window_class.hInstance);
+    UnregisterClassW(parent_class.lpszClassName, parent_class.hInstance);
 
     return 0;
 }
