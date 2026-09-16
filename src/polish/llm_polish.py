@@ -300,7 +300,7 @@ def _personalization_enabled() -> bool:
 
 
 def _is_punctuation_only_edit(original: str, current: str) -> bool:
-    """Return whether removing all Unicode punctuation erases the diff."""
+    """Return whether only Unicode punctuation or its adjacent spacing changed."""
 
     def without_punctuation(text: str) -> str:
         return "".join(
@@ -309,9 +309,29 @@ def _is_punctuation_only_edit(original: str, current: str) -> bool:
             if not unicodedata.category(character).startswith("P")
         )
 
-    return original != current and (
-        without_punctuation(original) == without_punctuation(current)
-    )
+    if original == current:
+        return False
+    if without_punctuation(original) == without_punctuation(current):
+        return True
+
+    def without_marks(text: str) -> str:
+        return "".join(
+            character
+            for character in text
+            if not character.isspace()
+            and not unicodedata.category(character).startswith("P")
+        )
+
+    def punctuation(text: str) -> str:
+        return "".join(
+            character
+            for character in text
+            if unicodedata.category(character).startswith("P")
+        )
+
+    return without_marks(original) == without_marks(current) and punctuation(
+        original
+    ) != punctuation(current)
 
 
 def record_finalized_text(

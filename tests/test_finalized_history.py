@@ -171,6 +171,8 @@ def test_tsf_edit_updates_history_and_exposes_before_after(monkeypatch, tmp_path
         ("原本没有标点", "原本没有标点！"),
         ("筛出来了一些 CVE。", "筛出来了一些 CVE："),
         ("你好，世界。", "你好世界。"),
+        ("OpenAI，又译开放人工智能研究中心。", "OpenAI 又译开放人工智能研究中心。"),
+        ("闲聊 Black Hat", "闲聊：Black Hat"),
         ("第一项；第二项。", "第一项，第二项。"),
         ("使用「候选」筛选。", "使用候选筛选！"),
     ],
@@ -210,7 +212,7 @@ def test_punctuation_only_edit_is_not_captured(
     [
         ("正文相同。", "正文已经不同。"),
         ("version 1.0。", "version 1.1。"),
-        ("你好，世界。", "你好 世界。"),
+        ("你好世界。", "你好 世界。"),
     ],
 )
 def test_non_terminal_edit_is_still_captured(monkeypatch, original: str, current: str):
