@@ -33,4 +33,25 @@ function rebaseRange(range, changes, newDocumentLength) {
   return current;
 }
 
-module.exports = { rebaseRange };
+function ignoreDocumentEvent(expectedEdits, uri, changes) {
+  if (changes.length === 0) {
+    return true;
+  }
+  if (changes.length !== 1) {
+    return false;
+  }
+  const change = changes[0];
+  const index = expectedEdits.findIndex((edit) => (
+    edit.uri === uri
+    && edit.rangeOffset === change.rangeOffset
+    && edit.rangeLength === change.rangeLength
+    && edit.text === change.text
+  ));
+  if (index < 0) {
+    return false;
+  }
+  expectedEdits.splice(index, 1);
+  return true;
+}
+
+module.exports = { ignoreDocumentEvent, rebaseRange };

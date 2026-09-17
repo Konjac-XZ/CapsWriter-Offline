@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { rebaseRange } = require('../range');
+const { ignoreDocumentEvent, rebaseRange } = require('../range');
 
 test('rebases an inward-affinity tracked range', () => {
   assert.deepEqual(
@@ -32,4 +32,22 @@ test('rebases an inward-affinity tracked range', () => {
     ),
     { start: 4, end: 8 },
   );
+});
+
+test('ignores metadata and delayed companion events without hiding user edits', () => {
+  const expected = [
+    { uri: 'file:///remote.py', rangeOffset: 10, rangeLength: 1, text: '传' },
+    { uri: 'file:///remote.py', rangeOffset: 10, rangeLength: 1, text: '传入' },
+  ];
+
+  assert.equal(ignoreDocumentEvent(expected, 'file:///remote.py', []), true);
+  assert.equal(ignoreDocumentEvent(expected, 'file:///remote.py', [
+    { rangeOffset: 10, rangeLength: 1, text: '传' },
+  ]), true);
+  assert.equal(ignoreDocumentEvent(expected, 'file:///remote.py', [
+    { rangeOffset: 11, rangeLength: 0, text: '!' },
+  ]), false);
+  assert.deepEqual(expected, [
+    { uri: 'file:///remote.py', rangeOffset: 10, rangeLength: 1, text: '传入' },
+  ]);
 });

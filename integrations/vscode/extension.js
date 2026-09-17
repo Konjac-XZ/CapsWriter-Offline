@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const net = require('node:net');
 const vscode = require('vscode');
-const { rebaseRange } = require('./range');
+const { ignoreDocumentEvent, rebaseRange } = require('./range');
 const {
   chunkSymbolRecords,
   MAX_TARGETED_SYMBOLS,
@@ -50,7 +50,7 @@ let reconnectTimer;
 let stopped = false;
 let incoming = Buffer.alloc(0);
 let dispatchChain = Promise.resolve();
-let applyingEdit = false;
+const expectedEdits = [];
 let active;
 let tracking;
 let changeSubscription;
@@ -243,20 +243,39 @@ function clearDecoration(state) {
 }
 
 async function replaceRange(editor, range, text, options) {
-  applyingEdit = true;
+  const document = editor.document;
+  const uri = document.uri.toString();
+  const currentText = document.getText(
+    new vscode.Range(document.positionAt(range.start), document.positionAt(range.end)),
+  );
+  if (currentText === text) {
+    return true;
+  }
+  const expected = {
+    uri,
+    rangeOffset: range.start,
+    rangeLength: range.end - range.start,
+    text,
+  };
+  expectedEdits.push(expected);
+  let changed = false;
   try {
-    const document = editor.document;
-    const changed = await editor.edit(
+    changed = await editor.edit(
       (builder) => builder.replace(
         new vscode.Range(document.positionAt(range.start), document.positionAt(range.end)),
         text,
       ),
       options,
     );
-    return changed;
   } finally {
-    applyingEdit = false;
+    if (!changed) {
+      const index = expectedEdits.indexOf(expected);
+      if (index >= 0) {
+        expectedEdits.splice(index, 1);
+      }
+    }
   }
+  return changed;
 }
 
 async function begin(frame) {
@@ -541,6 +560,7 @@ function connect() {
   socket.on('error', () => {});
   socket.on('close', () => {
     socket = undefined;
+    expectedEdits.length = 0;
     clearDecoration(active);
     active = undefined;
     tracking = undefined;
@@ -551,10 +571,10 @@ function connect() {
 }
 
 function onDocumentChanged(event) {
-  if (applyingEdit) {
+  const uri = event.document.uri.toString();
+  if (ignoreDocumentEvent(expectedEdits, uri, event.contentChanges)) {
     return;
   }
-  const uri = event.document.uri.toString();
   if (active?.uri === uri) {
     writeFrame(
       OP.COMPOSITION_TERMINATED,
@@ -609,6 +629,7 @@ function activate(context) {
 
 function deactivate() {
   stopped = true;
+  expectedEdits.length = 0;
   clearTimeout(reconnectTimer);
   clearTimeout(symbolRefreshTimer);
   clearTimeout(symbolRetryTimer);
