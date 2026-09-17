@@ -33,7 +33,10 @@ def update_latest_level(indata: np.ndarray) -> None:
 
     global _latest_level
     with _level_lock:
-        _latest_level = level, peak_db
+        pending_peak_db = (
+            max(_latest_level[1], peak_db) if _latest_level is not None else peak_db
+        )
+        _latest_level = level, pending_peak_db
 
 
 def notify_level_available() -> None:
@@ -42,8 +45,11 @@ def notify_level_available() -> None:
 
 
 def _take_latest_level() -> tuple[float, float] | None:
+    global _latest_level
     with _level_lock:
-        return _latest_level
+        latest = _latest_level
+        _latest_level = None
+        return latest
 
 
 async def publish_overlay_levels() -> None:
@@ -58,10 +64,10 @@ async def publish_overlay_levels() -> None:
         while True:
             await available.wait()
             available.clear()
+            latest = _take_latest_level()
             if not Config.show_listening_overlay or not Cosmic.on:
                 continue
 
-            latest = _take_latest_level()
             if latest is None:
                 continue
 

@@ -19,6 +19,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private const double LevelAttackTimeConstantSeconds = 0.064;
     private const double LevelReleaseTimeConstantSeconds = 0.152;
     private const double ClippingThresholdDb = -3.0;
+    private const double ClippingHoldSeconds = 0.4;
     private static readonly Windows.UI.Color ListeningBackground =
         Windows.UI.Color.FromArgb(235, 20, 24, 28);
     private static readonly Windows.UI.Color ClippingBackground =
@@ -48,6 +49,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private bool _isLevelRendering;
     private bool _isListeningVisible;
     private bool _isClipping;
+    private long _clippingUntilTimestamp;
     private bool _levelDispatchQueued;
     private bool _disposed;
     private StatusOverlayEvent? _pendingLevelEvent;
@@ -196,6 +198,16 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
         lock (_levelDispatchLock)
         {
+            if (_pendingLevelEvent?.PeakDb is double pendingPeakDb
+                && (overlayEvent.PeakDb is null || pendingPeakDb > overlayEvent.PeakDb))
+            {
+                overlayEvent = new StatusOverlayEvent
+                {
+                    Action = overlayEvent.Action,
+                    Level = overlayEvent.Level,
+                    PeakDb = pendingPeakDb,
+                };
+            }
             _pendingLevelEvent = overlayEvent;
             if (_levelDispatchQueued)
             {
@@ -240,7 +252,12 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             _targetLevel = Math.Clamp(overlayEvent.Level ?? 0, 0, 1);
             if (_isListeningVisible)
             {
-                SetClippingWarning(overlayEvent.PeakDb is >= ClippingThresholdDb);
+                if (overlayEvent.PeakDb is >= ClippingThresholdDb)
+                {
+                    _clippingUntilTimestamp = Stopwatch.GetTimestamp()
+                        + (long)(ClippingHoldSeconds * Stopwatch.Frequency);
+                    SetClippingWarning(true);
+                }
                 StartLevelRendering();
             }
             return;
@@ -367,7 +384,14 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         LevelScaleTransform.ScaleX = _displayLevel;
     }
 
-    private void Timer_Tick(object? sender, object e) => UpdateElapsed();
+    private void Timer_Tick(object? sender, object e)
+    {
+        UpdateElapsed();
+        if (_isClipping && Stopwatch.GetTimestamp() >= _clippingUntilTimestamp)
+        {
+            SetClippingWarning(false);
+        }
+    }
 
     private void UpdateElapsed() =>
         ElapsedText.Text = $"{Math.Min(_elapsed.Elapsed.TotalSeconds, 999.9),5:0.0}s";
