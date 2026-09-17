@@ -1,5 +1,4 @@
 import asyncio
-import time
 
 from src.pipeline.transcription_state import (
     TranscriptionTaskMachine,
@@ -23,12 +22,13 @@ def test_task_machine_emits_revisions_then_exactly_one_terminal():
         machine = TranscriptionTaskMachine("task", queue)
         await machine.begin()
         await machine.emit_revision(
-            TranscriptionRevision("one", RevisionStability.APPEND_ONLY)
+            TranscriptionRevision("one", RevisionStability.APPEND_ONLY, 10.5)
         )
-        now = time.time()
+        now = 11.0
         assert await machine.emit_result(
             TranscriptionResult.success("one two", TranscriptionTiming(now, now, now)),
             recording_stopped_at=now,
+            audio_duration_seconds=2.5,
         )
         assert not await machine.emit_result(
             TranscriptionResult.empty(TranscriptionTiming(now, now, now))
@@ -37,6 +37,8 @@ def test_task_machine_emits_revisions_then_exactly_one_terminal():
         final = await queue.get()
         assert isinstance(final, TranscriptionFinalEvent)
         assert final.recording_stopped_at == now
+        assert final.audio_duration_seconds == 2.5
+        assert final.first_text_at == 10.5
         assert queue.empty()
         assert machine.state is TranscriptionTaskState.SUCCEEDED
 
@@ -58,5 +60,28 @@ def test_append_only_contract_downgrades_non_prefix_revision():
         event = await queue.get()
         assert event.revision is not None
         assert event.revision.stability is RevisionStability.REVISABLE
+
+    asyncio.run(scenario())
+
+
+def test_file_fallback_discards_first_text_time_from_failed_stream():
+    async def scenario():
+        queue = asyncio.Queue()
+        machine = TranscriptionTaskMachine("task", queue)
+        await machine.begin()
+        await machine.emit_revision(
+            TranscriptionRevision("stream", RevisionStability.REVISABLE, 10.0)
+        )
+        await machine.begin_fallback()
+        await machine.emit_result(
+            TranscriptionResult.success(
+                "file result",
+                TranscriptionTiming(11.0, 12.0, 13.0),
+            )
+        )
+        await queue.get()
+        final = await queue.get()
+        assert isinstance(final, TranscriptionFinalEvent)
+        assert final.first_text_at == 13.0
 
     asyncio.run(scenario())

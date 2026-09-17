@@ -63,6 +63,7 @@ class TranscriptionTaskMachine:
         self._model = dict(model or {})
         self._state = TranscriptionTaskState.CREATED
         self._last_revision = ""
+        self._first_revision_at: float | None = None
         self._lock = asyncio.Lock()
 
     @property
@@ -89,6 +90,7 @@ class TranscriptionTaskMachine:
                     f"Task {self.task_id} cannot enter fallback from {self._state}"
                 )
             self._state = TranscriptionTaskState.FALLBACK_ACTIVE
+            self._first_revision_at = None
 
     async def emit_revision(self, revision: TranscriptionRevision) -> None:
         async with self._lock:
@@ -113,6 +115,8 @@ class TranscriptionTaskMachine:
                     revision.emitted_at,
                 )
             self._last_revision = revision.text
+            if self._first_revision_at is None:
+                self._first_revision_at = revision.emitted_at
             if self._state is not TranscriptionTaskState.FALLBACK_ACTIVE:
                 self._state = TranscriptionTaskState.ACTIVE_WITH_REVISION
             await self._queue.put(
@@ -130,6 +134,7 @@ class TranscriptionTaskMachine:
         polish_prefetch_task: asyncio.Task[Any] | None = None,
         polish_warmup_task: asyncio.Task[Any] | None = None,
         recording_stopped_at: float | None = None,
+        audio_duration_seconds: float | None = None,
     ) -> bool:
         async with self._lock:
             if self.terminal:
@@ -151,6 +156,12 @@ class TranscriptionTaskMachine:
                     text=result.text,
                     timing=result.timing,
                     recording_stopped_at=recording_stopped_at,
+                    audio_duration_seconds=audio_duration_seconds,
+                    first_text_at=(
+                        self._first_revision_at
+                        if self._first_revision_at is not None
+                        else result.timing.completed_at
+                    ),
                     polish_prefetch_task=polish_prefetch_task,
                     polish_warmup_task=polish_warmup_task,
                 )

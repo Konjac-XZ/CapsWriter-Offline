@@ -30,6 +30,18 @@ public sealed class ServiceSnapshot
     [JsonPropertyName("daily_input_count")]
     public int DailyInputCount { get; init; }
 
+    [JsonPropertyName("daily_audio_duration_seconds")]
+    public double? DailyAudioDurationSeconds { get; init; }
+
+    [JsonPropertyName("daily_input_density")]
+    public double? DailyInputDensity { get; init; }
+
+    [JsonPropertyName("latest_audio_levels")]
+    public AudioLevelState LatestAudioLevels { get; init; } = new();
+
+    [JsonPropertyName("latest_request_metrics")]
+    public RequestMetricsState LatestRequestMetrics { get; init; } = new();
+
     [JsonPropertyName("session_constraint")]
     public string SessionConstraint { get; init; } = string.Empty;
 
@@ -38,6 +50,30 @@ public sealed class ServiceSnapshot
 
     [JsonPropertyName("tsf")]
     public TsfState Tsf { get; init; } = new();
+}
+
+public sealed class AudioLevelState
+{
+    [JsonPropertyName("average_dbfs")]
+    public double? AverageDbfs { get; init; }
+
+    [JsonPropertyName("peak_dbfs")]
+    public double? PeakDbfs { get; init; }
+}
+
+public sealed class RequestMetricsState
+{
+    [JsonPropertyName("transcription_speed_ratio")]
+    public double? TranscriptionSpeedRatio { get; init; }
+
+    [JsonPropertyName("transcription_ttft_ms")]
+    public double? TranscriptionTtftMs { get; init; }
+
+    [JsonPropertyName("polish_elapsed_ms")]
+    public double? PolishElapsedMs { get; init; }
+
+    [JsonPropertyName("polish_ttft_ms")]
+    public double? PolishTtftMs { get; init; }
 }
 
 public sealed class InputDeviceState

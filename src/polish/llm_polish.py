@@ -1722,8 +1722,6 @@ async def polish_text(
         ),
         workspace_symbol_message,
     )
-    if on_request_ready is not None:
-        on_request_ready()
     state_cfg = context.cfg.get("active_textbox_state", {})
     state_enabled = bool(state_cfg.get("enabled", False))
     state_attached = (
@@ -1765,6 +1763,8 @@ async def polish_text(
 
     try:
         _t_http = time.monotonic()
+        if on_request_ready is not None:
+            on_request_ready()
         provider = await get_polish_provider(
             PolishProviderConfig(
                 name=context.provider_name,

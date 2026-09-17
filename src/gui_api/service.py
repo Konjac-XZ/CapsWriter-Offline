@@ -14,7 +14,8 @@ from src.audio.stream import (
     get_input_device_snapshot,
     set_input_device,
 )
-from src.infra.daily_input_stats import get_today_input_count
+from src.audio.retry_cache import get_latest_audio_levels
+from src.infra.daily_input_stats import get_today_input_stats
 from src.infra.finalized_history import load_finalized_history
 from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import (
@@ -115,6 +116,10 @@ def _model_snapshot() -> tuple[dict[str, object] | None, list[dict[str, object]]
 def build_service_snapshot() -> dict[str, object]:
     active_model, models = _model_snapshot()
     bridge = get_tsf_speech_tip_bridge()
+    audio_levels = get_latest_audio_levels()
+    daily_stats = get_today_input_stats()
+    daily_input_count = daily_stats[0] if daily_stats is not None else 0
+    daily_audio_duration = daily_stats[1] if daily_stats is not None else None
     return {
         "protocol_version": GUI_PROTOCOL_VERSION,
         "service": {
@@ -127,7 +132,18 @@ def build_service_snapshot() -> dict[str, object]:
         "models": models,
         "input_devices": get_input_device_snapshot(),
         "active_input_device_name": get_active_input_device_name(),
-        "daily_input_count": get_today_input_count(),
+        "daily_input_count": daily_input_count,
+        "daily_audio_duration_seconds": daily_audio_duration,
+        "daily_input_density": (
+            daily_input_count * 60 / daily_audio_duration
+            if daily_audio_duration is not None and daily_audio_duration > 0
+            else None
+        ),
+        "latest_audio_levels": {
+            "average_dbfs": audio_levels[0] if audio_levels is not None else None,
+            "peak_dbfs": audio_levels[1] if audio_levels is not None else None,
+        },
+        "latest_request_metrics": dict(Cosmic.last_request_metrics),
         "session_constraint": read_session_constraint(),
         "reflection": get_reflection_status_snapshot(),
         "tsf": bridge.get_status_snapshot(),

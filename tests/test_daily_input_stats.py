@@ -23,17 +23,26 @@ def test_record_input_characters_persists_today_and_logs_each_interval(
 
     assert (
         daily_input_stats.record_input_characters(
-            "你好ab", log_interval=3, today=today, logger=logger
+            "你好ab",
+            audio_duration_seconds=2.0,
+            log_interval=3,
+            today=today,
+            logger=logger,
         )
         == 4
     )
     assert (
         daily_input_stats.record_input_characters(
-            "cde", log_interval=3, today=today, logger=logger
+            "cde",
+            audio_duration_seconds=3.0,
+            log_interval=3,
+            today=today,
+            logger=logger,
         )
         == 7
     )
     assert daily_input_stats.get_today_input_count(today=today) == 7
+    assert daily_input_stats.get_today_input_stats(today=today) == (7, 5.0)
     assert [args for _, args in logger.messages] == [(3,), (6,)]
 
 
@@ -47,6 +56,7 @@ def test_daily_count_resets_when_the_date_changes(monkeypatch, tmp_path: Path) -
     daily_input_stats.record_input_characters("abc", today=yesterday)
 
     assert daily_input_stats.get_today_input_count(today=today) == 0
+    assert daily_input_stats.get_today_input_stats(today=today) == (0, 0.0)
     assert daily_input_stats.record_input_characters("中", today=today) == 1
 
 
@@ -80,6 +90,7 @@ def test_initial_storage_failure_reports_unknown_instead_of_fake_zero(
 ) -> None:
     today = date(2030, 1, 2)
     daily_input_stats._last_known_counts.pop(today.isoformat(), None)
+    daily_input_stats._last_known_durations.pop(today.isoformat(), None)
 
     def fail_connection():
         raise OSError("database unavailable")
@@ -87,4 +98,5 @@ def test_initial_storage_failure_reports_unknown_instead_of_fake_zero(
     monkeypatch.setattr(state_db, "connection", fail_connection)
 
     assert daily_input_stats.get_today_input_count(today=today) is None
+    assert daily_input_stats.get_today_input_stats(today=today) is None
     assert daily_input_stats.record_input_characters("未保存", today=today) is None

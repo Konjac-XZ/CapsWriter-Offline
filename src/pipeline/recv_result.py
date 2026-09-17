@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from enum import StrEnum
 
@@ -70,6 +71,18 @@ def _emit_status_overlay(action: str, state: str | None = None) -> None:
     if state is not None:
         payload["state"] = state
     gui_event("status_overlay", **payload)
+
+
+def _elapsed_ms(started_at: float | None, completed_at: float | None) -> float | None:
+    if (
+        started_at is None
+        or completed_at is None
+        or not math.isfinite(started_at)
+        or not math.isfinite(completed_at)
+        or completed_at < started_at
+    ):
+        return None
+    return round((completed_at - started_at) * 1000, 1)
 
 
 async def _cancel_composition(tsf_bridge, task_id: str) -> bool:
@@ -157,6 +170,9 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     polish_textbox_context: str | None = None
     polish_history_context: list[str] | None = None
     strip_trailing_sentence_punctuation = False
+    polish_request_started: float | None = None
+    polish_first_text_at: float | None = None
+    polish_request_completed: float | None = None
     if polish_requested:
         from src.audio.send_audio import _cancel_warmup_before_request
 
@@ -188,7 +204,9 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         first_polished_revision = True
 
         async def on_polished_text(revised_text: str) -> None:
-            nonlocal first_polished_revision
+            nonlocal first_polished_revision, polish_first_text_at
+            if polish_first_text_at is None:
+                polish_first_text_at = time.monotonic()
             revision_stream.submit(revised_text)
             if first_polished_revision:
                 first_polished_revision = False
@@ -205,6 +223,11 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 context.strip_trailing_sentence_punctuation
             )
 
+        def mark_polish_request_started() -> None:
+            nonlocal polish_request_started
+            polish_request_started = time.monotonic()
+            _emit_status_overlay("show", "polishing")
+
         polish_task = asyncio.create_task(
             polish_text(
                 text,
@@ -213,7 +236,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 on_symbol_retrieval_start=lambda: _emit_status_overlay(
                     "show", "retrieving"
                 ),
-                on_request_ready=lambda: _emit_status_overlay("show", "polishing"),
+                on_request_ready=mark_polish_request_started,
                 prepared_context=event.polish_prefetch_task,
             ),
             name=f"polish:{event.task_id}",
@@ -243,6 +266,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             )
             text = raw_asr
         finally:
+            polish_request_completed = time.monotonic()
             await revision_stream.close(flush=False)
             if Cosmic.active_polish_task is polish_task:
                 Cosmic.active_polish_task = None
@@ -314,13 +338,46 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         )
         return
 
+    asr_elapsed_ms = _elapsed_ms(
+        event.timing.submitted_at,
+        event.timing.completed_at,
+    )
+    audio_duration = event.audio_duration_seconds
+    Cosmic.last_request_metrics = {
+        "transcription_speed_ratio": (
+            round(audio_duration * 1000 / asr_elapsed_ms, 3)
+            if audio_duration is not None
+            and math.isfinite(audio_duration)
+            and audio_duration > 0
+            and asr_elapsed_ms is not None
+            and asr_elapsed_ms > 0
+            else None
+        ),
+        "transcription_ttft_ms": _elapsed_ms(
+            event.timing.submitted_at,
+            event.first_text_at,
+        ),
+        "polish_elapsed_ms": _elapsed_ms(
+            polish_request_started,
+            polish_request_completed,
+        ),
+        "polish_ttft_ms": _elapsed_ms(
+            polish_request_started,
+            polish_first_text_at or polish_request_completed,
+        ),
+    }
+
     # All persistent/user side effects are gated by confirmed delivery.
     file_audio = None
     if Config.save_audio and event.task_id in Cosmic.audio_files:
         file_audio = rename_audio(event.task_id, text, event.timing.started_at)
     if Config.save_markdown:
         write_md(text, event.timing.started_at, file_audio)
-    count = record_input_characters(text, log_interval=Config.daily_input_log_interval)
+    count = record_input_characters(
+        text,
+        audio_duration_seconds=event.audio_duration_seconds or 0.0,
+        log_interval=Config.daily_input_log_interval,
+    )
     if count is not None:
         gui_event("daily_input_count", count=count)
     tracked_session_id = getattr(

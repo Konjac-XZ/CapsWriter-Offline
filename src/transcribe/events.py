@@ -38,6 +38,8 @@ class TranscriptionFinalEvent(TranscriptionEventBase):
     text: str = ""
     timing: TranscriptionTiming | None = None
     recording_stopped_at: float | None = None
+    audio_duration_seconds: float | None = None
+    first_text_at: float | None = None
     polish_prefetch_task: asyncio.Task[Any] | None = None
     polish_warmup_task: asyncio.Task[Any] | None = None
 

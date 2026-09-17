@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using CapsWriter_WinUI.Models;
 using CapsWriter_WinUI.Services;
 using Microsoft.UI.Dispatching;
@@ -52,7 +53,7 @@ public sealed partial class HomePage : Page
             _audioPlayer.PlaybackFailed += AudioPlayer_PlaybackFailed;
             _subscribed = true;
         }
-        ConnectionStateText.Text = _client.ConnectionState;
+        SetLogAreaState(_client.ConnectionState);
         foreach (LogEntry entry in _client.RecentLogs)
         {
             AddLogEntry(entry);
@@ -85,7 +86,7 @@ public sealed partial class HomePage : Page
         DispatcherQueue.TryEnqueue(() => ApplySnapshot(snapshot));
 
     private void Client_ConnectionStateChanged(object? sender, string state) =>
-        DispatcherQueue.TryEnqueue(() => ConnectionStateText.Text = state);
+        DispatcherQueue.TryEnqueue(() => SetLogAreaState(state));
 
     private void Client_DailyInputCountChanged(object? sender, int count) =>
         DispatcherQueue.TryEnqueue(() => SetDailyInputCount(count));
@@ -111,16 +112,20 @@ public sealed partial class HomePage : Page
         LogList.ScrollIntoView(entry);
     }
 
+    private void SetLogAreaState(string state)
+    {
+        bool showLogs = state == "运行中";
+        LogHeader.Visibility = showLogs ? Visibility.Visible : Visibility.Collapsed;
+        LogList.Visibility = showLogs ? Visibility.Visible : Visibility.Collapsed;
+        LogStatusText.Text = state;
+        LogStatusText.Visibility = showLogs ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     private void ApplySnapshot(ServiceSnapshot snapshot)
     {
         _applyingSnapshot = true;
         try
         {
-            ConnectionStateText.Text = snapshot.Service.Recording
-                ? "正在录音"
-                : snapshot.Service.Transcribing
-                    ? "正在处理"
-                    : "运行中";
             RetryLatestButton.IsEnabled = !snapshot.Service.Recording
                 && !snapshot.Service.Transcribing;
 
@@ -143,6 +148,14 @@ public sealed partial class HomePage : Page
             ModelState? active = snapshot.ActiveModel;
             ApplyRealtimeToggleState(active);
             SetDailyInputCount(snapshot.DailyInputCount);
+            DailyDurationText.Text = FormatDuration(snapshot.DailyAudioDurationSeconds);
+            DailyDensityText.Text = FormatDensity(snapshot.DailyInputDensity);
+            AverageLevelText.Text = FormatAudioLevel(snapshot.LatestAudioLevels.AverageDbfs);
+            PeakLevelText.Text = FormatAudioLevel(snapshot.LatestAudioLevels.PeakDbfs);
+            TranscriptionSpeedText.Text = FormatRatio(snapshot.LatestRequestMetrics.TranscriptionSpeedRatio);
+            TranscriptionTtftText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.TranscriptionTtftMs);
+            PolishElapsedText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.PolishElapsedMs);
+            PolishTtftText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.PolishTtftMs);
 
             if (!_constraintDirty && SessionConstraintBox.FocusState == FocusState.Unfocused)
             {
@@ -315,6 +328,41 @@ public sealed partial class HomePage : Page
 
     private void SetDailyInputCount(int count) =>
         DailyInputText.Text = $"{Math.Max(0, count):N0} 字";
+
+    private static string FormatAudioLevel(double? level) =>
+        level is double value && double.IsFinite(value)
+            ? $"{value.ToString("F1", CultureInfo.InvariantCulture)} dBFS"
+            : "N/A";
+
+    private static string FormatDuration(double? seconds)
+    {
+        if (seconds is not double value
+            || !double.IsFinite(value)
+            || value < 0
+            || value > TimeSpan.MaxValue.TotalSeconds)
+        {
+            return "N/A";
+        }
+        TimeSpan duration = TimeSpan.FromSeconds(Math.Round(value));
+        return duration.TotalHours >= 1
+            ? $"{(int)duration.TotalHours}:{duration.Minutes:00}:{duration.Seconds:00}"
+            : $"{duration.Minutes}:{duration.Seconds:00}";
+    }
+
+    private static string FormatDensity(double? density) =>
+        density is double value && double.IsFinite(value) && value >= 0
+            ? $"{value.ToString("F1", CultureInfo.InvariantCulture)} 字/min"
+            : "N/A";
+
+    private static string FormatRatio(double? ratio) =>
+        ratio is double value && double.IsFinite(value) && value >= 0
+            ? $"{value.ToString("F1", CultureInfo.InvariantCulture)}x"
+            : "N/A";
+
+    private static string FormatMilliseconds(double? milliseconds) =>
+        milliseconds is double value && double.IsFinite(value) && value >= 0
+            ? $"{(value / 1000).ToString("F2", CultureInfo.InvariantCulture)} s"
+            : "N/A";
 
     private async void ModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {

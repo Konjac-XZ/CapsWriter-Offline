@@ -24,10 +24,15 @@ def test_app_state_round_trip_and_schema_initialization(monkeypatch, tmp_path: P
             row["name"]
             for row in database.execute("PRAGMA table_info(correction_events)")
         }
+        daily_input_columns = {
+            row["name"]
+            for row in database.execute("PRAGMA table_info(daily_input_stats)")
+        }
     assert "polish_textbox_context" in finalized_columns
     assert "polish_textbox_context" in correction_columns
     assert "polish_history_context_json" in finalized_columns
     assert "polish_history_context_json" in correction_columns
+    assert "audio_duration_seconds" in daily_input_columns
 
 
 def test_migration_marker_is_persistent(monkeypatch, tmp_path: Path):

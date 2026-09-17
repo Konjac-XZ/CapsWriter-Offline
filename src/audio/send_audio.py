@@ -394,6 +394,7 @@ async def _submit_payload(
         polish_prefetch_task=context_task if context_task_attached else None,
         polish_warmup_task=polish_warmup_task if context_task_attached else None,
         recording_stopped_at=record_stop,
+        audio_duration_seconds=duration,
     )
     if context_task_attached:
         Cosmic.active_context_prefetch_task = None
@@ -721,6 +722,7 @@ async def send_audio():
                         await machine.emit_result(
                             realtime_result,
                             recording_stopped_at=record_stop,
+                            audio_duration_seconds=duration,
                             polish_prefetch_task=(
                                 polish_prefetch_task
                                 if realtime_result.text

@@ -3,6 +3,7 @@ import threading
 import unittest
 import io
 import os
+import wave
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -17,6 +18,51 @@ from src.transcribe.openai import openai_transcribe_audio
 
 
 class RetryCacheTest(unittest.TestCase):
+    def test_latest_wav_levels_are_rms_and_peak_dbfs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            recordings_dir = Path(temp_dir) / "Recordings"
+            recordings_dir.mkdir()
+            recording = recordings_dir / "20260110T000000.000000Z_task.wav"
+            samples = np.array([0, 16384, -16384, 32767], dtype="<i2")
+            with wave.open(str(recording), "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(48_000)
+                output.writeframes(samples.tobytes())
+
+            with mock.patch.object(retry_cache, "RECORDINGS_DIR", recordings_dir):
+                levels = retry_cache.get_latest_audio_levels()
+
+            self.assertIsNotNone(levels)
+            average_dbfs, peak_dbfs = levels or (0.0, 0.0)
+            expected_rms = np.sqrt(np.mean(np.square(samples.astype(np.float64))))
+            self.assertAlmostEqual(
+                average_dbfs, 20.0 * np.log10(expected_rms / 32768.0)
+            )
+            self.assertAlmostEqual(peak_dbfs, 20.0 * np.log10(32767.0 / 32768.0))
+
+    def test_latest_mp3_levels_are_cached_by_file_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            recordings_dir = Path(temp_dir) / "Recordings"
+            recordings_dir.mkdir()
+            recording = recordings_dir / "20260110T000000.000000Z_task.mp3"
+            recording.write_bytes(b"audio")
+            completed = mock.Mock(
+                returncode=0,
+                stderr="mean_volume: -21.5 dB\nmax_volume: -2.0 dB\n",
+            )
+            with (
+                mock.patch.object(retry_cache, "RECORDINGS_DIR", recordings_dir),
+                mock.patch.object(retry_cache.shutil, "which", return_value="ffmpeg"),
+                mock.patch.object(
+                    retry_cache.subprocess, "run", return_value=completed
+                ) as run,
+            ):
+                self.assertEqual(retry_cache.get_latest_audio_levels(), (-21.5, -2.0))
+                self.assertEqual(retry_cache.get_latest_audio_levels(), (-21.5, -2.0))
+
+            run.assert_called_once()
+
     def test_claim_retry_request_only_allows_one_claim_per_request(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             claim_dir = Path(temp_dir) / "claims"

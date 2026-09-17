@@ -33,3 +33,9 @@ class Cosmic:
     reflection_worker_task: Task[Any] | None = None
     abandoned_task_ids: set[str] = set()
     last_request_final_text: str = ""
+    last_request_metrics: dict[str, float | None] = {
+        "transcription_speed_ratio": None,
+        "transcription_ttft_ms": None,
+        "polish_elapsed_ms": None,
+        "polish_ttft_ms": None,
+    }

@@ -49,7 +49,18 @@ class _ProviderManager:
 
 def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     monkeypatch.setattr(service, "provider_manager", _ProviderManager())
-    monkeypatch.setattr(service, "get_today_input_count", lambda: 1234)
+    monkeypatch.setattr(service, "get_today_input_stats", lambda: (1234, 120.0))
+    monkeypatch.setattr(service, "get_latest_audio_levels", lambda: (-30.2, -4.2))
+    monkeypatch.setattr(
+        service.Cosmic,
+        "last_request_metrics",
+        {
+            "transcription_speed_ratio": 2.5,
+            "transcription_ttft_ms": 410.0,
+            "polish_elapsed_ms": 820.0,
+            "polish_ttft_ms": 230.0,
+        },
+    )
     monkeypatch.setattr(service, "read_session_constraint", lambda: "保持简短")
     monkeypatch.setattr(
         service,
@@ -86,6 +97,18 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     assert active_model["provider_id"] == "provider-a"
     assert models[0]["input_mode"] == "live_audio"
     assert snapshot["daily_input_count"] == 1234
+    assert snapshot["daily_audio_duration_seconds"] == 120.0
+    assert snapshot["daily_input_density"] == 617.0
+    assert snapshot["latest_audio_levels"] == {
+        "average_dbfs": -30.2,
+        "peak_dbfs": -4.2,
+    }
+    assert snapshot["latest_request_metrics"] == {
+        "transcription_speed_ratio": 2.5,
+        "transcription_ttft_ms": 410.0,
+        "polish_elapsed_ms": 820.0,
+        "polish_ttft_ms": 230.0,
+    }
     assert snapshot["session_constraint"] == "保持简短"
     assert snapshot["active_input_device_name"] == (
         "USB Microphone (USB Condenser Microphone)"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import threading
 import time
@@ -19,6 +20,7 @@ STATE_DIRECTORY_NAME = "State"
 STATE_FILE_NAME = "daily_input.json"
 _LOGGER = logging.getLogger("capswriter.usage")
 _last_known_counts: dict[str, int] = {}
+_last_known_durations: dict[str, float] = {}
 _last_known_counts_lock = threading.Lock()
 
 
@@ -32,6 +34,18 @@ def _remember_count(day: str, count: int) -> int:
 def _last_known_count(day: str) -> int | None:
     with _last_known_counts_lock:
         return _last_known_counts.get(day)
+
+
+def _remember_duration(day: str, duration: float) -> float:
+    safe_duration = max(0.0, float(duration))
+    with _last_known_counts_lock:
+        _last_known_durations[day] = safe_duration
+    return safe_duration
+
+
+def _last_known_duration(day: str) -> float | None:
+    with _last_known_counts_lock:
+        return _last_known_durations.get(day)
 
 
 class InfoLogger(Protocol):
@@ -99,22 +113,29 @@ def _migrate_legacy_daily_input() -> None:
             pass
 
 
-def get_today_input_count(*, today: date | None = None) -> int | None:
-    """Return today's count, or ``None`` when storage failed without a snapshot."""
+def get_today_input_stats(*, today: date | None = None) -> tuple[int, float] | None:
+    """Return today's character count and successful audio duration."""
     current_day = (today or date.today()).isoformat()
     try:
         _migrate_legacy_daily_input()
         with state_db.connection() as database:
             row = database.execute(
-                "SELECT character_count FROM daily_input_stats WHERE day = ?",
+                "SELECT character_count, audio_duration_seconds "
+                "FROM daily_input_stats WHERE day = ?",
                 (current_day,),
             ).fetchone()
-        return _remember_count(
+        count = _remember_count(
             current_day,
             int(row["character_count"]) if row is not None else 0,
         )
+        duration = _remember_duration(
+            current_day,
+            float(row["audio_duration_seconds"]) if row is not None else 0.0,
+        )
+        return count, duration
     except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
         fallback_count = _last_known_count(current_day)
+        fallback_duration = _last_known_duration(current_day)
         log_exception(
             _LOGGER,
             "WARNING",
@@ -124,12 +145,20 @@ def get_today_input_count(*, today: date | None = None) -> int | None:
             day=current_day,
             last_known_count=fallback_count,
         )
-        return fallback_count
+        if fallback_count is None or fallback_duration is None:
+            return None
+        return fallback_count, fallback_duration
+
+
+def get_today_input_count(*, today: date | None = None) -> int | None:
+    stats = get_today_input_stats(today=today)
+    return stats[0] if stats is not None else None
 
 
 def record_input_characters(
     text: str,
     *,
+    audio_duration_seconds: float = 0.0,
     log_interval: int = 1000,
     today: date | None = None,
     logger: InfoLogger | None = None,
@@ -146,6 +175,11 @@ def record_input_characters(
 
     current_date = today or date.today()
     current_day = current_date.isoformat()
+    added_duration = (
+        float(audio_duration_seconds)
+        if math.isfinite(audio_duration_seconds) and audio_duration_seconds > 0
+        else 0.0
+    )
     fallback_count = _last_known_count(current_day)
     try:
         _migrate_legacy_daily_input()
@@ -153,7 +187,8 @@ def record_input_characters(
         with state_db.connection() as database:
             database.execute("BEGIN IMMEDIATE")
             row = database.execute(
-                "SELECT character_count, last_logged_count FROM daily_input_stats "
+                "SELECT character_count, last_logged_count, audio_duration_seconds "
+                "FROM daily_input_stats "
                 "WHERE day = ?",
                 (current_day,),
             ).fetchone()
@@ -162,19 +197,26 @@ def record_input_characters(
             previous_logged_count = (
                 int(row["last_logged_count"]) if row is not None else 0
             )
+            previous_duration = (
+                float(row["audio_duration_seconds"]) if row is not None else 0.0
+            )
             count = previous_count + added_count
+            duration = previous_duration + added_duration
             last_logged_count = (count // interval) * interval
             database.execute(
                 "INSERT INTO daily_input_stats"
-                "(day, character_count, last_logged_count, updated_at) "
-                "VALUES(?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET "
+                "(day, character_count, last_logged_count, "
+                "audio_duration_seconds, updated_at) "
+                "VALUES(?, ?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET "
                 "character_count=excluded.character_count, "
                 "last_logged_count=excluded.last_logged_count, "
+                "audio_duration_seconds=excluded.audio_duration_seconds, "
                 "updated_at=excluded.updated_at",
                 (
                     current_day,
                     count,
                     max(previous_logged_count, last_logged_count),
+                    duration,
                     time.time(),
                 ),
             )
@@ -195,6 +237,7 @@ def record_input_characters(
         return fallback_count
 
     _remember_count(current_day, count)
+    _remember_duration(current_day, duration)
 
     if last_logged_count > previous_logged_count:
         event_logger = logger or logging.getLogger("capswriter.usage")

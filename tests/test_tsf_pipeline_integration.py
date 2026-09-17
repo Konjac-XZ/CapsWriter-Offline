@@ -78,11 +78,17 @@ class FakeBridge:
         return None
 
 
-def _run_one(monkeypatch, event, bridge):
+def _run_one(monkeypatch, event, bridge, *, metrics=None):
     Cosmic.queue_out = cast(Any, OneEventThenStopQueue(event))
     Cosmic.active_task_id = None
     Cosmic.active_polish_task = None
     Cosmic.last_request_final_text = ""
+    Cosmic.last_request_metrics = metrics or {
+        "transcription_speed_ratio": None,
+        "transcription_ttft_ms": None,
+        "polish_elapsed_ms": None,
+        "polish_ttft_ms": None,
+    }
     Cosmic.abandon_requested = False
     Cosmic.abandoned_task_ids.clear()
     monkeypatch.setattr(pipeline, "get_tsf_speech_tip_bridge", lambda: bridge)
@@ -115,6 +121,12 @@ def test_failure_cancels_composition_and_has_no_delivery_side_effects(monkeypatc
     monkeypatch.setattr(
         pipeline, "record_finalized_text", lambda *args, **kwargs: history.append(args)
     )
+    previous_metrics = {
+        "transcription_speed_ratio": 2.0,
+        "transcription_ttft_ms": 300.0,
+        "polish_elapsed_ms": 700.0,
+        "polish_ttft_ms": 200.0,
+    }
     _run_one(
         monkeypatch,
         TranscriptionFailureEvent(
@@ -128,9 +140,11 @@ def test_failure_cancels_composition_and_has_no_delivery_side_effects(monkeypatc
             ),
         ),
         bridge,
+        metrics=previous_metrics,
     )
     assert bridge.cancels == ["task"]
     assert typed == [] and history == []
+    assert Cosmic.last_request_metrics == previous_metrics
 
 
 def test_empty_cancels_composition_without_paste(monkeypatch):
@@ -339,6 +353,8 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
             },
         )()
         kwargs["on_request_context"](context)
+        kwargs["on_request_ready"]()
+        await kwargs["on_text"]("润色后的文本")
         return "润色后的文本"
 
     def capture_log(_logger, level, event, message, **fields):
@@ -367,6 +383,8 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
             task_id="task",
             timing=TranscriptionTiming(now - 2.0, now - 0.4, now - 0.2),
             recording_stopped_at=now - 0.5,
+            audio_duration_seconds=1.2,
+            first_text_at=now - 0.3,
             text="ASR 原始文本",
         ),
         bridge,
@@ -387,6 +405,13 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
     )
     assert timing["asr_elapsed_ms"] == 300.0
     assert timing["total_elapsed_ms"] >= timing["asr_elapsed_ms"]
+    assert Cosmic.last_request_metrics["transcription_speed_ratio"] == 6.0
+    assert Cosmic.last_request_metrics["transcription_ttft_ms"] == 100.0
+    polish_elapsed_ms = Cosmic.last_request_metrics["polish_elapsed_ms"]
+    polish_ttft_ms = Cosmic.last_request_metrics["polish_ttft_ms"]
+    assert polish_elapsed_ms is not None
+    assert polish_ttft_ms is not None
+    assert polish_ttft_ms <= polish_elapsed_ms
     assert info_records[-1][2].startswith("总耗时：")
     assert finalized_calls[0][1]["polish_textbox_context"] == "前文<|caret|>后文"
     assert finalized_calls[0][1]["polish_history_context"] == [

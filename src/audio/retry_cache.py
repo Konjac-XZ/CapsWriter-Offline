@@ -1,18 +1,24 @@
 import json
+import math
 import time
 import hashlib
 import logging
 import os
 import re
+import shutil
 import stat
+import subprocess
 import threading
 import ctypes
+import wave
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from src.infra.runtime_logging import (
     application_data_directory,
@@ -33,6 +39,9 @@ RECORDING_LOW_WATER_BYTES = 336 * 1024 * 1024
 RECORDING_RETENTION_MUTEX_NAME = "Local\\CapsWriterOffline.AudioRetention.v1"
 _LOGGER = logging.getLogger("capswriter.audio.retry_cache")
 _retention_fallback_lock = threading.Lock()
+_audio_levels_lock = threading.Lock()
+_audio_levels_cache_key: tuple[str, int, int] | None = None
+_audio_levels_cache_value: tuple[float, float] | None = None
 _RECORDING_PATTERN = re.compile(
     r"^\d{8}T\d{6}\.\d{6}Z_[A-Za-z0-9_-]+\.(mp3|wav)$",
     re.IGNORECASE,
@@ -200,6 +209,95 @@ def get_latest_audio_path() -> Path | None:
         if path.exists() and path.is_file() and path.stat().st_size > 0:
             return path
     return None
+
+
+def _analyze_wav_levels(path: Path) -> tuple[float, float] | None:
+    with wave.open(str(path), "rb") as recording:
+        if recording.getcomptype() != "NONE" or recording.getsampwidth() != 2:
+            return None
+        sample_count = 0
+        square_sum = 0.0
+        peak = 0.0
+        while frames := recording.readframes(65_536):
+            samples = np.frombuffer(frames, dtype="<i2").astype(np.float64)
+            sample_count += samples.size
+            square_sum += float(np.dot(samples, samples))
+            peak = max(peak, float(np.max(np.abs(samples))))
+
+    if sample_count == 0 or square_sum <= 0.0 or peak <= 0.0:
+        return None
+    scale = 32_768.0
+    average_dbfs = 20.0 * math.log10(math.sqrt(square_sum / sample_count) / scale)
+    peak_dbfs = 20.0 * math.log10(peak / scale)
+    return average_dbfs, peak_dbfs
+
+
+def _analyze_mp3_levels(path: Path) -> tuple[float, float] | None:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return None
+    flags = (
+        subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    )
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-nostdin",
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-af",
+            "volumedetect",
+            "-f",
+            "null",
+            "-",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        creationflags=flags,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    average = re.search(r"mean_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB", result.stderr)
+    peak = re.search(r"max_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB", result.stderr)
+    if average is None or peak is None:
+        return None
+    return float(average.group(1)), float(peak.group(1))
+
+
+def get_latest_audio_levels() -> tuple[float, float] | None:
+    """Return RMS and peak dBFS for the latest archived recording."""
+    path = get_latest_audio_path()
+    if path is None:
+        return None
+    try:
+        details = path.stat()
+    except OSError:
+        return None
+    cache_key = (str(path), details.st_size, details.st_mtime_ns)
+
+    global _audio_levels_cache_key, _audio_levels_cache_value
+    with _audio_levels_lock:
+        if cache_key == _audio_levels_cache_key:
+            return _audio_levels_cache_value
+        try:
+            levels = (
+                _analyze_wav_levels(path)
+                if path.suffix.casefold() == ".wav"
+                else _analyze_mp3_levels(path)
+            )
+        except (OSError, subprocess.SubprocessError, wave.Error, ValueError):
+            levels = None
+        _audio_levels_cache_key = cache_key
+        _audio_levels_cache_value = levels
+        return levels
 
 
 def has_retry_audio() -> bool:

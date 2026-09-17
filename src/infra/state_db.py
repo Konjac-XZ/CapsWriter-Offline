@@ -17,7 +17,7 @@ from src.infra.runtime_logging import application_data_directory
 
 STATE_DIRECTORY_NAME = "State"
 DATABASE_FILE_NAME = "capswriter.db"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 _schema_lock = threading.Lock()
 _initialized_paths: set[Path] = set()
 
@@ -78,6 +78,7 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
                 day TEXT PRIMARY KEY,
                 character_count INTEGER NOT NULL,
                 last_logged_count INTEGER NOT NULL,
+                audio_duration_seconds REAL NOT NULL DEFAULT 0,
                 updated_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS correction_events (
@@ -190,6 +191,12 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             "correction_events",
             "polish_history_context_json",
             "TEXT",
+        )
+        _ensure_column(
+            database,
+            "daily_input_stats",
+            "audio_duration_seconds",
+            "REAL NOT NULL DEFAULT 0",
         )
         schema_version_row = database.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
