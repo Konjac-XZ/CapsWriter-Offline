@@ -20,6 +20,7 @@ public partial class App : Application
 {
     private Window? _window;
     private StatusOverlayWindow? _statusOverlay;
+    private StatusOverlayWindow? _keepAliveToast;
     private DispatcherQueue? _mainDispatcherQueue;
     private bool _showRequestedBeforeLaunch;
     private readonly FeedbackSoundPlayer _feedbackSoundPlayer = new();
@@ -49,6 +50,7 @@ public partial class App : Application
         mainWindow.InitializeDesktopServices();
         ServiceClient.StatusOverlayReceived += ServiceClient_StatusOverlayReceived;
         ServiceClient.AudioCueReceived += ServiceClient_AudioCueReceived;
+        BluetoothRemote.KeepAliveEnabledChanged += BluetoothRemote_KeepAliveEnabledChanged;
         if (BluetoothRemote.Enabled)
         {
             try
@@ -60,6 +62,20 @@ public partial class App : Application
                 ServiceClient.ReportLocalException(
                     "bluetooth_remote.start_failed",
                     "启动蓝牙遥控失败",
+                    exception);
+            }
+        }
+        else
+        {
+            try
+            {
+                BluetoothRemote.StartKeepAlive();
+            }
+            catch (Exception exception)
+            {
+                ServiceClient.ReportLocalException(
+                    "bluetooth_remote.keep_alive_start_failed",
+                    "启动静音音频流失败",
                     exception);
             }
         }
@@ -125,6 +141,20 @@ public partial class App : Application
         }
     }
 
+    private void BluetoothRemote_KeepAliveEnabledChanged(bool enabled)
+    {
+        string message = enabled ? "音频保活已启用" : "音频保活已释放";
+        ServiceClient.ReportLocalLog(
+            message,
+            "INFO",
+            enabled ? "bluetooth_remote.keep_alive_enabled" : "bluetooth_remote.keep_alive_disabled");
+        _mainDispatcherQueue?.TryEnqueue(() =>
+        {
+            _keepAliveToast ??= new StatusOverlayWindow(ServiceClient, subscribeToStatus: false);
+            _keepAliveToast.ShowToast(message);
+        });
+    }
+
     private async Task StartBackendAsync()
     {
         try
@@ -149,8 +179,11 @@ public partial class App : Application
     {
         ServiceClient.StatusOverlayReceived -= ServiceClient_StatusOverlayReceived;
         ServiceClient.AudioCueReceived -= ServiceClient_AudioCueReceived;
+        BluetoothRemote.KeepAliveEnabledChanged -= BluetoothRemote_KeepAliveEnabledChanged;
         _statusOverlay?.Dispose();
         _statusOverlay = null;
+        _keepAliveToast?.Dispose();
+        _keepAliveToast = null;
         _feedbackSoundPlayer.Dispose();
         BluetoothRemote.Dispose();
         AudioPlayer.Dispose();

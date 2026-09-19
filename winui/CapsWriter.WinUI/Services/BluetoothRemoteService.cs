@@ -21,6 +21,7 @@ public enum BluetoothRemoteAction
 public sealed class BluetoothRemoteService : IDisposable
 {
     private const string EnabledSetting = "bluetooth_remote.enabled";
+    private const string KeepAliveSetting = "bluetooth_remote.keep_alive_enabled";
     private const string PlayPauseSetting = "bluetooth_remote.play_pause_action";
     private const string NextSetting = "bluetooth_remote.next_action";
     private const string PreviousSetting = "bluetooth_remote.previous_action";
@@ -36,6 +37,8 @@ public sealed class BluetoothRemoteService : IDisposable
     private bool _disposed;
 
     public bool Enabled { get; private set; }
+    public bool KeepAliveEnabled { get; private set; }
+    public event Action<bool>? KeepAliveEnabledChanged;
 
     public bool IsActive { get; private set; }
 
@@ -45,6 +48,8 @@ public sealed class BluetoothRemoteService : IDisposable
     {
         _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
         Enabled = LoadBoolean(EnabledSetting, true);
+        KeepAliveEnabled = LoadBoolean(KeepAliveSetting, true);
+        _keepAlive.SetRenderEnabled(KeepAliveEnabled);
         _playPauseAction = LoadAction(PlayPauseSetting, BluetoothRemoteAction.F15);
         if (_playPauseAction != BluetoothRemoteAction.F15)
         {
@@ -125,6 +130,49 @@ public sealed class BluetoothRemoteService : IDisposable
         SaveSetting(EnabledSetting, enabled);
     }
 
+    public void SetKeepAliveEnabled(bool enabled)
+    {
+        if (KeepAliveEnabled == enabled)
+        {
+            return;
+        }
+
+        _keepAlive.SetRenderEnabled(enabled);
+        try
+        {
+            if (enabled)
+            {
+                _keepAlive.Start();
+            }
+            else
+            {
+                _keepAlive.Stop();
+                DisposePlayer();
+            }
+        }
+        catch
+        {
+            _keepAlive.SetRenderEnabled(KeepAliveEnabled);
+            throw;
+        }
+        KeepAliveEnabled = enabled;
+        SaveSetting(KeepAliveSetting, enabled);
+        WinUiDiagnostics.Log(
+            DiagnosticLevel.Debug,
+            "bluetooth_remote.keep_alive_enabled_changed",
+            "Silent audio stream setting changed",
+            new Dictionary<string, object?> { ["enabled"] = enabled });
+        KeepAliveEnabledChanged?.Invoke(enabled);
+    }
+
+    public void StartKeepAlive()
+    {
+        if (KeepAliveEnabled)
+        {
+            _keepAlive.Start();
+        }
+    }
+
     public void Start()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -140,7 +188,11 @@ public sealed class BluetoothRemoteService : IDisposable
                 "CapsWriter-bluetooth-remote-silence.wav");
             WriteSilenceWave(silencePath);
             IsActive = true;
-            _keepAlive.Start();
+            if (KeepAliveEnabled)
+            {
+                _keepAlive.Start();
+                _keepAlive.RequestRefresh();
+            }
             LastError = null;
         }
         catch (Exception exception)
@@ -161,7 +213,10 @@ public sealed class BluetoothRemoteService : IDisposable
         }
 
         IsActive = false;
-        _keepAlive.Stop();
+        if (!KeepAliveEnabled)
+        {
+            _keepAlive.Stop();
+        }
         DisposePlayer();
         LastError = null;
     }
@@ -197,6 +252,8 @@ public sealed class BluetoothRemoteService : IDisposable
             || WasapiKeepAlive.ShouldKeepAlive(false, float.NaN)
             || WasapiKeepAlive.ShouldKeepAlive(false, 1.001f)
             || WasapiKeepAlive.ShouldKeepAlive(true, 1.0f)
+            || !WasapiKeepAlive.ShouldRender(true, false, 1.0f)
+            || WasapiKeepAlive.ShouldRender(false, false, 1.0f)
             || Marshal.SizeOf<Input>() != (IntPtr.Size == 8 ? 40 : 28)
             || CreateInputs(BluetoothRemoteAction.F15) is not
                 [
@@ -239,7 +296,7 @@ public sealed class BluetoothRemoteService : IDisposable
 
     private void ApplyKeepAliveState(WasapiKeepAliveState state)
     {
-        if (_disposed || !IsActive)
+        if (_disposed || !IsActive || !KeepAliveEnabled)
         {
             return;
         }

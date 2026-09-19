@@ -3,7 +3,8 @@
     x:Class="CapsWriter_WinUI.Pages.BluetoothRemotePage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Loaded="Page_Loaded">
+    Loaded="Page_Loaded"
+    Unloaded="Page_Unloaded">
     <ScrollViewer>
         <StackPanel Padding="28,20,28,28" Spacing="14">
             <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="蓝牙遥控" />
@@ -28,6 +29,10 @@
                         <ComboBoxItem Content="Esc" Tag="Escape" />
                     </ComboBox>
                 </StackPanel>
+            </Border>
+
+            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <ToggleSwitch x:Name="KeepAliveToggle" Header="静音音频流（F14）" OffContent="关闭" OnContent="开启" Toggled="KeepAliveToggle_Toggled" />
             </Border>
         </StackPanel>
     </ScrollViewer>

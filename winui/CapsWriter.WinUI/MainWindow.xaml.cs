@@ -6,6 +6,7 @@ using Microsoft.Windows.AppLifecycle;
 using System.Runtime.InteropServices;
 using CapsWriter_WinUI.Pages;
 using CapsWriter_WinUI.Services;
+using CapsWriter.Diagnostics;
 
 // To learn more about WinUI, the WinUI project structure,
 // and more about our project templates, see: http://aka.ms/winui-project-info.
@@ -14,8 +15,16 @@ namespace CapsWriter_WinUI;
 
 public sealed partial class MainWindow : Window
 {
+    private const int GwlpWndProc = -4;
+    private const uint WmHotkey = 0x0312;
+    private const uint ModNoRepeat = 0x4000;
+    private const uint VkF14 = 0x7D;
+    private const int KeepAliveHotkeyId = 1;
     private NotifyIconService? _notifyIcon;
     private bool _allowClose;
+    private IntPtr _windowHandle;
+    private IntPtr _originalWindowProcedure;
+    private WindowProcedure? _windowProcedure;
 
     public MainWindow()
     {
@@ -32,6 +41,7 @@ public sealed partial class MainWindow : Window
             AppWindow.SetIcon(iconPath);
         }
         PlaceAsDesktopMonitor();
+        RegisterKeepAliveHotkey();
         AppWindow.Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
     }
@@ -172,12 +182,98 @@ public sealed partial class MainWindow : Window
 
     private async void MainWindow_Closed(object sender, WindowEventArgs args)
     {
+        UnregisterKeepAliveHotkey();
         _notifyIcon?.Dispose();
         if (Application.Current is App app)
         {
             await app.ShutdownAsync();
         }
     }
+
+    private void RegisterKeepAliveHotkey()
+    {
+        _windowHandle = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        _windowProcedure = MainWindowProcedure;
+        _originalWindowProcedure = SetWindowLongPointer(
+            _windowHandle,
+            GwlpWndProc,
+            Marshal.GetFunctionPointerForDelegate(_windowProcedure));
+        if (_originalWindowProcedure == IntPtr.Zero)
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        if (!RegisterHotKey(_windowHandle, KeepAliveHotkeyId, ModNoRepeat, VkF14))
+        {
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Warning,
+                "bluetooth_remote.f14_registration_failed",
+                "Unable to register F14 for the silent audio stream",
+                new Dictionary<string, object?> { ["error_code"] = Marshal.GetLastWin32Error() });
+        }
+    }
+
+    private IntPtr MainWindowProcedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam)
+    {
+        if (message == WmHotkey && wParam == (IntPtr)KeepAliveHotkeyId)
+        {
+            try
+            {
+                BluetoothRemoteService remote = ((App)Application.Current).BluetoothRemote;
+                remote.SetKeepAliveEnabled(!remote.KeepAliveEnabled);
+            }
+            catch (Exception exception)
+            {
+                WinUiDiagnostics.Log(
+                    DiagnosticLevel.Error,
+                    "bluetooth_remote.f14_toggle_failed",
+                    "Unable to toggle the silent audio stream with F14",
+                    exception: exception);
+            }
+            return IntPtr.Zero;
+        }
+        return CallWindowProc(_originalWindowProcedure, window, message, wParam, lParam);
+    }
+
+    private void UnregisterKeepAliveHotkey()
+    {
+        if (_windowHandle == IntPtr.Zero)
+        {
+            return;
+        }
+        UnregisterHotKey(_windowHandle, KeepAliveHotkeyId);
+        if (_originalWindowProcedure != IntPtr.Zero)
+        {
+            SetWindowLongPointer(_windowHandle, GwlpWndProc, _originalWindowProcedure);
+            _originalWindowProcedure = IntPtr.Zero;
+        }
+        _windowProcedure = null;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate IntPtr WindowProcedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    private static IntPtr SetWindowLongPointer(IntPtr window, int index, IntPtr value) =>
+        IntPtr.Size == 8
+            ? SetWindowLongPtr64(window, index, value)
+            : new IntPtr(SetWindowLong32(window, index, value.ToInt32()));
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtr64(IntPtr window, int index, IntPtr value);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+    private static extern int SetWindowLong32(IntPtr window, int index, int value);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CallWindowProc(
+        IntPtr previousWindowProcedure, IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint virtualKey);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnregisterHotKey(IntPtr window, int id);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

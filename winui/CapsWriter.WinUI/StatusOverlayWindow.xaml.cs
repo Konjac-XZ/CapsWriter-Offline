@@ -42,6 +42,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private readonly SolidColorBrush _listeningBackground = new(ListeningBackground);
     private readonly SolidColorBrush _clippingBackground = new(ClippingBackground);
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly Stopwatch _elapsed = new();
     private double _targetLevel;
     private double _displayLevel;
@@ -58,13 +59,21 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private IntPtr _backgroundBrush;
     private WindowProcedure? _windowProcedure;
 
-    public StatusOverlayWindow(PythonServiceClient client)
+    public StatusOverlayWindow(PythonServiceClient client, bool subscribeToStatus = true)
     {
         InitializeComponent();
         SystemBackdrop = new TransparentBackdrop();
         _client = client;
-        _client.StatusOverlayReceived += Client_StatusOverlayReceived;
+        if (subscribeToStatus)
+        {
+            _client.StatusOverlayReceived += Client_StatusOverlayReceived;
+        }
         _timer.Tick += Timer_Tick;
+        _toastTimer.Tick += (_, _) =>
+        {
+            _toastTimer.Stop();
+            AppWindow.Hide();
+        };
 
         OverlappedPresenter presenter = OverlappedPresenter.CreateForContextMenu();
         presenter.SetBorderAndTitleBar(false, false);
@@ -242,6 +251,23 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
     public void ApplyExternalEvent(StatusOverlayEvent overlayEvent) => ApplyEvent(overlayEvent);
 
+    public void ShowToast(string message)
+    {
+        _toastTimer.Stop();
+        StateText.Text = message;
+        StateText.HorizontalAlignment = HorizontalAlignment.Center;
+        StateText.TextAlignment = TextAlignment.Center;
+        StatusPane.Background = _listeningBackground;
+        LevelFill.Visibility = Visibility.Collapsed;
+        ElapsedText.Visibility = Visibility.Collapsed;
+        AbandonButton.Visibility = Visibility.Collapsed;
+        OverlayRoot.Width = 202;
+        AppWindow.Resize(new SizeInt32(202, OverlayHeight));
+        MoveToCursorDisplay();
+        AppWindow.Show(false);
+        _toastTimer.Start();
+    }
+
     private void ApplyEvent(StatusOverlayEvent overlayEvent)
     {
         if (overlayEvent.Action == "level")
@@ -405,9 +431,10 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         {
             return;
         }
-        int x = info.WorkArea.Left
-            + (info.WorkArea.Right - info.WorkArea.Left - OverlayWidth) / 2;
-        int y = info.WorkArea.Bottom - OverlayHeight - OverlayBottomOffset;
+        Rect bounds = info.WorkArea;
+        int width = (int)OverlayRoot.Width;
+        int x = bounds.Left + (bounds.Right - bounds.Left - width) / 2;
+        int y = bounds.Bottom - OverlayHeight - OverlayBottomOffset;
         AppWindow.Move(new PointInt32(x, y));
     }
 
@@ -440,6 +467,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             _pendingLevelEvent = null;
         }
         _timer.Stop();
+        _toastTimer.Stop();
         StopLevelRendering();
         if (_windowHandle != IntPtr.Zero && _originalWindowProcedure != IntPtr.Zero)
         {

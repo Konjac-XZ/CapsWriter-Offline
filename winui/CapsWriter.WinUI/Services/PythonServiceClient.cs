@@ -89,6 +89,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         {
             "TRACE" => DiagnosticLevel.Trace,
             "DEBUG" => DiagnosticLevel.Debug,
+            "INFO" => DiagnosticLevel.Info,
             "WARNING" => DiagnosticLevel.Warning,
             "ERROR" => DiagnosticLevel.Error,
             "CRITICAL" => DiagnosticLevel.Critical,

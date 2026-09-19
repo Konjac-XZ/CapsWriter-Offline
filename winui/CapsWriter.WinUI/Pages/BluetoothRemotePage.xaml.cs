@@ -18,10 +18,12 @@ public sealed partial class BluetoothRemotePage : Page
 
     private void Page_Loaded(object sender, RoutedEventArgs e)
     {
+        _remote.KeepAliveEnabledChanged += Remote_KeepAliveEnabledChanged;
         _loading = true;
         try
         {
             EnabledToggle.IsOn = _remote.Enabled;
+            KeepAliveToggle.IsOn = _remote.KeepAliveEnabled;
             SelectAction(
                 PlayPauseComboBox,
                 _remote.GetAction(SystemMediaTransportControlsButton.Play));
@@ -40,6 +42,36 @@ public sealed partial class BluetoothRemotePage : Page
         finally
         {
             _loading = false;
+        }
+    }
+
+    private void Page_Unloaded(object sender, RoutedEventArgs e) =>
+        _remote.KeepAliveEnabledChanged -= Remote_KeepAliveEnabledChanged;
+
+    private void Remote_KeepAliveEnabledChanged(bool enabled)
+    {
+        _loading = true;
+        KeepAliveToggle.IsOn = enabled;
+        _loading = false;
+    }
+
+    private void KeepAliveToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        try
+        {
+            _remote.SetKeepAliveEnabled(KeepAliveToggle.IsOn);
+            StatusBar.IsOpen = false;
+        }
+        catch (Exception exception)
+        {
+            _loading = true;
+            KeepAliveToggle.IsOn = _remote.KeepAliveEnabled;
+            _loading = false;
+            ShowError(exception.Message);
         }
     }
 

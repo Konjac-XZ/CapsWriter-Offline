@@ -15,8 +15,15 @@ internal sealed class WasapiKeepAlive : IDisposable
     private Thread? _thread;
     private WasapiKeepAliveState? _lastState;
     private bool _disposed;
+    private volatile bool _renderEnabled = true;
 
     public event Action<WasapiKeepAliveState>? StateChanged;
+
+    public void SetRenderEnabled(bool enabled)
+    {
+        _renderEnabled = enabled;
+        RequestRefresh();
+    }
 
     public void Start()
     {
@@ -69,6 +76,9 @@ internal sealed class WasapiKeepAlive : IDisposable
     internal static bool ShouldKeepAlive(bool muted, float volume) =>
         !muted && volume > 0.0f && volume <= 1.0f;
 
+    internal static bool ShouldRender(bool enabled, bool muted, float volume) =>
+        enabled && ShouldKeepAlive(muted, volume);
+
     internal void RequestRefresh()
     {
         lock (_stateLock)
@@ -89,7 +99,7 @@ internal sealed class WasapiKeepAlive : IDisposable
 
         try
         {
-            using Worker worker = new(_changed, Publish);
+            using Worker worker = new(_changed, Publish, () => _renderEnabled);
             WaitHandle[] events = [_stop, _changed];
             int previousError = 0;
             while (!_stop.WaitOne(0))
@@ -161,6 +171,7 @@ internal sealed class WasapiKeepAlive : IDisposable
 
         private readonly Notifications _notifications;
         private readonly Action<WasapiKeepAliveState> _publish;
+        private readonly Func<bool> _renderEnabled;
         private IMMDeviceEnumerator? _enumerator;
         private IMMDevice? _device;
         private IAudioEndpointVolume? _volume;
@@ -171,10 +182,11 @@ internal sealed class WasapiKeepAlive : IDisposable
         private bool _started;
         private bool _registered;
 
-        public Worker(EventWaitHandle changed, Action<WasapiKeepAliveState> publish)
+        public Worker(EventWaitHandle changed, Action<WasapiKeepAliveState> publish, Func<bool> renderEnabled)
         {
             _notifications = new(changed);
             _publish = publish;
+            _renderEnabled = renderEnabled;
         }
 
         public int DelayMilliseconds { get; private set; } = 1_000;
@@ -217,6 +229,13 @@ internal sealed class WasapiKeepAlive : IDisposable
                 Check(_volume!.GetMute(out bool muted));
                 Check(_volume.GetMasterVolumeLevelScalar(out float level));
                 if (!ShouldKeepAlive(muted, level))
+                {
+                    StopStream();
+                    _publish(new(false, _deviceId, null));
+                    return;
+                }
+
+                if (!ShouldRender(_renderEnabled(), muted, level))
                 {
                     StopStream();
                     _publish(new(false, _deviceId, null));
