@@ -247,7 +247,7 @@
                 x:Name="InputDeviceComboBox"
                 HorizontalAlignment="Stretch"
                 Header="输入设备"
-                DisplayMemberPath="Name"
+                DisplayMemberPath="DisplayName"
                 PlaceholderText="选择输入设备"
                 SelectionChanged="InputDeviceComboBox_SelectionChanged" />
             <ComboBox

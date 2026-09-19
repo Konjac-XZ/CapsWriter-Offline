@@ -86,6 +86,8 @@ public sealed class InputDeviceState
 
     [JsonPropertyName("selected")]
     public bool Selected { get; set; }
+
+    public string DisplayName => Name.Split(" (", 2, StringSplitOptions.None)[0];
 }
 
 public sealed class ServiceState
