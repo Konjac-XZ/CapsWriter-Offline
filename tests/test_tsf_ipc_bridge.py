@@ -274,6 +274,24 @@ def test_applied_request_is_hidden_from_info_and_available_at_trace(
     )
 
 
+def test_stop_tracking_failure_is_debug_only(enable_bridge, caplog):
+    bridge = TsfSpeechTipBridge(FakeBroker(default_status=None))
+
+    with caplog.at_level(logging.DEBUG, logger="capswriter.tsf.bridge"):
+        asyncio.run(
+            bridge._request_applied(  # noqa: SLF001 - verify request log policy
+                Frame(Operation.STOP_TRACKING, uuid.uuid4(), 1)
+            )
+        )
+
+    record = next(
+        item
+        for item in caplog.records
+        if item.message.startswith("TSF request op=stop_tracking")
+    )
+    assert record.levelno == logging.DEBUG
+
+
 def test_live_range_event_is_diagnostic_only(enable_bridge, monkeypatch):
     broker = FakeBroker()
     bridge = TsfSpeechTipBridge(broker)

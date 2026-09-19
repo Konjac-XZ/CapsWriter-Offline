@@ -1094,6 +1094,7 @@ class TsfSpeechTipBridge:
         if result == Status.APPLIED.name.lower():
             trace(_LOGGER, message, *args)
         elif int(frame.operation) in {
+            int(Operation.STOP_TRACKING),
             int(Operation.TRACKING_REBASE),
             int(Operation.QUERY_WORKSPACE_SYMBOL_CONTEXT),
         }:
