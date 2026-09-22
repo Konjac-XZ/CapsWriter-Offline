@@ -41,9 +41,12 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private readonly object _levelDispatchLock = new();
     private readonly SolidColorBrush _listeningBackground = new(ListeningBackground);
     private readonly SolidColorBrush _clippingBackground = new(ClippingBackground);
+    private readonly SolidColorBrush _retrievingBackground = new(Windows.UI.Color.FromArgb(235, 0, 120, 212));
+    private readonly SolidColorBrush _polishingBackground = new(Windows.UI.Color.FromArgb(235, 24, 121, 78));
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly Stopwatch _elapsed = new();
+    private readonly List<StatusOverlayWindow> _otherDisplayOverlays = [];
     private double _targetLevel;
     private double _displayLevel;
     private long _lastRenderTimestamp;
@@ -251,13 +254,13 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
     public void ApplyExternalEvent(StatusOverlayEvent overlayEvent) => ApplyEvent(overlayEvent);
 
-    public void ShowToast(string message)
+    public void ShowToast(string message, bool enabled)
     {
         _toastTimer.Stop();
         StateText.Text = message;
         StateText.HorizontalAlignment = HorizontalAlignment.Center;
         StateText.TextAlignment = TextAlignment.Center;
-        StatusPane.Background = _listeningBackground;
+        StatusPane.Background = enabled ? _retrievingBackground : _polishingBackground;
         LevelFill.Visibility = Visibility.Collapsed;
         ElapsedText.Visibility = Visibility.Collapsed;
         AbandonButton.Visibility = Visibility.Collapsed;
@@ -309,8 +312,8 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         SolidColorBrush stateBackground = state switch
         {
             "transcribing" => new(Windows.UI.Color.FromArgb(235, 166, 111, 0)),
-            "retrieving" => new(Windows.UI.Color.FromArgb(235, 0, 120, 212)),
-            "polishing" => new(Windows.UI.Color.FromArgb(235, 24, 121, 78)),
+            "retrieving" => _retrievingBackground,
+            "polishing" => _polishingBackground,
             _ => _listeningBackground,
         };
         StatusPane.Background = stateBackground;
@@ -327,6 +330,53 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         _timer.Start();
         UpdateElapsed();
         MoveToCursorDisplay();
+        AppWindow.Show(false);
+        ShowOtherDisplayOverlays();
+    }
+
+    private void ShowOtherDisplayOverlays()
+    {
+        GetCursorPos(out Point cursor);
+        IntPtr cursorMonitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
+        List<Rect> otherDisplays = [];
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (monitor, _, _, _) =>
+        {
+            if (monitor != cursorMonitor)
+            {
+                MonitorInfo info = new() { Size = Marshal.SizeOf<MonitorInfo>() };
+                if (GetMonitorInfo(monitor, ref info))
+                {
+                    otherDisplays.Add(info.WorkArea);
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        for (int i = 0; i < otherDisplays.Count; i++)
+        {
+            if (i == _otherDisplayOverlays.Count)
+            {
+                _otherDisplayOverlays.Add(new StatusOverlayWindow(_client, subscribeToStatus: false));
+            }
+            _otherDisplayOverlays[i].ShowWorkingIndicator(otherDisplays[i]);
+        }
+        for (int i = otherDisplays.Count; i < _otherDisplayOverlays.Count; i++)
+        {
+            _otherDisplayOverlays[i].AppWindow.Hide();
+        }
+    }
+
+    private void ShowWorkingIndicator(Rect bounds)
+    {
+        StateText.Text = "CapsWriter 工作中";
+        StateText.HorizontalAlignment = HorizontalAlignment.Center;
+        StateText.TextAlignment = TextAlignment.Center;
+        LevelFill.Visibility = Visibility.Collapsed;
+        ElapsedText.Visibility = Visibility.Collapsed;
+        AbandonButton.Visibility = Visibility.Collapsed;
+        OverlayRoot.Width = 202;
+        AppWindow.Resize(new SizeInt32(202, OverlayHeight));
+        MoveToDisplay(bounds);
         AppWindow.Show(false);
     }
 
@@ -351,6 +401,10 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         _isListeningVisible = false;
         ResetLevelMeter();
         AppWindow.Hide();
+        foreach (StatusOverlayWindow overlay in _otherDisplayOverlays)
+        {
+            overlay.AppWindow.Hide();
+        }
     }
 
     private void StartLevelRendering()
@@ -431,7 +485,11 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         {
             return;
         }
-        Rect bounds = info.WorkArea;
+        MoveToDisplay(info.WorkArea);
+    }
+
+    private void MoveToDisplay(Rect bounds)
+    {
         int width = (int)OverlayRoot.Width;
         int x = bounds.Left + (bounds.Right - bounds.Left - width) / 2;
         int y = bounds.Bottom - OverlayHeight - OverlayBottomOffset;
@@ -469,6 +527,11 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         _timer.Stop();
         _toastTimer.Stop();
         StopLevelRendering();
+        foreach (StatusOverlayWindow overlay in _otherDisplayOverlays)
+        {
+            overlay.Dispose();
+        }
+        _otherDisplayOverlays.Clear();
         if (_windowHandle != IntPtr.Zero && _originalWindowProcedure != IntPtr.Zero)
         {
             SetWindowLongPointer(_windowHandle, GwlpWndProc, _originalWindowProcedure);
@@ -538,6 +601,12 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         IntPtr wParam,
         IntPtr lParam);
 
+    private delegate bool MonitorEnumProcedure(
+        IntPtr monitor,
+        IntPtr deviceContext,
+        IntPtr bounds,
+        IntPtr data);
+
     private static IntPtr GetWindowLongPointer(IntPtr window, int index) =>
         IntPtr.Size == 8
             ? GetWindowLongPtr64(window, index)
@@ -554,6 +623,14 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromPoint(Point point, int flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumDisplayMonitors(
+        IntPtr deviceContext,
+        IntPtr clippingRect,
+        MonitorEnumProcedure callback,
+        IntPtr data);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -151,7 +151,7 @@ public partial class App : Application
         _mainDispatcherQueue?.TryEnqueue(() =>
         {
             _keepAliveToast ??= new StatusOverlayWindow(ServiceClient, subscribeToStatus: false);
-            _keepAliveToast.ShowToast(message);
+            _keepAliveToast.ShowToast(message, enabled);
         });
     }
 
