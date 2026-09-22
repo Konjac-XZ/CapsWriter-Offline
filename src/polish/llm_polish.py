@@ -1548,7 +1548,13 @@ def _foreground_reasoning_options(
     model: str,
 ) -> tuple[str | None, dict[str, object] | None]:
     model_name = model.rsplit("/", 1)[-1].casefold()
-    if model_name in {"mimo-v2.5", "mimo-v2.5-pro"}:
+    if model_name in {
+        "mimo-v2.5",
+        "mimo-v2.5-pro",
+        "mimo-v2.6-flash",
+        "mimo-v2.6-pro",
+        "deepseek-flash",
+    }:
         return None, {"thinking": {"type": "disabled"}}
     try:
         from litellm import supports_reasoning

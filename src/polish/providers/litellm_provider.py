@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
+import litellm
 from litellm import acompletion
 
 from src.infra.runtime_logging import log_event
@@ -87,6 +88,7 @@ class LiteLLMPolishProvider:
 
     def __init__(self, config: PolishProviderConfig) -> None:
         self._config = config
+        self._debug = bool(config.options.get("debug", False))
 
     async def close(self) -> None:
         # LiteLLM owns and reuses its provider clients internally.
@@ -131,6 +133,9 @@ class LiteLLMPolishProvider:
                 elapsed_ms=round((time.perf_counter() - stream_started_at) * 1000, 1),
                 error_detail=_safe_error_detail(exc),
             )
+            if self._debug:
+                litellm._turn_on_debug()
+                raise
             result = PolishCompletionResult(None, 0)
 
         if result.text is not None:
@@ -241,6 +246,9 @@ class LiteLLMPolishProvider:
             if request.model.rsplit("/", 1)[-1].casefold() in {
                 "mimo-v2.5",
                 "mimo-v2.5-pro",
+                "mimo-v2.6-flash",
+                "mimo-v2.6-pro",
+                "deepseek-flash",
             }:
                 extra_body["thinking"] = dict(request.thinking)
             else:

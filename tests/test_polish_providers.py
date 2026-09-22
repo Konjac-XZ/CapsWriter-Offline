@@ -290,13 +290,50 @@ def test_litellm_stream_failure_falls_back_and_redacts_secret(
     assert "开始润色非流式回退请求" in caplog.text
 
 
+def test_litellm_debug_mode_turns_on_debug_and_propagates_stream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.polish.providers.litellm_provider as litellm_provider
+
+    turned_on = []
+    monkeypatch.setattr(
+        litellm_provider.litellm, "_turn_on_debug", lambda: turned_on.append(True)
+    )
+
+    async def fake_acompletion(**kwargs: Any) -> Any:
+        return _AsyncStream([], error=RuntimeError("provider failure"))
+
+    monkeypatch.setattr(litellm_provider, "acompletion", fake_acompletion)
+    provider = LiteLLMPolishProvider(_config(options={"debug": True}))
+    assert turned_on == []
+
+    with pytest.raises(RuntimeError, match="provider failure"):
+        asyncio.run(
+            provider.complete(
+                PolishCompletionRequest(
+                    model="openai/deepseek-flash",
+                    messages=[{"role": "user", "content": "原文"}],
+                )
+            )
+        )
+
+    assert turned_on == [True]
+
+
 def test_mimo_foreground_reasoning_is_disabled() -> None:
     from src.polish.llm_polish import _foreground_reasoning_options
 
-    assert _foreground_reasoning_options("openai/mimo-v2.5") == (
-        None,
-        {"thinking": {"type": "disabled"}},
-    )
+    for model in (
+        "openai/mimo-v2.5",
+        "openai/mimo-v2.5-pro",
+        "openai/mimo-v2.6-flash",
+        "openai/mimo-v2.6-pro",
+        "openai/deepseek-flash",
+    ):
+        assert _foreground_reasoning_options(model) == (
+            None,
+            {"thinking": {"type": "disabled"}},
+        )
 
 
 def test_litellm_model_name_requires_provider_prefix() -> None:

@@ -69,6 +69,9 @@
                         <ProgressRing x:Name="PolishModelProgress" Width="20" Height="20" HorizontalAlignment="Right" IsActive="False" Visibility="Collapsed" />
                     </Grid>
                     <ComboBox x:Name="PolishModelComboBox" HorizontalAlignment="Stretch" IsEnabled="False" SelectionChanged="PolishModelComboBox_SelectionChanged">
+                        <ComboBoxItem Content="openai/deepseek-flash" Tag="openai/deepseek-flash" />
+                        <ComboBoxItem Content="openai/mimo-v2.6-pro" Tag="openai/mimo-v2.6-pro" />
+                        <ComboBoxItem Content="openai/mimo-v2.6-flash" Tag="openai/mimo-v2.6-flash" />
                         <ComboBoxItem Content="openai/mimo-v2.5-pro" Tag="openai/mimo-v2.5-pro" />
                         <ComboBoxItem Content="openai/mimo-v2.5" Tag="openai/mimo-v2.5" />
                     </ComboBox>
