@@ -161,6 +161,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             startInfo.Environment["CAPSWRITER_ROOT"] = root;
             startInfo.Environment["CAPSWRITER_GUI_LOG_LEVEL"] = _preferredGuiLogLevel;
             startInfo.Environment["CAPSWRITER_FILE_LOG_LEVEL"] = _preferredFileLogLevel;
+            startInfo.Environment["CAPSWRITER_NATIVE_HOTKEY"] = "f15";
             // Reader-side UTF-8 decoding does not change Python's writer-side
             // locale. On zh-CN Windows a redirected Python stdout otherwise
             // remains GBK and can fail before a protocol frame reaches us.
@@ -211,6 +212,11 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public Task<JsonElement> RequestSnapshotAsync(CancellationToken cancellationToken = default) =>
         SendCommandAsync("get_snapshot", null, cancellationToken);
+
+    public async Task ToggleRecordingAsync(
+        string shortcut,
+        CancellationToken cancellationToken = default) =>
+        await SendCommandAsync("toggle_recording", new { shortcut }, cancellationToken);
 
     public async Task<string> GetLogLevelAsync(CancellationToken cancellationToken = default)
     {

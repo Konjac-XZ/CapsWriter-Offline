@@ -338,6 +338,22 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
 
         abandon_current_task()
         return {"accepted": True}
+    if command == "toggle_recording":
+        from src.keyboard.shortcut_handler import (
+            finish_task,
+            launch_task,
+            native_record_shortcut_matches,
+        )
+
+        shortcut = str(payload.get("shortcut", ""))
+        if not native_record_shortcut_matches(shortcut):
+            return {"accepted": False, "recording": bool(Cosmic.on)}
+
+        if Cosmic.on:
+            finish_task()
+        else:
+            launch_task()
+        return {"accepted": True, "recording": bool(Cosmic.on)}
     if command == "clear_history":
         from src.polish.llm_polish import clear_finalized_history
 

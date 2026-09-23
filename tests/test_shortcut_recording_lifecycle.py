@@ -4,6 +4,8 @@ import asyncio
 from typing import Any, cast
 from unittest.mock import Mock
 
+import pytest
+
 from src.infra.cosmic import Cosmic
 from src.keyboard import shortcut_handler
 
@@ -158,3 +160,60 @@ def test_escape_hook_suppresses_only_the_press_that_cancels(monkeypatch) -> None
     assert handler(key_up) is False
     assert handler(key_down) is True
     assert handler(key_up) is True
+
+
+def test_recording_shortcut_is_suppressed(monkeypatch) -> None:
+    hooks = {}
+
+    def hook_key(key, callback, *, suppress):
+        hooks[key] = (callback, suppress)
+
+    monkeypatch.setattr(shortcut_handler.keyboard, "hook_key", hook_key)
+    monkeypatch.setattr(shortcut_handler.Config, "toggle_textbox_context_shortcut", "")
+
+    shortcut_handler.bond_shortcut()
+
+    handler, suppress = hooks[shortcut_handler.Config.speech_recognition_shortcut]
+    events = Mock()
+    monkeypatch.setattr(shortcut_handler, "_record_shortcut_events", events)
+    key_down = shortcut_handler.keyboard.KeyboardEvent("down", 102, "f15")
+    key_up = shortcut_handler.keyboard.KeyboardEvent("up", 102, "f15")
+
+    assert suppress is True
+    assert handler(key_down) is False
+    assert handler(key_up) is False
+    assert [call.args[0] for call in events.put.call_args_list] == [key_down, key_up]
+
+
+def test_native_recording_shortcut_only_replaces_matching_config(monkeypatch) -> None:
+    monkeypatch.setattr(shortcut_handler.Config, "speech_recognition_shortcut", "f15")
+
+    assert shortcut_handler.native_record_shortcut_matches("F15") is True
+    assert shortcut_handler.native_record_shortcut_matches("f13") is False
+
+    monkeypatch.setattr(shortcut_handler.Config, "speech_recognition_shortcut", "f13")
+
+    assert shortcut_handler.native_record_shortcut_matches("f15") is False
+
+
+def test_recording_shortcut_worker_preserves_event_order(monkeypatch) -> None:
+    events = [
+        shortcut_handler.keyboard.KeyboardEvent("down", 102, "f15"),
+        shortcut_handler.keyboard.KeyboardEvent("up", 102, "f15"),
+    ]
+    received = []
+
+    def get():
+        if events:
+            return events.pop(0)
+        raise StopIteration
+
+    event_queue = Mock()
+    event_queue.get.side_effect = get
+    monkeypatch.setattr(shortcut_handler, "_record_shortcut_events", event_queue)
+    monkeypatch.setattr(shortcut_handler, "record_shortcut_handler", received.append)
+
+    with pytest.raises(StopIteration):
+        shortcut_handler._process_record_shortcut_events()
+
+    assert [event.event_type for event in received] == ["down", "up"]

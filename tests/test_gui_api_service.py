@@ -164,6 +164,23 @@ def test_get_latest_audio_returns_archive_path(monkeypatch, tmp_path):
     assert result == {"path": str(recording)}
 
 
+def test_toggle_recording_ignores_unconfigured_native_shortcut(monkeypatch):
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.native_record_shortcut_matches",
+        lambda shortcut: shortcut == "f13",
+    )
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.launch_task",
+        lambda: pytest.fail("mismatched shortcut must not start recording"),
+    )
+
+    result = asyncio.run(
+        service._dispatch_command("toggle_recording", {"shortcut": "f15"})
+    )
+
+    assert cast(dict[str, object], result)["accepted"] is False
+
+
 def test_last_request_result_prefers_live_text_and_falls_back_to_history(
     monkeypatch,
 ):

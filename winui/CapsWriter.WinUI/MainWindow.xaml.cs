@@ -1,5 +1,6 @@
 using Microsoft.UI.Windowing;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.AppLifecycle;
@@ -19,12 +20,18 @@ public sealed partial class MainWindow : Window
     private const uint WmHotkey = 0x0312;
     private const uint ModNoRepeat = 0x4000;
     private const uint VkF14 = 0x7D;
-    private const int KeepAliveHotkeyId = 1;
+    private const uint VkF15 = 0x7E;
+    private const int F14HotkeyId = 1;
+    private const int F15HotkeyId = 2;
     private NotifyIconService? _notifyIcon;
     private bool _allowClose;
     private IntPtr _windowHandle;
     private IntPtr _originalWindowProcedure;
     private WindowProcedure? _windowProcedure;
+    private DispatcherQueueTimer? _functionKeyPoller;
+    private bool _f14WasDown;
+    private bool _f15WasDown;
+    private long _lastFunctionKeyToggleTimestamp;
 
     public MainWindow()
     {
@@ -41,7 +48,8 @@ public sealed partial class MainWindow : Window
             AppWindow.SetIcon(iconPath);
         }
         PlaceAsDesktopMonitor();
-        RegisterKeepAliveHotkey();
+        RegisterGlobalHotkeys();
+        StartFunctionKeyPoller();
         AppWindow.Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
     }
@@ -182,7 +190,8 @@ public sealed partial class MainWindow : Window
 
     private async void MainWindow_Closed(object sender, WindowEventArgs args)
     {
-        UnregisterKeepAliveHotkey();
+        UnregisterGlobalHotkeys();
+        RestoreWindowProcedure();
         _notifyIcon?.Dispose();
         if (Application.Current is App app)
         {
@@ -190,7 +199,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void RegisterKeepAliveHotkey()
+    private void RegisterGlobalHotkeys()
     {
         _windowHandle = WinRT.Interop.WindowNative.GetWindowHandle(this);
         _windowProcedure = MainWindowProcedure;
@@ -202,19 +211,49 @@ public sealed partial class MainWindow : Window
         {
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         }
-        if (!RegisterHotKey(_windowHandle, KeepAliveHotkeyId, ModNoRepeat, VkF14))
-        {
-            WinUiDiagnostics.Log(
-                DiagnosticLevel.Warning,
-                "bluetooth_remote.f14_registration_failed",
-                "Unable to register F14 for the silent audio stream",
-                new Dictionary<string, object?> { ["error_code"] = Marshal.GetLastWin32Error() });
-        }
+        RegisterGlobalHotkey(F14HotkeyId, VkF14, "F14");
+        RegisterGlobalHotkey(F15HotkeyId, VkF15, "F15");
     }
 
-    private IntPtr MainWindowProcedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam)
+    private void StartFunctionKeyPoller()
     {
-        if (message == WmHotkey && wParam == (IntPtr)KeepAliveHotkeyId)
+        _functionKeyPoller = DispatcherQueue.CreateTimer();
+        _functionKeyPoller.Interval = TimeSpan.FromMilliseconds(20);
+        _functionKeyPoller.IsRepeating = true;
+        _functionKeyPoller.Tick += FunctionKeyPoller_Tick;
+        _functionKeyPoller.Start();
+    }
+
+    private void FunctionKeyPoller_Tick(DispatcherQueueTimer sender, object args)
+    {
+        bool f14Down = IsKeyDown(VkF14);
+        bool f15Down = IsKeyDown(VkF15);
+        if (f14Down && !_f14WasDown)
+        {
+            ToggleFunctionKey(F14HotkeyId, "F14", fromPoll: true);
+        }
+        if (f15Down && !_f15WasDown)
+        {
+            ToggleFunctionKey(F15HotkeyId, "F15", fromPoll: true);
+        }
+        _f14WasDown = f14Down;
+        _f15WasDown = f15Down;
+    }
+
+    private void ToggleFunctionKey(int id, string name, bool fromPoll)
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastFunctionKeyToggleTimestamp < 200)
+        {
+            return;
+        }
+        _lastFunctionKeyToggleTimestamp = now;
+        WinUiDiagnostics.Log(
+            DiagnosticLevel.Debug,
+            fromPoll ? "keyboard.function_key_polled" : "keyboard.global_hotkey_received",
+            $"Received global {name} input",
+            new Dictionary<string, object?> { ["key"] = name, ["source"] = fromPoll ? "async_state" : "wm_hotkey" });
+        if (id == F14HotkeyId)
         {
             try
             {
@@ -229,18 +268,70 @@ public sealed partial class MainWindow : Window
                     "Unable to toggle the silent audio stream with F14",
                     exception: exception);
             }
-            return IntPtr.Zero;
+        }
+        else if (id == F15HotkeyId)
+        {
+            _ = ((App)Application.Current).ServiceClient.ToggleRecordingAsync("f15");
+        }
+    }
+
+    private void RegisterGlobalHotkey(int id, uint virtualKey, string name)
+    {
+        bool registered = RegisterHotKey(_windowHandle, id, ModNoRepeat, virtualKey);
+        WinUiDiagnostics.Log(
+            registered ? DiagnosticLevel.Debug : DiagnosticLevel.Warning,
+            registered
+                ? "keyboard.global_hotkey_registered"
+                : "keyboard.global_hotkey_registration_failed",
+            registered
+                ? $"Registered global {name} hotkey"
+                : $"Unable to register global {name} hotkey",
+            new Dictionary<string, object?>
+            {
+                ["key"] = name,
+                ["error_code"] = registered ? 0 : Marshal.GetLastWin32Error(),
+            });
+    }
+
+    private IntPtr MainWindowProcedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam)
+    {
+        if (message == WmHotkey)
+        {
+            if (wParam == (IntPtr)F14HotkeyId)
+            {
+                ToggleFunctionKey(F14HotkeyId, "F14", fromPoll: false);
+                return IntPtr.Zero;
+            }
+            if (wParam == (IntPtr)F15HotkeyId)
+            {
+                ToggleFunctionKey(F15HotkeyId, "F15", fromPoll: false);
+                return IntPtr.Zero;
+            }
         }
         return CallWindowProc(_originalWindowProcedure, window, message, wParam, lParam);
     }
 
-    private void UnregisterKeepAliveHotkey()
+    private void UnregisterGlobalHotkeys()
+    {
+        if (_functionKeyPoller is not null)
+        {
+            _functionKeyPoller.Stop();
+            _functionKeyPoller.Tick -= FunctionKeyPoller_Tick;
+            _functionKeyPoller = null;
+        }
+        UnregisterHotKey(_windowHandle, F14HotkeyId);
+        UnregisterHotKey(_windowHandle, F15HotkeyId);
+    }
+
+    private static bool IsKeyDown(uint virtualKey) =>
+        (GetAsyncKeyState((int)virtualKey) & 0x8000) != 0;
+
+    private void RestoreWindowProcedure()
     {
         if (_windowHandle == IntPtr.Zero)
         {
             return;
         }
-        UnregisterHotKey(_windowHandle, KeepAliveHotkeyId);
         if (_originalWindowProcedure != IntPtr.Zero)
         {
             SetWindowLongPointer(_windowHandle, GwlpWndProc, _originalWindowProcedure);
@@ -269,11 +360,18 @@ public sealed partial class MainWindow : Window
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint virtualKey);
+    private static extern bool RegisterHotKey(
+        IntPtr window,
+        int id,
+        uint modifiers,
+        uint virtualKey);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool UnregisterHotKey(IntPtr window, int id);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

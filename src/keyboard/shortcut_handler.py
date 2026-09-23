@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import os
+import queue
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -31,6 +34,8 @@ sessions = []
 _debug_action_count = 0
 _DEBUG_SLOW_MS = 250.0
 _FEEDBACK_AUDIO_PROCESS_NAMES = frozenset({"ffplay.exe", "capswriter.winui.exe"})
+_record_shortcut_events: queue.SimpleQueue[keyboard.KeyboardEvent] = queue.SimpleQueue()
+_record_shortcut_worker: threading.Thread | None = None
 
 
 def _debug_enabled(force: bool = False) -> bool:
@@ -485,12 +490,37 @@ def record_shortcut_handler(e: keyboard.KeyboardEvent) -> None:
         launch_task()
 
 
+def _process_record_shortcut_events() -> None:
+    while True:
+        event = _record_shortcut_events.get()
+        try:
+            record_shortcut_handler(event)
+        except Exception:
+            _LOGGER.exception("处理录音快捷键失败")
+
+
+def _suppress_record_shortcut(e: keyboard.KeyboardEvent) -> bool:
+    _record_shortcut_events.put(e)
+    return False
+
+
 def _normalize_shortcut_name(shortcut: str) -> str:
     keyboard_api = cast(Any, keyboard)
     try:
         return keyboard_api.normalize_name(shortcut).replace("left ", "").strip()
     except Exception:
         return shortcut.strip().lower()
+
+
+def native_record_shortcut_matches(shortcut: str | None = None) -> bool:
+    native_shortcut = (
+        shortcut
+        if shortcut is not None
+        else os.environ.get("CAPSWRITER_NATIVE_HOTKEY", "")
+    )
+    return bool(native_shortcut) and _normalize_shortcut_name(
+        native_shortcut
+    ) == _normalize_shortcut_name(Config.speech_recognition_shortcut)
 
 
 def textbox_context_toggle_handler(e: keyboard.KeyboardEvent) -> None:
@@ -551,9 +581,18 @@ def escape_abort_handler(e: keyboard.KeyboardEvent) -> bool:
 
 
 def bond_shortcut():
-    keyboard.hook_key(
-        Config.speech_recognition_shortcut, record_shortcut_handler, suppress=False
-    )
+    global _record_shortcut_worker
+    if _record_shortcut_worker is None or not _record_shortcut_worker.is_alive():
+        _record_shortcut_worker = threading.Thread(
+            target=_process_record_shortcut_events,
+            name="capswriter-record-shortcut",
+            daemon=True,
+        )
+        _record_shortcut_worker.start()
+    if not native_record_shortcut_matches():
+        keyboard.hook_key(
+            Config.speech_recognition_shortcut, _suppress_record_shortcut, suppress=True
+        )
 
     keyboard.hook_key("esc", escape_abort_handler, suppress=True)
 
