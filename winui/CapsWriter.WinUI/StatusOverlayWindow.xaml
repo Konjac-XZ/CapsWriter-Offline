@@ -54,31 +54,38 @@
                 </Grid>
             </Grid>
         </Border>
-        <Button
-            x:Name="AbandonButton"
+        <Border
+            x:Name="AbandonPane"
             Grid.Column="2"
             Width="38"
             Height="38"
-            Padding="0,0,0,2"
-            HorizontalAlignment="Center"
-            VerticalAlignment="Center"
             Background="#E614181C"
-            BorderThickness="0"
-            Click="Abandon_Click"
-            CornerRadius="19"
-            FontSize="18"
-            FontWeight="SemiBold"
-            Foreground="White"
-            ToolTipService.ToolTip="放弃当前任务">
-            <Button.Resources>
-                <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#EBD64040" />
-                <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#EEB02A2A" />
-                <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#BEFFD2D2" />
-                <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#D2FFE1E1" />
-                <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="White" />
-                <SolidColorBrush x:Key="ButtonForegroundPressed" Color="White" />
-            </Button.Resources>
-            <TextBlock Foreground="White" Text="×" />
-        </Button>
+            CornerRadius="19">
+            <Button
+                x:Name="AbandonButton"
+                Width="38"
+                Height="38"
+                Padding="0,0,0,2"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Background="Transparent"
+                BorderThickness="0"
+                Click="Abandon_Click"
+                CornerRadius="19"
+                FontSize="18"
+                FontWeight="SemiBold"
+                Foreground="White"
+                ToolTipService.ToolTip="放弃当前任务">
+                <Button.Resources>
+                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#EBD64040" />
+                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#EEB02A2A" />
+                    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#BEFFD2D2" />
+                    <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#D2FFE1E1" />
+                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="White" />
+                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="White" />
+                </Button.Resources>
+                <TextBlock Foreground="White" Text="×" />
+            </Button>
+        </Border>
     </Grid>
 </Window>

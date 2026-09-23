@@ -263,7 +263,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         StatusPane.Background = enabled ? _retrievingBackground : _polishingBackground;
         LevelFill.Visibility = Visibility.Collapsed;
         ElapsedText.Visibility = Visibility.Collapsed;
-        AbandonButton.Visibility = Visibility.Collapsed;
+        AbandonPane.Visibility = Visibility.Collapsed;
         OverlayRoot.Width = 202;
         AppWindow.Resize(new SizeInt32(202, OverlayHeight));
         MoveToCursorDisplay();
@@ -317,7 +317,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             _ => _listeningBackground,
         };
         StatusPane.Background = stateBackground;
-        AbandonButton.Background = stateBackground;
+        AbandonPane.Background = stateBackground;
         _isListeningVisible = state == "listening";
         _isClipping = false;
         LevelFill.Visibility = _isListeningVisible ? Visibility.Visible : Visibility.Collapsed;
@@ -373,7 +373,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         StateText.TextAlignment = TextAlignment.Center;
         LevelFill.Visibility = Visibility.Collapsed;
         ElapsedText.Visibility = Visibility.Collapsed;
-        AbandonButton.Visibility = Visibility.Collapsed;
+        AbandonPane.Visibility = Visibility.Collapsed;
         OverlayRoot.Width = 202;
         AppWindow.Resize(new SizeInt32(202, OverlayHeight));
         MoveToDisplay(bounds);
@@ -391,7 +391,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             ? _clippingBackground
             : _listeningBackground;
         StatusPane.Background = background;
-        AbandonButton.Background = background;
+        AbandonPane.Background = background;
     }
 
     private void HideOverlay()
