@@ -12,11 +12,8 @@ public sealed partial class DiagnosticsPage : Page
     private readonly PythonServiceClient _client;
     private bool _synchronizingLogLevel;
     private bool _logLevelRequestInFlight;
-    private bool _synchronizingPolishModel;
-    private bool _polishModelRequestInFlight;
     private string _currentGuiLogLevel = "INFO";
     private string _currentFileLogLevel = "INFO";
-    private string _currentPolishModel = string.Empty;
 
     public DiagnosticsPage()
     {
@@ -33,9 +30,7 @@ public sealed partial class DiagnosticsPage : Page
             ApplySnapshot(snapshot);
         }
         RootText.Text = RepositoryLocator.FindRoot() ?? "找不到仓库根目录";
-        await Task.WhenAll(
-            RefreshLogLevelAsync(showError: false),
-            RefreshPolishModelAsync(showError: false));
+        await RefreshLogLevelAsync(showError: false);
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
@@ -52,15 +47,12 @@ public sealed partial class DiagnosticsPage : Page
         {
             if (_client.IsRunning)
             {
-                await Task.WhenAll(
-                    RefreshLogLevelAsync(showError: false),
-                    RefreshPolishModelAsync(showError: false));
+                await RefreshLogLevelAsync(showError: false);
             }
             else
             {
                 GuiLogLevelComboBox.IsEnabled = false;
                 FileLogLevelComboBox.IsEnabled = false;
-                PolishModelComboBox.IsEnabled = false;
             }
         });
 
@@ -76,8 +68,7 @@ public sealed partial class DiagnosticsPage : Page
         {
             await Task.WhenAll(
                 _client.RequestSnapshotAsync(),
-                RefreshLogLevelAsync(showError: true),
-                RefreshPolishModelAsync(showError: true));
+                RefreshLogLevelAsync(showError: true));
         }
         catch (Exception exception)
         {
@@ -87,105 +78,6 @@ public sealed partial class DiagnosticsPage : Page
                 exception);
             ShowStatus($"刷新失败（事件 {eventId}）", InfoBarSeverity.Error);
         }
-    }
-
-    private async Task RefreshPolishModelAsync(bool showError)
-    {
-        if (_polishModelRequestInFlight)
-        {
-            return;
-        }
-        if (!_client.IsRunning)
-        {
-            PolishModelComboBox.IsEnabled = false;
-            return;
-        }
-
-        SetPolishModelBusy(true);
-        try
-        {
-            ConfigurationState configuration = await _client.GetConfigurationAsync();
-            _currentPolishModel = configuration.LlmModel;
-            SelectPolishModel(configuration.LlmModel);
-        }
-        catch (Exception exception)
-        {
-            if (showError)
-            {
-                string eventId = _client.ReportLocalException(
-                    "diagnostics.polish_model_read_failed",
-                    "读取润色模型失败",
-                    exception);
-                ShowStatus($"读取润色模型失败（事件 {eventId}）", InfoBarSeverity.Error);
-            }
-        }
-        finally
-        {
-            SetPolishModelBusy(false);
-        }
-    }
-
-    private async void PolishModelComboBox_SelectionChanged(
-        object sender,
-        SelectionChangedEventArgs e)
-    {
-        if (_synchronizingPolishModel
-            || _polishModelRequestInFlight
-            || PolishModelComboBox.SelectedItem is not ComboBoxItem item
-            || item.Tag is not string requested
-            || string.Equals(requested, _currentPolishModel, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        string previous = _currentPolishModel;
-        SetPolishModelBusy(true);
-        try
-        {
-            string confirmed = await _client.SetLlmModelAsync(requested);
-            _currentPolishModel = confirmed;
-            SelectPolishModel(confirmed);
-            ShowStatus($"润色模型已切换为 {confirmed}", InfoBarSeverity.Success);
-        }
-        catch (Exception exception)
-        {
-            SelectPolishModel(previous);
-            string eventId = _client.ReportLocalException(
-                "diagnostics.polish_model_change_failed",
-                "切换润色模型失败",
-                exception);
-            ShowStatus($"切换润色模型失败（事件 {eventId}）", InfoBarSeverity.Error);
-        }
-        finally
-        {
-            SetPolishModelBusy(false);
-        }
-    }
-
-    private void SelectPolishModel(string model)
-    {
-        _synchronizingPolishModel = true;
-        try
-        {
-            PolishModelComboBox.SelectedItem = PolishModelComboBox.Items
-                .OfType<ComboBoxItem>()
-                .FirstOrDefault(item => string.Equals(
-                    item.Tag as string,
-                    model,
-                    StringComparison.Ordinal));
-        }
-        finally
-        {
-            _synchronizingPolishModel = false;
-        }
-    }
-
-    private void SetPolishModelBusy(bool busy)
-    {
-        _polishModelRequestInFlight = busy;
-        PolishModelProgress.IsActive = busy;
-        PolishModelProgress.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
-        PolishModelComboBox.IsEnabled = !busy && _client.IsRunning;
     }
 
     private async Task RefreshLogLevelAsync(bool showError)

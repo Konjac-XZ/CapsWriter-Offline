@@ -23,6 +23,9 @@ public sealed partial class HomePage : Page
     private string? _lastSnapshotConstraint;
     private string? _requestedModelKey;
     private string? _requestedInputDeviceId;
+    private bool _synchronizingPolishModel;
+    private bool _polishModelRequestInFlight;
+    private string _currentPolishModel = string.Empty;
 
     public ObservableCollection<LogEntry> LogEntries { get; } = [];
     public ObservableCollection<ModelState> ModelOptions { get; } = [];
@@ -32,7 +35,6 @@ public sealed partial class HomePage : Page
     {
         InitializeComponent();
         ModelComboBox.ItemsSource = ModelOptions;
-        InputDeviceComboBox.ItemsSource = InputDeviceOptions;
         _client = ((App)Application.Current).ServiceClient;
         _audioPlayer = ((App)Application.Current).AudioPlayer;
         _constraintTimer = DispatcherQueue.CreateTimer();
@@ -41,7 +43,7 @@ public sealed partial class HomePage : Page
         _constraintTimer.Tick += ConstraintTimer_Tick;
     }
 
-    private void Page_Loaded(object sender, RoutedEventArgs e)
+    private async void Page_Loaded(object sender, RoutedEventArgs e)
     {
         if (!_subscribed)
         {
@@ -62,6 +64,7 @@ public sealed partial class HomePage : Page
         {
             ApplySnapshot(snapshot);
         }
+        await RefreshPolishModelAsync();
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
@@ -86,7 +89,19 @@ public sealed partial class HomePage : Page
         DispatcherQueue.TryEnqueue(() => ApplySnapshot(snapshot));
 
     private void Client_ConnectionStateChanged(object? sender, string state) =>
-        DispatcherQueue.TryEnqueue(() => SetLogAreaState(state));
+        DispatcherQueue.TryEnqueue(async () =>
+        {
+            SetLogAreaState(state);
+            InputDeviceButton.IsEnabled = _client.IsRunning && InputDeviceOptions.Count > 0;
+            if (_client.IsRunning)
+            {
+                await RefreshPolishModelAsync();
+            }
+            else
+            {
+                PolishModelComboBox.IsEnabled = false;
+            }
+        });
 
     private void Client_DailyInputCountChanged(object? sender, int count) =>
         DispatcherQueue.TryEnqueue(() => SetDailyInputCount(count));
@@ -263,6 +278,101 @@ public sealed partial class HomePage : Page
         ModelComboBox.SelectedItem = ModelOptions.FirstOrDefault(model => model.Key == key);
     }
 
+    private async Task RefreshPolishModelAsync()
+    {
+        if (_polishModelRequestInFlight)
+        {
+            return;
+        }
+        if (!_client.IsRunning)
+        {
+            PolishModelComboBox.IsEnabled = false;
+            return;
+        }
+
+        SetPolishModelBusy(true);
+        try
+        {
+            ConfigurationState configuration = await _client.GetConfigurationAsync();
+            _currentPolishModel = configuration.LlmModel;
+            SelectPolishModel(configuration.LlmModel);
+        }
+        catch (Exception exception)
+        {
+            _client.ReportLocalException(
+                "configuration.polish_model_read_failed",
+                "读取润色模型失败",
+                exception);
+        }
+        finally
+        {
+            SetPolishModelBusy(false);
+        }
+    }
+
+    private async void PolishModelComboBox_SelectionChanged(
+        object sender,
+        SelectionChangedEventArgs e)
+    {
+        if (_synchronizingPolishModel
+            || _polishModelRequestInFlight
+            || PolishModelComboBox.SelectedItem is not ComboBoxItem item
+            || item.Tag is not string requested
+            || string.Equals(requested, _currentPolishModel, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        string previous = _currentPolishModel;
+        SetPolishModelBusy(true);
+        try
+        {
+            string confirmed = await _client.SetLlmModelAsync(requested);
+            _currentPolishModel = confirmed;
+            SelectPolishModel(confirmed);
+            _client.ReportLocalLog(
+                $"润色模型已切换为 {confirmed}",
+                "INFO",
+                "configuration.polish_model_changed");
+        }
+        catch (Exception exception)
+        {
+            SelectPolishModel(previous);
+            _client.ReportLocalException(
+                "configuration.polish_model_change_failed",
+                "切换润色模型失败",
+                exception);
+        }
+        finally
+        {
+            SetPolishModelBusy(false);
+        }
+    }
+
+    private void SelectPolishModel(string model)
+    {
+        _synchronizingPolishModel = true;
+        try
+        {
+            PolishModelComboBox.SelectedItem = PolishModelComboBox.Items
+                .OfType<ComboBoxItem>()
+                .FirstOrDefault(item => string.Equals(
+                    item.Tag as string,
+                    model,
+                    StringComparison.Ordinal));
+        }
+        finally
+        {
+            _synchronizingPolishModel = false;
+        }
+    }
+
+    private void SetPolishModelBusy(bool busy)
+    {
+        _polishModelRequestInFlight = busy;
+        PolishModelComboBox.IsEnabled = !busy && _client.IsRunning;
+    }
+
     private void SyncInputDeviceOptions(IReadOnlyList<InputDeviceState> devices)
     {
         if (InputDeviceOptions.Count == devices.Count
@@ -272,18 +382,28 @@ public sealed partial class HomePage : Page
             return;
         }
         InputDeviceOptions.Clear();
+        InputDeviceMenuFlyout.Items.Clear();
         foreach (InputDeviceState device in devices)
         {
             InputDeviceOptions.Add(device);
+            RadioMenuFlyoutItem item = new()
+            {
+                Text = device.Name,
+                Tag = device.Id,
+                GroupName = "InputDevices",
+            };
+            item.Click += InputDeviceMenuItem_Click;
+            InputDeviceMenuFlyout.Items.Add(item);
         }
+        InputDeviceButton.IsEnabled = _client.IsRunning && InputDeviceOptions.Count > 0;
     }
 
     private void SelectInputDevice(string? id, string? activeName = null)
     {
         InputDeviceState? selected = InputDeviceOptions.FirstOrDefault(item => item.Id == id);
-        if ((InputDeviceComboBox.SelectedItem as InputDeviceState)?.Id != id)
+        foreach (RadioMenuFlyoutItem item in InputDeviceMenuFlyout.Items.OfType<RadioMenuFlyoutItem>())
         {
-            InputDeviceComboBox.SelectedItem = selected;
+            item.IsChecked = string.Equals(item.Tag as string, id, StringComparison.Ordinal);
         }
         string fullName = string.IsNullOrWhiteSpace(activeName) ? selected?.Name ?? "" : activeName;
         int detailsStart = fullName.IndexOf(" (", StringComparison.Ordinal);
@@ -291,6 +411,9 @@ public sealed partial class HomePage : Page
             ? fullName[..detailsStart]
             : fullName.Length > 0 ? fullName : "未选择";
         ToolTipService.SetToolTip(CurrentMicrophoneText, fullName);
+        ToolTipService.SetToolTip(
+            InputDeviceButton,
+            fullName.Length > 0 ? $"选择麦克风：{fullName}" : "选择麦克风");
     }
 
     private void ApplyRealtimeToggleState(ModelState? model)
@@ -398,21 +521,22 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private async void InputDeviceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private async void InputDeviceMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (_applyingSnapshot || InputDeviceComboBox.SelectedItem is not InputDeviceState device)
+        if (_applyingSnapshot
+            || sender is not RadioMenuFlyoutItem { Tag: string deviceId })
         {
             return;
         }
         string? selectedId = _client.LastSnapshot?.InputDevices.FirstOrDefault(item => item.Selected)?.Id;
-        if (selectedId == device.Id)
+        if (selectedId == deviceId)
         {
             return;
         }
-        _requestedInputDeviceId = device.Id;
+        _requestedInputDeviceId = deviceId;
         try
         {
-            await _client.SetInputDeviceAsync(device.Id);
+            await _client.SetInputDeviceAsync(deviceId);
         }
         catch (Exception exception)
         {
@@ -420,7 +544,7 @@ public sealed partial class HomePage : Page
             _applyingSnapshot = true;
             try
             {
-                SelectInputDevice(selectedId);
+                SelectInputDevice(selectedId, _client.LastSnapshot?.ActiveInputDeviceName);
             }
             finally
             {
