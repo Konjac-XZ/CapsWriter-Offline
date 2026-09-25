@@ -39,13 +39,18 @@ def _support(
     return FeatureSupport(status=status, mapping=mapping, constraints=constraints)
 
 
-def _unsupported_requested_options(options: RecognitionOptions) -> list[str]:
+def _unsupported_requested_options(
+    options: RecognitionOptions,
+    *,
+    diarization_supported: bool = False,
+    disfluency_supported: bool = False,
+) -> list[str]:
     unsupported: list[str] = []
     if options.punctuation is False:
         unsupported.append("options.punctuation")
-    if options.disfluency_removal:
+    if options.disfluency_removal and not disfluency_supported:
         unsupported.append("options.disfluency_removal")
-    if options.diarization:
+    if options.diarization and not diarization_supported:
         unsupported.append("options.diarization")
     if options.audio_events:
         unsupported.append("options.audio_events")
@@ -259,6 +264,14 @@ class QwenAudio3Profile:
         model: ResolvedModel,
     ) -> TranscriptionCapabilities:
         del target
+        is_message = (
+            model.upstream_model.strip().casefold()
+            == "qwen-audio-3.1-asr-flash-message"
+        )
+        is_3_1_file = (
+            model.input_mode is InputMode.FILE_UPLOAD
+            and model.upstream_model.strip().casefold() == "qwen-audio-3.1-asr-flash"
+        )
         common_constraints = {
             "max_messages_per_role": _MAX_CONTEXT_MESSAGES_PER_ROLE,
             "max_chars_per_round": _MAX_CONTEXT_CHARS_PER_ROUND,
@@ -276,8 +289,20 @@ class QwenAudio3Profile:
                 fixed=True,
             ),
             "text_normalization": FeatureSupport(),
-            "disfluency_removal": FeatureSupport(),
-            "diarization": FeatureSupport(),
+            "disfluency_removal": (
+                _support(SupportStatus.GUARANTEED, MappingKind.NATIVE)
+                if is_message
+                else FeatureSupport()
+            ),
+            "diarization": (
+                _support(
+                    SupportStatus.GUARANTEED,
+                    MappingKind.NATIVE,
+                    upstream_field="speaker_diarization_enabled",
+                )
+                if is_3_1_file
+                else FeatureSupport()
+            ),
             "audio_events": FeatureSupport(),
         }
         if model.input_mode is InputMode.LIVE_AUDIO:
@@ -286,7 +311,7 @@ class QwenAudio3Profile:
                 MappingKind.NATIVE,
                 silence_ms=(200, 6000),
                 sensitivity=(-1.0, 1.0),
-                semantic=True,
+                semantic=not is_message,
             )
         return TranscriptionCapabilities(
             background=_support(
@@ -306,10 +331,14 @@ class QwenAudio3Profile:
                 max_super_hotwords=_MAX_SUPER_HOTWORDS,
                 weights=(1, 2, 3, 4, 5, 50),
             ),
-            language_hints=_support(
-                SupportStatus.GUARANTEED,
-                MappingKind.NATIVE,
-                max_items=4,
+            language_hints=(
+                FeatureSupport()
+                if is_message
+                else _support(
+                    SupportStatus.GUARANTEED,
+                    MappingKind.NATIVE,
+                    max_items=4,
+                )
             ),
             output_options=output_options,
             dynamic_context_update=model.input_mode is InputMode.LIVE_AUDIO,
@@ -322,11 +351,54 @@ class QwenAudio3Profile:
         context: RecognitionContext,
         options: RecognitionOptions,
     ) -> BackendProjection:
+        is_3_1 = (
+            model.upstream_model.strip()
+            .casefold()
+            .startswith("qwen-audio-3.1-asr-flash")
+        )
+        is_3_1_file = is_3_1 and model.input_mode is InputMode.FILE_UPLOAD
+        is_message = (
+            model.upstream_model.strip().casefold()
+            == "qwen-audio-3.1-asr-flash-message"
+        )
         encoded: list[str] = []
         truncated: list[str] = []
-        unsupported = _unsupported_requested_options(options)
+        omitted: list[str] = []
+        unsupported = _unsupported_requested_options(
+            options,
+            diarization_supported=is_3_1_file,
+            disfluency_supported=is_message,
+        )
         parameters: dict[str, Any] = {}
         input_payload: dict[str, Any] = {}
+
+        diarization_enabled = is_3_1_file and (
+            options.diarization
+            or _as_bool(model.settings.get("speaker_diarization_enabled"), False)
+        )
+        if diarization_enabled:
+            parameters["speaker_diarization_enabled"] = True
+            if options.diarization:
+                encoded.append("options.diarization")
+        if is_message and options.disfluency_removal:
+            parameters["disfluency_removal_enabled"] = True
+            encoded.append("options.disfluency_removal")
+        elif is_message and "disfluency_removal_enabled" in model.settings:
+            parameters["disfluency_removal_enabled"] = _as_bool(
+                model.settings.get("disfluency_removal_enabled"), False
+            )
+        if is_message and "intermediate_result_enabled" in model.settings:
+            parameters["intermediate_result_enabled"] = _as_bool(
+                model.settings.get("intermediate_result_enabled"), False
+            )
+        if is_3_1 and not diarization_enabled and "keep_dialect" in model.settings:
+            parameters["keep_dialect"] = _as_bool(
+                model.settings.get("keep_dialect"), False
+            )
+        elif diarization_enabled and _as_bool(
+            model.settings.get("keep_dialect"), False
+        ):
+            omitted.append("settings.keep_dialect")
 
         (
             messages,
@@ -356,19 +428,24 @@ class QwenAudio3Profile:
             truncated.append("hotwords")
 
         languages = context.language_hints or _configured_languages(model)
-        if languages:
+        if languages and not diarization_enabled and not is_message:
             parameters["language_hints"] = list(languages[:4])
             if context.language_hints:
                 encoded.append("language_hints")
             if len(languages) > 4:
                 truncated.append("language_hints")
+        elif languages and context.language_hints:
+            omitted.append("language_hints")
+        elif languages and is_message:
+            omitted.append("settings.language_hints")
 
         if model.input_mode is InputMode.LIVE_AUDIO:
+            if is_3_1:
+                vad_model = str(model.settings.get("vad_model") or "").strip()
+                if vad_model in {"near_meeting_16k", "far_field_meeting_16k"}:
+                    parameters["vad_model"] = vad_model
             parameters.update(
                 {
-                    "semantic_punctuation_enabled": _as_bool(
-                        model.settings.get("semantic_punctuation_enabled"), False
-                    ),
                     "max_sentence_silence": max(
                         200,
                         min(
@@ -376,19 +453,28 @@ class QwenAudio3Profile:
                             _as_int(model.settings.get("max_sentence_silence"), 1300),
                         ),
                     ),
-                    "multi_threshold_mode_enabled": _as_bool(
-                        model.settings.get("multi_threshold_mode_enabled"), False
-                    ),
                     "heartbeat": _as_bool(model.settings.get("heartbeat"), False),
                 }
             )
+            if not is_message:
+                parameters["semantic_punctuation_enabled"] = _as_bool(
+                    model.settings.get("semantic_punctuation_enabled"), False
+                )
+                parameters["multi_threshold_mode_enabled"] = _as_bool(
+                    model.settings.get("multi_threshold_mode_enabled"), False
+                )
             endpointing = options.endpointing
             if endpointing is not None:
                 if endpointing.enabled is False:
                     unsupported.append("options.endpointing.enabled")
                 if endpointing.semantic is not None:
-                    parameters["semantic_punctuation_enabled"] = endpointing.semantic
-                    encoded.append("options.endpointing.semantic")
+                    if is_message:
+                        unsupported.append("options.endpointing.semantic")
+                    else:
+                        parameters["semantic_punctuation_enabled"] = (
+                            endpointing.semantic
+                        )
+                        encoded.append("options.endpointing.semantic")
                 if endpointing.silence_ms is not None:
                     silence_ms = max(200, min(6000, endpointing.silence_ms))
                     parameters["max_sentence_silence"] = silence_ms
@@ -420,6 +506,7 @@ class QwenAudio3Profile:
             payload=payload,
             report=ProjectionReport(
                 encoded=tuple(dict.fromkeys(encoded)),
+                omitted=tuple(dict.fromkeys(omitted)),
                 truncated=tuple(dict.fromkeys(truncated)),
                 unsupported=tuple(dict.fromkeys(unsupported)),
                 target_slug=target.provider_slug,

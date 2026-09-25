@@ -33,6 +33,7 @@ _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 _GENERATION_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
 _DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com"
 _MAX_ENCODED_AUDIO_BYTES = 10 * 1024 * 1024
+_MAX_3_1_AUDIO_BYTES = 15 * 1024 * 1024
 _MAX_HOTWORDS = 2000
 _MAX_SUPER_HOTWORDS = 50
 _LAST_VOCABULARY_WARNING: Optional[tuple[str, ...]] = None
@@ -175,9 +176,7 @@ def get_api_url() -> str:
         }
         domain = region_domains.get(region)
         if domain is None:
-            raise ValueError(
-                "Qwen Audio 3.0 region must be cn-beijing or ap-southeast-1"
-            )
+            raise ValueError("Qwen Audio region must be cn-beijing or ap-southeast-1")
         return f"https://{workspace_id}.{domain}{_GENERATION_PATH}"
 
     base_url = (
@@ -236,7 +235,7 @@ def normalize_audio_type(payload_mime: str) -> tuple[str, str]:
     }
     if mime not in mapping:
         raise ValueError(
-            f"Qwen Audio 3.0 does not support payload MIME type: {payload_mime or '<empty>'}"
+            f"Qwen Audio does not support payload MIME type: {payload_mime or '<empty>'}"
         )
     return mapping[mime]
 
@@ -725,14 +724,17 @@ def _response_metadata(
     if isinstance(usage, dict):
         meta["usage"] = usage
     output = payload.get("output")
-    if isinstance(output, dict) and isinstance(output.get("sentence"), dict):
-        meta["sentence"] = output["sentence"]
+    if isinstance(output, dict):
+        if isinstance(output.get("sentence"), dict):
+            meta["sentence"] = output["sentence"]
+        if isinstance(output.get("sentences"), list):
+            meta["sentences"] = output["sentences"]
     return meta
 
 
 def _error_text(response: Optional[httpx.Response]) -> str:
     if response is None:
-        return "Qwen Audio 3.0 request failed: no response"
+        return "Qwen Audio request failed: no response"
     try:
         data = response.json()
         if isinstance(data, dict):
@@ -775,7 +777,7 @@ async def transcribe_with_retries(
     now = time.time()
     api_key = get_api_key()
     if not api_key:
-        error = "Qwen Audio 3.0 API key is missing. Set DASHSCOPE_API_KEY."
+        error = "Qwen Audio API key is missing. Set DASHSCOPE_API_KEY."
         _report_error(error)
         return TranscriptionResult.failure(
             TranscriptionFailure.create(
@@ -792,9 +794,15 @@ async def transcribe_with_retries(
         audio_b64, audio_bytes = encode_audio(payload_buf)
         _, audio_format = normalize_audio_type(payload_mime)
         if audio_bytes <= 0:
-            raise ValueError("Qwen Audio 3.0 audio payload is empty")
+            raise ValueError("Qwen Audio audio payload is empty")
         encoded_audio_bytes = len(audio_b64.encode("ascii"))
-        if encoded_audio_bytes > _MAX_ENCODED_AUDIO_BYTES:
+        if get_model() == "qwen-audio-3.1-asr-flash":
+            if audio_bytes > _MAX_3_1_AUDIO_BYTES:
+                raise ValueError(
+                    "Qwen Audio 3.1 Base64 audio exceeds the 15 MiB local upload limit: "
+                    f"{audio_bytes} audio bytes"
+                )
+        elif encoded_audio_bytes > _MAX_ENCODED_AUDIO_BYTES:
             raise ValueError(
                 "Qwen Audio 3.0 Base64 audio exceeds the 10 MB request limit: "
                 f"{encoded_audio_bytes} encoded bytes"
@@ -881,7 +889,7 @@ async def transcribe_with_retries(
                         TranscriptionTiming(time_start, t_submit, t_complete),
                         transport=meta,
                     )
-                _report_error("Qwen Audio 3.0 returned no transcript")
+                _report_error("Qwen Audio returned no transcript")
                 return TranscriptionResult.failure(
                     TranscriptionFailure.create(
                         FailureCategory.RESPONSE,
@@ -897,7 +905,7 @@ async def transcribe_with_retries(
             last_text = _error_text(response)
             if not _should_retry(response.status_code):
                 _report_error(
-                    f"Qwen Audio 3.0 request failed (HTTP {response.status_code}): {last_text}"
+                    f"Qwen Audio request failed (HTTP {response.status_code}): {last_text}"
                 )
                 return _http_failure_result(
                     response.status_code,
@@ -927,7 +935,7 @@ async def transcribe_with_retries(
             continue
         if last_exception is not None:
             _report_error(
-                "Qwen Audio 3.0 request failed: "
+                "Qwen Audio request failed: "
                 f"{last_exception.__class__.__name__}: "
                 f"{str(last_exception).strip() or '<no message>'}"
             )
@@ -947,7 +955,7 @@ async def transcribe_with_retries(
                 meta,
                 event_id=event_id,
             )
-        _report_error(f"Qwen Audio 3.0 request failed: HTTP {last_status}")
+        _report_error(f"Qwen Audio request failed: HTTP {last_status}")
         return _http_failure_result(
             last_status,
             time_start,

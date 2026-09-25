@@ -537,7 +537,7 @@ class QwenAudioLegacyProvider(TranscriptionProvider):
 
 
 class QwenAudioProvider(TranscriptionProvider):
-    """Qwen Audio 3.0 streaming SDK provider with HTTP fallback."""
+    """Qwen Audio 3.x SDK streaming and HTTP transcription provider."""
 
     def name(self) -> str:
         return "qwen-audio"

@@ -201,8 +201,27 @@ settings:
   api_key: ${DASHSCOPE_API_KEY}
   region: cn-beijing
 models:
-  qwen-audio-3-flash:
-    name: Qwen Audio 3 Flash
+  qwen-audio-3.1-asr-flash-message:
+    name: Qwen Audio 3.1 ASR Flash Message
+    upstream_model: qwen-audio-3.1-asr-flash-message
+    default_mode: live_audio
+    modes:
+      live_audio:
+        settings:
+          model: qwen-audio-3.1-asr-flash-message
+  qwen-audio-3.1-asr-flash:
+    name: Qwen Audio 3.1 ASR Flash
+    upstream_model: qwen-audio-3.1-asr-flash
+    default_mode: file_upload
+    modes:
+      file_upload:
+        settings:
+          model: qwen-audio-3.1-asr-flash
+      live_audio:
+        settings:
+          model: qwen-audio-3.1-asr-flash-streaming
+  qwen-audio-3.0-asr-flash:
+    name: Qwen Audio 3.0 ASR Flash
     upstream_model: qwen-audio-3.0-asr-flash
     default_mode: file_upload
     modes:
@@ -213,6 +232,22 @@ models:
         settings:
           model: qwen-audio-3.0-asr-flash-streaming
 ```
+
+Qwen Audio 3.1 Flash supports `speaker_diarization_enabled: true` and
+`keep_dialect: true` in its `file_upload` settings. The live model supports
+`keep_dialect: true` and `vad_model: near_meeting_16k` or
+`far_field_meeting_16k`. Speaker diarization causes Alibaba to ignore language
+hints and `keep_dialect`. The 3.1 Filetrans model uses a separate asynchronous
+API that requires a hosted audio URL, so it is not a mode of this microphone
+and local-file provider.
+The 3.1 Message model is a separate live-audio choice. It supports hotwords,
+context, `keep_dialect`, `vad_model`, and optional
+`disfluency_removal_enabled` and `intermediate_result_enabled` settings. It
+requires 16 kHz audio and does not accept `language_hints` or semantic
+punctuation options. Existing Qwen Audio provider configurations gain both
+3.1 choices when loaded, even if their local YAML has not been updated.
+For local Base64 uploads, the app limits 3.1 audio to 15 MiB to stay within
+Alibaba's gateway request limits; the model's 2 GB limit applies to hosted URLs.
 
 `live_audio` means audio frames are sent while recording. It is independent of
 incremental HTTP/SSE output after a complete file upload. A file model that emits

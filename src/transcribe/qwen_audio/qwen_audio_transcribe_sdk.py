@@ -61,6 +61,12 @@ def should_emit_realtime_deltas() -> bool:
 
 
 def get_realtime_model() -> str:
+    selected_model = ps_get_str("model", default=None)
+    if selected_model and (
+        selected_model.endswith("-streaming")
+        or selected_model == "qwen-audio-3.1-asr-flash-message"
+    ):
+        return selected_model
     return (
         ps_get_str(
             "realtime_model",
@@ -327,7 +333,11 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         self._started = False
         self._closed = False
         self._error: str | None = None
-        self._sample_rate = get_realtime_sample_rate()
+        self._sample_rate = (
+            16000
+            if get_realtime_model() == "qwen-audio-3.1-asr-flash-message"
+            else get_realtime_sample_rate()
+        )
         self._chunk_bytes = max(
             2,
             int(self._sample_rate * 2 * get_realtime_chunk_ms() / 1000),
@@ -439,9 +449,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
             )
         api_key = get_api_key()
         if not api_key:
-            raise RuntimeError(
-                "Qwen Audio 3.0 API key is missing. Set DASHSCOPE_API_KEY."
-            )
+            raise RuntimeError("Qwen Audio API key is missing. Set DASHSCOPE_API_KEY.")
 
         self._loop = asyncio.get_running_loop()
         self._callback_queue = asyncio.Queue()
