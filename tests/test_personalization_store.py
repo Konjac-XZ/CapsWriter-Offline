@@ -17,6 +17,7 @@ from src.personalization.store import (
     lease_due_corrections,
     mark_correction_failure,
     record_correction,
+    record_preference_usage,
     search_preferences,
     update_learned_preference,
 )
@@ -34,6 +35,25 @@ def _proposal(*, kind: str = "terminology") -> PreferenceProposal:
         avoid_values=("Type Script",),
         keywords=("TypeScript", "Type Script", "前端"),
     )
+
+
+def _reflect_preference(
+    session_id: str, proposal: PreferenceProposal, observed_at: float
+) -> int:
+    assert record_correction(
+        session_id=session_id,
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="TypeScript",
+        observed_at=observed_at,
+    )
+    event = lease_due_corrections(now=observed_at + 1, settle_seconds=0)[0]
+    assert apply_reflection_outcomes(
+        [event],
+        [ReflectionOutcome(event.id, event.event_revision, "preference", proposal)],
+        now=observed_at + 2,
+    )[:2] == (1, 0)
+    return event.id
 
 
 def test_reflection_store_snapshot_reports_queue_without_text_content():
@@ -54,6 +74,25 @@ def test_reflection_store_snapshot_reports_queue_without_text_content():
         "leased": 0,
     }
     assert "sensitive" not in repr(snapshot)
+
+
+def test_due_count_uses_same_settle_cutoff_as_worker():
+    assert record_correction(
+        session_id="session-settling",
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="TypeScript",
+        observed_at=10,
+    )
+
+    settling = get_reflection_store_snapshot(now=20, settle_seconds=15)
+    settled = get_reflection_store_snapshot(now=25, settle_seconds=15)
+
+    settling_counts = cast(dict[str, int], settling["corrections"])
+    settled_counts = cast(dict[str, int], settled["corrections"])
+    assert settling_counts["pending"] == 1
+    assert settling_counts["due"] == 0
+    assert settled_counts["due"] == 1
 
 
 def test_learned_preferences_snapshot_returns_displayable_details():
@@ -383,6 +422,84 @@ def test_reverting_to_committed_text_acknowledges_latest_revision():
     assert tuple(row) == (2, 2)
 
 
+def test_reverting_learned_correction_retracts_its_preference():
+    event_id = _reflect_preference("session-reverted", _proposal(), 10)
+    assert search_preferences("Type Script")
+
+    assert record_correction(
+        session_id="session-reverted",
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="Type Script",
+        observed_at=20,
+    )
+
+    assert search_preferences("Type Script") == []
+    assert lease_due_corrections(now=21, settle_seconds=0) == []
+    with state_db.connection() as database:
+        assert (
+            database.execute("SELECT COUNT(*) FROM preference_evidence").fetchone()[0]
+            == 0
+        )
+        assert (
+            database.execute("SELECT COUNT(*) FROM learned_preferences").fetchone()[0]
+            == 0
+        )
+        row = database.execute(
+            "SELECT event_revision, processed_revision FROM correction_events WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+    assert tuple(row) == (2, 2)
+
+
+def test_revising_one_of_two_corrections_reduces_preference_evidence():
+    _reflect_preference("session-first", _proposal(kind="style"), 10)
+    _reflect_preference("session-second", _proposal(kind="style"), 20)
+    assert search_preferences("Type Script")
+
+    assert record_correction(
+        session_id="session-first",
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="Type Script",
+        observed_at=30,
+    )
+
+    with state_db.connection() as database:
+        row = database.execute(
+            "SELECT evidence_count, status FROM learned_preferences"
+        ).fetchone()
+    assert tuple(row) == (1, "candidate")
+    assert search_preferences("Type Script") == []
+
+
+def test_reverting_winning_correction_restores_still_supported_rule():
+    _reflect_preference("session-original", _proposal(), 10)
+    opposite = PreferenceProposal(
+        kind="terminology",
+        preferred_value="Type Script",
+        avoid_values=("TypeScript",),
+        keywords=("TypeScript",),
+    )
+    _reflect_preference("session-opposite-1", opposite, 20)
+    _reflect_preference("session-opposite-2", opposite, 30)
+
+    for session_id in ("session-opposite-1", "session-opposite-2"):
+        assert record_correction(
+            session_id=session_id,
+            asr_text="Type Script",
+            committed_text="Type Script",
+            corrected_text="Type Script",
+            observed_at=40,
+        )
+
+    with state_db.connection() as database:
+        rows = database.execute(
+            "SELECT preferred_value, status FROM learned_preferences"
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [("TypeScript", "active")]
+
+
 def test_reflection_upsert_activates_and_retrieves_scoped_preference():
     record_correction(
         session_id="session-1",
@@ -399,8 +516,8 @@ def test_reflection_upsert_activates_and_retrieves_scoped_preference():
         proposal=_proposal(),
     )
 
-    assert apply_reflection_outcomes(events, [outcome], now=25) == (1, 0)
-    matches = search_preferences("我们用 Type Script 开发前端", now=30)
+    assert apply_reflection_outcomes(events, [outcome], now=25) == (1, 0, 1)
+    matches = search_preferences("我们用 Type Script 开发前端")
 
     assert len(matches) == 1
     assert matches[0].preferred_value == "TypeScript"
@@ -413,7 +530,13 @@ def test_reflection_upsert_activates_and_retrieves_scoped_preference():
             "SELECT status, evidence_count, match_count FROM learned_preferences"
         ).fetchone()
     assert tuple(row) == (1, 1)
-    assert tuple(preference) == ("active", 1, 1)
+    assert tuple(preference) == ("active", 1, 0)
+    record_preference_usage([matches[0].id, matches[0].id], now=30)
+    with state_db.connection() as database:
+        usage = database.execute(
+            "SELECT match_count, last_matched_at FROM learned_preferences"
+        ).fetchone()
+    assert tuple(usage) == (1, 30.0)
 
 
 def test_broad_style_preference_requires_two_distinct_evidence_events():
@@ -449,7 +572,7 @@ def test_broad_style_preference_requires_two_distinct_evidence_events():
         ],
         now=11,
     )
-    assert search_preferences("请说明这个表达", now=12) == []
+    assert search_preferences("请说明这个表达") == []
 
     apply_reflection_outcomes(
         [second],
@@ -463,7 +586,7 @@ def test_broad_style_preference_requires_two_distinct_evidence_events():
         ],
         now=13,
     )
-    assert len(search_preferences("请说明这个表达", now=14)) == 1
+    assert len(search_preferences("请说明这个表达")) == 1
 
 
 def test_conflicting_preference_stays_candidate_until_repeated_then_supersedes():
@@ -551,7 +674,7 @@ def test_changed_event_revision_cannot_acknowledge_or_store_stale_result():
         _proposal(),
     )
 
-    assert apply_reflection_outcomes(events, [outcome], now=22) == (0, 1)
+    assert apply_reflection_outcomes(events, [outcome], now=22) == (0, 1, 0)
     with state_db.connection() as database:
         assert (
             database.execute("SELECT COUNT(*) FROM learned_preferences").fetchone()[0]
@@ -714,3 +837,128 @@ def test_preference_crud_and_full_personalization_clear():
         dict[str, int], get_reflection_store_snapshot(now=10)["corrections"]
     )
     assert corrections["total"] == 0
+
+
+def test_manual_edit_remains_authoritative_after_later_reflection():
+    _reflect_preference("session-before-edit", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    preference_id = int(cast(int, item["id"]))
+    update_learned_preference(
+        preference_id=preference_id,
+        kind="terminology",
+        preferred_value="TypeScript",
+        avoid_values=("TS",),
+        keywords=("manual context",),
+        status="candidate",
+    )
+
+    _reflect_preference("session-after-edit", _proposal(), 20)
+
+    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    assert item["status"] == "candidate"
+    assert item["avoid_values"] == ["TS"]
+    assert item["keywords"] == ["manual context"]
+    assert item["evidence_count"] == 1
+
+
+def test_reverting_evidence_preserves_manually_edited_rule():
+    _reflect_preference("session-manual", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    update_learned_preference(
+        preference_id=int(cast(int, item["id"])),
+        kind="terminology",
+        preferred_value="TypeScript",
+        avoid_values=("TS",),
+        keywords=("manual context",),
+        status="active",
+    )
+
+    assert record_correction(
+        session_id="session-manual",
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="Type Script",
+        observed_at=20,
+    )
+
+    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    assert item["status"] == "active"
+    assert item["avoid_values"] == ["TS"]
+    assert item["evidence_count"] == 0
+
+
+def test_manual_active_rule_wins_over_conflicting_automatic_reflection():
+    _reflect_preference("session-original", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    update_learned_preference(
+        preference_id=int(cast(int, item["id"])),
+        kind="terminology",
+        preferred_value="TypeScript",
+        avoid_values=("Type Script",),
+        keywords=("Type Script",),
+        status="active",
+    )
+    opposite = PreferenceProposal(
+        kind="terminology",
+        preferred_value="Type Script",
+        avoid_values=("TypeScript",),
+        keywords=("TypeScript",),
+    )
+
+    _reflect_preference("session-opposite-1", opposite, 20)
+    _reflect_preference("session-opposite-2", opposite, 30)
+
+    with state_db.connection() as database:
+        statuses = {
+            str(row["preferred_value"]): str(row["status"])
+            for row in database.execute(
+                "SELECT preferred_value, status FROM learned_preferences"
+            )
+        }
+    assert statuses == {"TypeScript": "active", "Type Script": "candidate"}
+
+
+def test_manual_rename_suppresses_old_rule_from_future_reflection():
+    _reflect_preference("session-before-rename", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    update_learned_preference(
+        preference_id=int(cast(int, item["id"])),
+        kind="terminology",
+        preferred_value="TypeScript SDK",
+        avoid_values=("Type Script SDK",),
+        keywords=("Type Script SDK",),
+        status="active",
+    )
+
+    _reflect_preference("session-after-rename", _proposal(), 20)
+
+    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    assert len(items) == 1
+    assert items[0]["preferred_value"] == "TypeScript SDK"
+    assert items[0]["status"] == "active"
+
+
+def test_manual_delete_suppresses_relearning_until_explicitly_recreated():
+    _reflect_preference("session-before-delete", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    assert delete_learned_preference(int(cast(int, item["id"])))
+
+    _reflect_preference("session-after-delete", _proposal(), 20)
+    assert get_learned_preferences_snapshot()["total"] == 0
+
+    preference_id = create_learned_preference(
+        kind="terminology",
+        preferred_value="TypeScript",
+        avoid_values=("Type Script",),
+        keywords=("Type Script",),
+        status="active",
+    )
+    _reflect_preference("session-after-recreate", _proposal(), 30)
+    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    assert len(items) == 1
+    assert items[0]["id"] == preference_id
+    assert items[0]["evidence_count"] == 0
+
+    clear_personalization_data()
+    _reflect_preference("session-after-clear", _proposal(), 40)
+    assert get_learned_preferences_snapshot()["total"] == 1

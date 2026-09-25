@@ -13,6 +13,50 @@ Provider IDs are YAML filename stems. Model IDs are keys below `models`. The GUI
 shows `model name · provider name`, so providers may expose models with identical
 display names without making the selection ambiguous.
 
+## Gemini 3.5 Transcribe
+
+Select `Gemini 3.5 Transcribe · Google Gemini` after setting `GEMINI_API_KEY`
+or `GOOGLE_API_KEY`. The provider catalog adds this model to an existing
+`config/providers/gemini.yaml` automatically and makes it visible. The added
+model uses Google's public `https://generativelanguage.googleapis.com`
+endpoint, even when the older Gemini Flash entry uses a private proxy.
+To route this model through a proxy, declare it explicitly with a `base_url`
+that supports both `/upload/v1beta/files` and `/v1beta/interactions`:
+
+```yaml
+settings:
+  api_key: ${GEMINI_API_KEY}
+  base_url: https://generativelanguage.googleapis.com
+  interactions_timeout_seconds: 300
+models:
+  gemini-3.5-transcribe:
+    name: Gemini 3.5 Transcribe
+    upstream_model: gemini-3.5-transcribe
+    settings:
+      transcription_mode: smart
+      custom_vocabulary_limit: 100
+    modes:
+      file_upload: {}
+```
+
+The adapter uploads a completed recording through the Gemini Files API,
+submits its URI to the Interactions API, reads `output_text`, and deletes the
+uploaded file after the request. `transcription_mode: smart` removes filler
+words and formats the text; set it to `verbatim` to preserve spoken wording.
+The user lexicon becomes `custom_vocabulary` (up to 1,000 terms; the default
+limit is 100). `language_hints` accepts BCP-47 codes; `zh-cn` and `en` are
+mapped to Google's `cmn-Hans-CN` and `en-US`. With no hints, Gemini detects
+the language automatically. Word timestamps and speaker diarization require
+verbatim mode and cannot be combined with custom vocabulary. Word annotations
+are retained in `TranscriptionResult.transport["word_annotations"]` when
+requested. ASR prompt presets and other free-form context are not sent to this
+dedicated model; the existing Gemini Flash model still uses `generateContent`
+for prompt-conditioned audio transcription.
+
+The file model supports completed recordings only. Google's separate
+`gemini-3.5-transcribe-live` model requires a Live API streaming adapter and
+is not included in this model entry.
+
 ## Single provider and model
 
 ```yaml

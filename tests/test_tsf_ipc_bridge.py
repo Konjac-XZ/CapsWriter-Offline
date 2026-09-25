@@ -32,7 +32,7 @@ class FakeBroker:
 
     def __init__(
         self,
-        default_status=Status.APPLIED,
+        default_status: Status | None = Status.APPLIED,
         responses=None,
         *,
         process_id=1234,

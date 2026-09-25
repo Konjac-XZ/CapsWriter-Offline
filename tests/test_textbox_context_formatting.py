@@ -72,6 +72,18 @@ class _MockStreamResponse:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         return None
 
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+
+    async def aiter_bytes(self):
+        for line in self._lines:
+            yield f"{line}\n\n".encode("utf-8")
+
+    async def aiter_text(self):
+        for line in self._lines:
+            yield f"{line}\n\n"
+
 
 class _MockLiteLLMStream:
     def __init__(self, lines, error=None) -> None:
@@ -110,18 +122,6 @@ async def _mock_acompletion(**kwargs):
         )
     _MockAsyncClient.sent_json = kwargs
     return _MockAsyncClient.post_response.json()
-
-    async def aiter_lines(self):
-        for line in self._lines:
-            yield line
-
-    async def aiter_bytes(self):
-        for line in self._lines:
-            yield f"{line}\n\n".encode("utf-8")
-
-    async def aiter_text(self):
-        for line in self._lines:
-            yield f"{line}\n\n"
 
 
 class TextboxContextFormattingTest(unittest.TestCase):
@@ -510,7 +510,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
         assert fallback_json is not None
         self.assertTrue(stream_json.get("stream"))
         self.assertFalse(fallback_json.get("stream"))
-        events = [record.diagnostic_event for record in captured.records]
+        events = [getattr(record, "diagnostic_event") for record in captured.records]
         self.assertEqual(
             events,
             [
@@ -520,16 +520,19 @@ class TextboxContextFormattingTest(unittest.TestCase):
             ],
         )
         request_ids = {
-            record.diagnostic_fields["request_id"] for record in captured.records
+            getattr(record, "diagnostic_fields")["request_id"]
+            for record in captured.records
         }
         self.assertEqual(len(request_ids), 1)
         self.assertIn(
             "RuntimeError: stream closed unexpectedly",
-            captured.records[0].diagnostic_fields["error_detail"],
+            getattr(captured.records[0], "diagnostic_fields")["error_detail"],
         )
-        self.assertIn("elapsed_ms", captured.records[0].diagnostic_fields)
-        self.assertEqual(captured.records[-1].diagnostic_fields["status_code"], 200)
-        self.assertEqual(captured.records[-1].diagnostic_fields["chars"], 4)
+        self.assertIn("elapsed_ms", getattr(captured.records[0], "diagnostic_fields"))
+        self.assertEqual(
+            getattr(captured.records[-1], "diagnostic_fields")["status_code"], 200
+        )
+        self.assertEqual(getattr(captured.records[-1], "diagnostic_fields")["chars"], 4)
 
     def test_polish_stream_accepts_simple_delta_shape(self) -> None:
         import asyncio

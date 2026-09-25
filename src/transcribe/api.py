@@ -1,4 +1,5 @@
 import io
+import inspect
 from typing import Any
 
 from src.provider.domain import (
@@ -63,6 +64,8 @@ def prepare_provider_runtime(
         if manager is None:
             raise RuntimeError("Transcription provider catalog is unavailable")
         model = manager.resolve_model()
+    if model is None:
+        raise RuntimeError("Transcription provider catalog has no active model")
     key = _runtime_key(model)
     if _PREPARED_PROVIDER is not None and _PREPARED_RUNTIME_KEY == key:
         return _PREPARED_PROVIDER
@@ -83,7 +86,9 @@ async def close_provider_runtime() -> None:
     if provider is not None:
         close = getattr(provider, "close_runtime", None)
         if callable(close):
-            await close()
+            result = close()
+            if inspect.isawaitable(result):
+                await result
 
 
 async def transcribe_audio(

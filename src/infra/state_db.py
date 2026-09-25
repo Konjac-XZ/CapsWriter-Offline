@@ -17,7 +17,7 @@ from src.infra.runtime_logging import application_data_directory
 
 STATE_DIRECTORY_NAME = "State"
 DATABASE_FILE_NAME = "capswriter.db"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 _schema_lock = threading.Lock()
 _initialized_paths: set[Path] = set()
 
@@ -113,6 +113,7 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
                 avoid_values_json TEXT NOT NULL DEFAULT '[]',
                 confidence REAL NOT NULL,
                 status TEXT NOT NULL,
+                manual_override INTEGER NOT NULL DEFAULT 0,
                 evidence_count INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
@@ -121,6 +122,10 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS learned_preferences_status
                 ON learned_preferences(status);
+            CREATE TABLE IF NOT EXISTS preference_suppressions (
+                canonical_key TEXT PRIMARY KEY,
+                created_at REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS preference_keywords (
                 preference_id INTEGER NOT NULL,
                 keyword TEXT NOT NULL,
@@ -198,6 +203,12 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             "audio_duration_seconds",
             "REAL NOT NULL DEFAULT 0",
         )
+        _ensure_column(
+            database,
+            "learned_preferences",
+            "manual_override",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
         schema_version_row = database.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()
@@ -206,6 +217,12 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
         )
         if previous_schema_version < 3:
             _split_preference_line_break_values(database)
+        if previous_schema_version < 7:
+            # Existing rows without evidence were created manually.
+            database.execute(
+                "UPDATE learned_preferences SET manual_override = 1 "
+                "WHERE evidence_count = 0"
+            )
         database.execute(
             "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

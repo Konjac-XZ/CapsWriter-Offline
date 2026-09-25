@@ -631,15 +631,41 @@ class GeminiProvider(TranscriptionProvider):
     def name(self) -> str:
         return "gemini"
 
+    def resolve_execution_plan(self, model: ResolvedModel) -> ExecutionPlan:
+        if model.upstream_model == "gemini-3.5-transcribe":
+            return ExecutionPlan.single(
+                adapter_type=self.name(),
+                endpoint=model.input_mode.value,
+                provider_slug=self.name(),
+                profile_id="gemini_transcribe",
+            )
+        return super().resolve_execution_plan(model)
+
     async def _transcribe_prepared(
         self, request: TranscriptionRequest
     ) -> TranscriptionResult:
+        projections = request.extensions.backend_projections
+        projection = projections[0] if len(projections) == 1 else None
+        if request.model.upstream_model == "gemini-3.5-transcribe":
+            from src.transcribe.gemini.gemini_interactions_http import (
+                transcribe_with_retries as interactions_transcribe,
+            )
+
+            if projection is None:
+                raise ValueError("Gemini transcription projection is missing")
+            return await interactions_transcribe(
+                request.payload_buf,
+                request.payload_mime,
+                request.time_start,
+                request.max_retries,
+                request.base_delay,
+                request.model.upstream_model,
+                projection,
+            )
         from src.transcribe.gemini.gemini_transcribe_http import (
             transcribe_with_retries as gemini_transcribe,
         )
 
-        projections = request.extensions.backend_projections
-        projection = projections[0] if len(projections) == 1 else None
         return await gemini_transcribe(
             request.payload_buf,
             request.payload_mime,

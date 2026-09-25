@@ -33,15 +33,15 @@ class DefaultInputNotifications(MMNotificationClient):
 def get_default_input(enumerator) -> tuple[str, str]:
     endpoint = enumerator.GetDefaultAudioEndpoint(1, 0)
     device = AudioUtilities.CreateDevice(endpoint)
-    return endpoint.GetId(), device.FriendlyName or ""
+    return endpoint.GetId(), (device.FriendlyName if device is not None else "") or ""
 
 
 def list_input_devices(enumerator) -> list[tuple[str, str]]:
     endpoints = enumerator.EnumAudioEndpoints(1, ACTIVE_DEVICE_STATE)
-    return [
-        (
-            endpoint.GetId(),
-            AudioUtilities.CreateDevice(endpoint).FriendlyName or endpoint.GetId(),
-        )
-        for endpoint in (endpoints.Item(index) for index in range(endpoints.GetCount()))
-    ]
+    devices: list[tuple[str, str]] = []
+    for index in range(endpoints.GetCount()):
+        endpoint = endpoints.Item(index)
+        device = AudioUtilities.CreateDevice(endpoint)
+        name = device.FriendlyName if device is not None else None
+        devices.append((endpoint.GetId(), name or endpoint.GetId()))
+    return devices

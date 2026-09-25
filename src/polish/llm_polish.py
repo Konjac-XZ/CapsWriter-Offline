@@ -1627,17 +1627,28 @@ async def polish_text(
     _missing_config_warned = False
 
     learned_preference_message: str | None = None
+    learned_preference_ids: tuple[int, ...] = ()
     try:
         from src.personalization.retrieval import retrieve_preference_message
 
-        learned_preference_message = await retrieve_preference_message(
+        retrieved_preferences = await retrieve_preference_message(
             cfg=context.cfg,
             asr_text=text,
             textbox_context=context.textbox_context,
         )
+        if retrieved_preferences is not None:
+            learned_preference_message = retrieved_preferences.text
+            learned_preference_ids = retrieved_preferences.preference_ids
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except Exception as exc:
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "personalization.retrieval.failed",
+            "个性化偏好检索失败，本次校对继续",
+            exc,
+        )
         learned_preference_message = None
 
     workspace_symbol_message: str | None = None
@@ -1789,6 +1800,21 @@ async def polish_text(
         finally:
             if not bool(context.provider_options.get("reuse_client", True)):
                 await provider.close()
+        if learned_preference_ids:
+            try:
+                from src.personalization.store import record_preference_usage
+
+                await asyncio.to_thread(record_preference_usage, learned_preference_ids)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_exception(
+                    _LOGGER,
+                    "WARNING",
+                    "personalization.usage_record_failed",
+                    "个性化偏好使用次数保存失败",
+                    exc,
+                )
         if result.usage is not None:
             prompt_tokens = result.usage.prompt_tokens
             cached_tokens = result.usage.cached_tokens

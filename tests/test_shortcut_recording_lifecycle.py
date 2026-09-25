@@ -150,6 +150,10 @@ def test_escape_hook_suppresses_only_the_press_that_cancels(monkeypatch) -> None
     monkeypatch.setattr(shortcut_handler, "gui_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(shortcut_handler, "escape_abort_pressed", False)
     monkeypatch.setattr(Cosmic, "on", True)
+    monkeypatch.setattr(Cosmic, "active_task_id", None)
+    monkeypatch.setattr(Cosmic, "transcribe_busy", False)
+    monkeypatch.setattr(Cosmic, "active_send_task", None)
+    monkeypatch.setattr(Cosmic, "active_polish_task", None)
 
     shortcut_handler.bond_shortcut()
     handler, suppress = hooks["esc"]

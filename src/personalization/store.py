@@ -196,6 +196,7 @@ def record_correction(
             elif str(existing["corrected_text"]) != corrected:
                 revision = int(existing["event_revision"]) + 1
                 learnable = is_learnable_correction(committed, corrected)
+                _retract_event_evidence(database, int(existing["id"]), now)
                 database.execute(
                     "UPDATE correction_events SET asr_text = ?, "
                     "polish_textbox_context = COALESCE(?, polish_textbox_context), "
@@ -230,7 +231,104 @@ def record_correction(
             exc,
             session_id=session_id,
         )
+    return False
+
+
+def _retract_event_evidence(
+    database: sqlite3.Connection, event_id: int, now: float
+) -> None:
+    """Remove evidence from a correction revision that is no longer current."""
+    rows = database.execute(
+        "SELECT DISTINCT preference_id FROM preference_evidence "
+        "WHERE correction_event_id = ?",
+        (event_id,),
+    ).fetchall()
+    if not rows:
+        return
+    database.execute(
+        "DELETE FROM preference_evidence WHERE correction_event_id = ?",
+        (event_id,),
+    )
+    for row in rows:
+        preference_id = int(row["preference_id"])
+        preference = database.execute(
+            "SELECT kind, status, manual_override, avoid_values_json "
+            "FROM learned_preferences WHERE id = ?",
+            (preference_id,),
+        ).fetchone()
+        if preference is None:
+            continue
+        evidence_count = int(
+            database.execute(
+                "SELECT COUNT(*) FROM preference_evidence WHERE preference_id = ?",
+                (preference_id,),
+            ).fetchone()[0]
+        )
+        manual_override = bool(preference["manual_override"])
+        if evidence_count == 0 and not manual_override:
+            database.execute(
+                "DELETE FROM learned_preferences WHERE id = ?", (preference_id,)
+            )
+            continue
+        status = str(preference["status"])
+        if not manual_override and not _has_enough_evidence(
+            str(preference["kind"]),
+            str(preference["avoid_values_json"]),
+            evidence_count,
+        ):
+            status = "candidate"
+        database.execute(
+            "UPDATE learned_preferences SET evidence_count = ?, status = ?, "
+            "updated_at = ? WHERE id = ?",
+            (evidence_count, status, now, preference_id),
+        )
+    _restore_unopposed_preferences(database, now)
+
+
+def _has_enough_evidence(kind: str, avoid_values_json: str, count: int) -> bool:
+    if count >= 2:
+        return True
+    if count == 0 or kind not in EXACT_REPLACEMENT_KINDS:
         return False
+    try:
+        avoid_values = json.loads(avoid_values_json)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(avoid_values, list) and bool(avoid_values)
+
+
+def _restore_unopposed_preferences(database: sqlite3.Connection, now: float) -> None:
+    """Reconsider automatic rules after a conflicting rule loses its evidence."""
+    rows = database.execute(
+        "SELECT id, kind, preferred_value, avoid_values_json, evidence_count "
+        "FROM learned_preferences WHERE manual_override = 0 "
+        "AND status IN ('candidate', 'superseded') "
+        "ORDER BY evidence_count DESC, updated_at DESC, id DESC"
+    ).fetchall()
+    for row in rows:
+        if not _has_enough_evidence(
+            str(row["kind"]),
+            str(row["avoid_values_json"]),
+            int(row["evidence_count"]),
+        ):
+            continue
+        try:
+            avoid_values = json.loads(str(row["avoid_values_json"]))
+        except json.JSONDecodeError:
+            continue
+        if _find_conflicting_active_preferences(
+            database,
+            preference_id=int(row["id"]),
+            kind=str(row["kind"]),
+            preferred_value=str(row["preferred_value"]),
+            avoid_values=avoid_values,
+        ):
+            continue
+        database.execute(
+            "UPDATE learned_preferences SET status = 'active', updated_at = ? "
+            "WHERE id = ?",
+            (now, int(row["id"])),
+        )
 
 
 def lease_due_corrections(
@@ -385,7 +483,7 @@ def apply_reflection_outcomes(
     outcomes: Sequence[ReflectionOutcome],
     *,
     now: float | None = None,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     """Atomically store valid outcomes and acknowledge unchanged event revisions."""
     current_time = time.time() if now is None else float(now)
     event_by_key = {(event.id, event.event_revision): event for event in events}
@@ -397,6 +495,7 @@ def apply_reflection_outcomes(
 
     applied = 0
     stale = 0
+    stored_preferences = 0
     with state_db.connection() as database:
         database.execute("BEGIN IMMEDIATE")
         for key, event in event_by_key.items():
@@ -410,7 +509,8 @@ def apply_reflection_outcomes(
 
             outcome = outcome_by_key[key]
             if outcome.proposal is not None:
-                _upsert_preference(database, event, outcome.proposal, current_time)
+                if _upsert_preference(database, event, outcome.proposal, current_time):
+                    stored_preferences += 1
             database.execute(
                 "UPDATE correction_events SET processed_revision = ?, "
                 "attempt_count = 0, next_attempt_at = 0, lease_until = 0, "
@@ -419,7 +519,7 @@ def apply_reflection_outcomes(
             )
             applied += 1
         database.commit()
-    return applied, stale
+    return applied, stale, stored_preferences
 
 
 def _upsert_preference(
@@ -427,17 +527,24 @@ def _upsert_preference(
     event: CorrectionEvent,
     proposal: PreferenceProposal,
     now: float,
-) -> int:
+) -> int | None:
     if proposal.kind not in ALLOWED_PREFERENCE_KINDS:
         raise ValueError(f"unsupported preference kind: {proposal.kind}")
     canonical_key = _canonical_key(proposal)
+    if database.execute(
+        "SELECT 1 FROM preference_suppressions WHERE canonical_key = ?",
+        (canonical_key,),
+    ).fetchone():
+        return None
     stored_avoid_values = _dedupe_values(proposal.avoid_values)
     existing = database.execute(
-        "SELECT id, evidence_count, avoid_values_json "
+        "SELECT id, evidence_count, avoid_values_json, manual_override "
         "FROM learned_preferences "
         "WHERE canonical_key = ?",
         (canonical_key,),
     ).fetchone()
+    if existing is not None and bool(existing["manual_override"]):
+        return None
     if existing is None:
         cursor = database.execute(
             "INSERT INTO learned_preferences("
@@ -513,12 +620,14 @@ def _upsert_preference(
             avoid_values=stored_avoid_values,
         )
         if conflicts:
-            can_supersede = evidence_count >= 2
+            can_supersede = evidence_count >= 2 and not any(
+                manually_managed for _, manually_managed in conflicts
+            )
             if can_supersede:
                 database.executemany(
                     "UPDATE learned_preferences SET status = 'superseded', "
                     "updated_at = ? WHERE id = ?",
-                    [(now, conflict_id) for conflict_id in conflicts],
+                    [(now, conflict_id) for conflict_id, _ in conflicts],
                 )
             else:
                 status = "candidate"
@@ -550,15 +659,15 @@ def _find_conflicting_active_preferences(
     kind: str,
     preferred_value: str,
     avoid_values: Sequence[str],
-) -> list[int]:
+) -> list[tuple[int, bool]]:
     preferred_normalized = normalize_match_text(preferred_value)
     avoid_normalized = {normalize_match_text(value) for value in avoid_values}
     rows = database.execute(
-        "SELECT id, preferred_value, avoid_values_json "
+        "SELECT id, preferred_value, avoid_values_json, manual_override "
         "FROM learned_preferences WHERE status = 'active' AND kind = ? AND id <> ?",
         (kind, preference_id),
     ).fetchall()
-    conflicts: list[int] = []
+    conflicts: list[tuple[int, bool]] = []
     for row in rows:
         existing_preferred = normalize_match_text(str(row["preferred_value"]))
         try:
@@ -574,8 +683,31 @@ def _find_conflicting_active_preferences(
             existing_preferred in avoid_normalized
             or preferred_normalized in existing_avoid
         ):
-            conflicts.append(int(row["id"]))
+            conflicts.append((int(row["id"]), bool(row["manual_override"])))
     return conflicts
+
+
+def _supersede_conflicting_automatic_preferences(
+    database: sqlite3.Connection,
+    *,
+    preference_id: int,
+    kind: str,
+    preferred_value: str,
+    avoid_values: Sequence[str],
+    now: float,
+) -> None:
+    conflicts = _find_conflicting_active_preferences(
+        database,
+        preference_id=preference_id,
+        kind=kind,
+        preferred_value=preferred_value,
+        avoid_values=avoid_values,
+    )
+    database.executemany(
+        "UPDATE learned_preferences SET status = 'superseded', updated_at = ? "
+        "WHERE id = ?",
+        [(now, conflict_id) for conflict_id, manual in conflicts if not manual],
+    )
 
 
 def _preference_trigger_values(
@@ -621,7 +753,6 @@ def search_preferences(
     max_results: int = 5,
     fuzzy_enabled: bool = True,
     pinyin_enabled: bool = True,
-    now: float | None = None,
 ) -> list[RetrievedPreference]:
     normalized_asr = normalize_match_text(asr_text)
     normalized_context = normalize_match_text(textbox_context or "")
@@ -703,17 +834,24 @@ def search_preferences(
             )
         )
     results.sort(key=lambda item: (-item.score, item.id))
-    selected = results[: max(1, min(20, int(max_results)))]
-    if selected:
-        matched_at = time.time() if now is None else float(now)
-        with state_db.connection() as database:
-            database.executemany(
-                "UPDATE learned_preferences SET last_matched_at = ?, "
-                "match_count = match_count + 1 WHERE id = ?",
-                [(matched_at, item.id) for item in selected],
-            )
-            database.commit()
-    return selected
+    return results[: max(1, min(20, int(max_results)))]
+
+
+def record_preference_usage(
+    preference_ids: Sequence[int], *, now: float | None = None
+) -> None:
+    """Count preferences included in a successful polish request."""
+    unique_ids = tuple(dict.fromkeys(preference_ids))
+    if not unique_ids:
+        return
+    matched_at = time.time() if now is None else float(now)
+    with state_db.connection() as database:
+        database.executemany(
+            "UPDATE learned_preferences SET last_matched_at = ?, "
+            "match_count = match_count + 1 WHERE id = ? AND status = 'active'",
+            [(matched_at, preference_id) for preference_id in unique_ids],
+        )
+        database.commit()
 
 
 def _keyword_matches(keyword: str, text: str) -> bool:
@@ -869,9 +1007,12 @@ def record_reflection_run(
         database.commit()
 
 
-def get_reflection_store_snapshot(*, now: float | None = None) -> dict[str, object]:
+def get_reflection_store_snapshot(
+    *, now: float | None = None, settle_seconds: float = 0.0
+) -> dict[str, object]:
     """Return non-sensitive reflection queue and recent-run diagnostics for the GUI."""
     current_time = time.time() if now is None else float(now)
+    cutoff = current_time - max(0.0, float(settle_seconds))
     with state_db.connection() as database:
         counts = database.execute(
             "SELECT "
@@ -879,12 +1020,14 @@ def get_reflection_store_snapshot(*, now: float | None = None) -> dict[str, obje
             "SUM(CASE WHEN processed_revision < event_revision THEN 1 ELSE 0 END) "
             "AS pending, "
             "SUM(CASE WHEN processed_revision < event_revision "
+            "AND trim(corrected_text) <> '' AND corrected_text <> committed_text "
+            "AND last_observed_at <= ? "
             "AND next_attempt_at <= ? AND lease_until <= ? THEN 1 ELSE 0 END) "
             "AS due, "
             "SUM(CASE WHEN processed_revision < event_revision "
             "AND lease_until > ? THEN 1 ELSE 0 END) AS leased "
             "FROM correction_events",
-            (current_time, current_time, current_time),
+            (cutoff, current_time, current_time, current_time),
         ).fetchone()
         preference_counts = database.execute(
             "SELECT status, COUNT(*) AS count FROM learned_preferences GROUP BY status"
@@ -1121,8 +1264,8 @@ def create_learned_preference(
         cursor = database.execute(
             "INSERT INTO learned_preferences("
             "canonical_key, kind, preferred_value, avoid_values_json, confidence, "
-            "status, evidence_count, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, 1, ?, 0, ?, ?)",
+            "status, manual_override, evidence_count, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, 1, ?, 1, 0, ?, ?)",
             (
                 canonical_key,
                 safe_kind,
@@ -1146,6 +1289,19 @@ def create_learned_preference(
                 if _valid_keyword(keyword)
             ],
         )
+        database.execute(
+            "DELETE FROM preference_suppressions WHERE canonical_key = ?",
+            (canonical_key,),
+        )
+        if safe_status == "active":
+            _supersede_conflicting_automatic_preferences(
+                database,
+                preference_id=preference_id,
+                kind=safe_kind,
+                preferred_value=safe_preferred,
+                avoid_values=safe_avoid,
+                now=now,
+            )
         database.commit()
     return preference_id
 
@@ -1182,7 +1338,7 @@ def update_learned_preference(
     with state_db.connection() as database:
         database.execute("BEGIN IMMEDIATE")
         row = database.execute(
-            "SELECT id FROM learned_preferences WHERE id = ?", (safe_id,)
+            "SELECT canonical_key FROM learned_preferences WHERE id = ?", (safe_id,)
         ).fetchone()
         if row is None:
             database.rollback()
@@ -1196,7 +1352,8 @@ def update_learned_preference(
             raise ValueError("another learned preference already uses this value")
         database.execute(
             "UPDATE learned_preferences SET canonical_key = ?, kind = ?, "
-            "preferred_value = ?, avoid_values_json = ?, status = ?, updated_at = ? "
+            "preferred_value = ?, avoid_values_json = ?, status = ?, "
+            "manual_override = 1, updated_at = ? "
             "WHERE id = ?",
             (
                 canonical_key,
@@ -1220,6 +1377,27 @@ def update_learned_preference(
                 if _valid_keyword(keyword)
             ],
         )
+        old_key = str(row["canonical_key"])
+        if old_key != canonical_key:
+            database.execute(
+                "INSERT OR IGNORE INTO preference_suppressions("
+                "canonical_key, created_at) VALUES(?, ?)",
+                (old_key, now),
+            )
+        database.execute(
+            "DELETE FROM preference_suppressions WHERE canonical_key = ?",
+            (canonical_key,),
+        )
+        if safe_status == "active":
+            _supersede_conflicting_automatic_preferences(
+                database,
+                preference_id=safe_id,
+                kind=safe_kind,
+                preferred_value=safe_preferred,
+                avoid_values=safe_avoid,
+                now=now,
+            )
+        _restore_unopposed_preferences(database, now)
         database.commit()
 
 
@@ -1229,9 +1407,22 @@ def delete_learned_preference(preference_id: int) -> bool:
     if safe_id <= 0:
         raise ValueError("preference_id must be positive")
     with state_db.connection() as database:
+        database.execute("BEGIN IMMEDIATE")
+        row = database.execute(
+            "SELECT canonical_key FROM learned_preferences WHERE id = ?", (safe_id,)
+        ).fetchone()
+        if row is None:
+            database.commit()
+            return False
+        database.execute(
+            "INSERT OR IGNORE INTO preference_suppressions("
+            "canonical_key, created_at) VALUES(?, ?)",
+            (str(row["canonical_key"]), time.time()),
+        )
         cursor = database.execute(
             "DELETE FROM learned_preferences WHERE id = ?", (safe_id,)
         )
+        _restore_unopposed_preferences(database, time.time())
         database.commit()
     return cursor.rowcount > 0
 
@@ -1254,6 +1445,7 @@ def clear_personalization_data() -> dict[str, int]:
             ),
         }
         database.execute("DELETE FROM learned_preferences")
+        database.execute("DELETE FROM preference_suppressions")
         database.execute("DELETE FROM correction_events")
         database.execute("DELETE FROM reflection_runs")
         database.commit()

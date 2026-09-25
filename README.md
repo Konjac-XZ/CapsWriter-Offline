@@ -45,7 +45,11 @@ IPC, and validation details.
   unique `model · provider` pair and derives the live-audio switch from that
   model's capabilities. See [provider/model configuration](docs/provider-model-config.md)
   for schema-v2 examples and the legacy migration command.
-- Gemini: Fill `config/providers/gemini.yaml` (or set `GEMINI_API_KEY`/`GOOGLE_API_KEY`) and enable the provider before use
+- Gemini 3.5 Transcribe: Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) and select
+  `Gemini 3.5 Transcribe · Google Gemini` in the model selector. It transcribes
+  completed recordings through Google's Interactions API. See the
+  [provider configuration guide](docs/provider-model-config.md) for its modes
+  and supported settings.
 - Qwen Audio Legacy: The `qwen-audio-legacy` realtime path uses the official `OmniRealtimeConversation` SDK for `qwen3-asr-flash-realtime`; disabling `流式音频` keeps its existing official-SDK final-file path. Set `workspace_id` and clear an explicit `realtime_url` to use the region-specific workspace endpoint automatically.
 - Qwen Audio 3.0/3.1 ASR: Set `DASHSCOPE_API_KEY`, then select a Qwen Audio model in the GUI. The 3.1 Flash choice uses `qwen-audio-3.1-asr-flash` for file upload and `qwen-audio-3.1-asr-flash-streaming` for live audio; the 3.1 Message choice uses `qwen-audio-3.1-asr-flash-message` for live audio. The existing 3.0 model remains available. The GUI `流式音频` switch selects the Flash mode. Optionally fill `workspace_id` in `config/providers/qwen.yaml` to use a dedicated Beijing or Singapore workspace endpoint. See [provider model configuration](docs/provider-model-config.md) for the model entries.
   The GUI user lexicon is sent as inline Qwen hotwords on the next recording (`use_user_lexicon: true`, default weight `4`). Provider-specific `vocabulary` entries add terms or override weights. Invalid/over-limit terms are skipped with a console diagnostic.

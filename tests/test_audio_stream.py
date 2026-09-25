@@ -84,7 +84,7 @@ def test_default_change_replaces_healthy_stream_but_duplicate_does_not() -> None
     audio._running = True
     audio._endpoint_id = "old"
     audio._reconcile_input(None)
-    new = Cosmic.stream
+    new = cast(FakeStream, Cosmic.stream)
     assert old.close_calls == 1 and new.start_calls == 1
     assert Cosmic.on == 123.0
     audio._reconcile_input(None)

@@ -3,9 +3,11 @@ import contextlib
 import hashlib
 import json
 import logging
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -20,6 +22,8 @@ from src.personalization.reflection import (
 )
 from src.personalization.store import (
     CorrectionEvent,
+    create_learned_preference,
+    delete_learned_preference,
     lease_due_corrections,
     record_correction,
 )
@@ -299,7 +303,7 @@ def test_process_batch_sends_only_non_truncated_events_to_provider(monkeypatch):
 
     def fake_apply(events, outcomes):
         applied_event_ids.append([event.id for event in events])
-        return len(outcomes), 0
+        return len(outcomes), 0, len(outcomes)
 
     context = SimpleNamespace(
         provider_name="openai",
@@ -346,6 +350,28 @@ def test_reflection_settle_seconds_defaults_to_30(monkeypatch):
     )
 
     assert reflection.get_reflection_settings().settle_seconds == 30.0
+
+
+def test_status_due_count_respects_configured_settle_delay(monkeypatch):
+    monkeypatch.setattr(
+        reflection,
+        "get_reflection_settings",
+        lambda: ReflectionSettings(enabled=True, settle_seconds=30),
+    )
+    assert record_correction(
+        session_id="session-still-settling",
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="TypeScript",
+        observed_at=time.time(),
+    )
+
+    snapshot = reflection.get_reflection_status_snapshot()
+
+    storage = cast(dict[str, object], snapshot["storage"])
+    counts = cast(dict[str, int], storage["corrections"])
+    assert counts["pending"] == 1
+    assert counts["due"] == 0
 
 
 def test_reflection_max_concurrency_defaults_to_eight_and_is_capped(monkeypatch):
@@ -511,6 +537,62 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
     }
 
 
+def test_suppressed_proposal_is_not_logged_as_learned(monkeypatch, caplog):
+    preference_id = create_learned_preference(
+        kind="spelling",
+        preferred_value="TypeScript",
+        avoid_values=("Type Script",),
+        keywords=(),
+        status="active",
+    )
+    assert delete_learned_preference(preference_id)
+    assert record_correction(
+        session_id="session-suppressed",
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="TypeScript",
+        observed_at=1,
+    )
+    event = lease_due_corrections(now=2, settle_seconds=0)[0]
+
+    class FakeProvider:
+        async def complete(self, _request):
+            return PolishCompletionResult(
+                _response(event.id, event.event_revision), 200
+            )
+
+    async def fake_get_provider(_config):
+        return FakeProvider()
+
+    context = SimpleNamespace(
+        provider_name="openai",
+        api_key="test-key",
+        base_url="https://example.test",
+        model="openai/test-model",
+        provider_options={"reuse_client": True},
+    )
+    monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
+    monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(_process_reflection_batch([event], ReflectionSettings()))
+
+    with state_db.connection() as database:
+        correction = database.execute(
+            "SELECT processed_revision FROM correction_events WHERE id = ?", (event.id,)
+        ).fetchone()
+        preference_count = database.execute(
+            "SELECT COUNT(*) FROM learned_preferences"
+        ).fetchone()[0]
+    assert correction["processed_revision"] == event.event_revision
+    assert preference_count == 0
+    assert not any(
+        getattr(record, "diagnostic_event", None)
+        == "personalization.reflection.preference_learned"
+        for record in caplog.records
+    )
+
+
 def test_process_batch_runs_eight_single_event_requests_concurrently(monkeypatch):
     events = [
         replace(_event(), id=index, session_id=f"session-{index}")
@@ -564,7 +646,9 @@ def test_process_batch_runs_eight_single_event_requests_concurrently(monkeypatch
     )
     monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
     monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
-    monkeypatch.setattr(reflection, "apply_reflection_outcomes", lambda *_args: (1, 0))
+    monkeypatch.setattr(
+        reflection, "apply_reflection_outcomes", lambda *_args: (1, 0, 0)
+    )
     monkeypatch.setattr(reflection, "record_reflection_run", lambda **_kwargs: None)
 
     async def exercise() -> None:

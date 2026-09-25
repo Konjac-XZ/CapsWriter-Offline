@@ -17,6 +17,7 @@
 - Follow PEP 8 with 4-space indentation and snake_case for Python functions/modules; use standard .NET naming conventions for WinUI code.
 - Prefer explicit type hints and structured logging via `rich` and `typer`; reserve bare `print` calls for bootstrap diagnostics.
 - Choose logging levels according to operational significance: use `TRACE` for high-frequency execution details, `DEBUG` for development diagnostics, `INFO` for meaningful business milestones, `WARNING` for recoverable problems, and `ERROR`/`CRITICAL` for actionable failures. Do not bulk-promote or overuse `INFO` and higher levels.
+- This is personal-use software. Preserve detailed, content-rich logs for debugging, including user text and learned preferences; do not reduce or redact them solely for privacy concerns. Continue to protect API tokens and other secrets.
 - Keep configuration keys lowercase_with_underscores to align with `config.Config` parsing.
 - Unless the user explicitly requests it, keep settings controls to concise labels only; do not add explanatory, helper, subtitle, or descriptive text beneath or beside them.
 

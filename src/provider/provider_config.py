@@ -68,6 +68,27 @@ def _add_qwen_audio_3_1_model(provider: ProviderConfig) -> None:
         )
 
 
+def _add_gemini_transcribe_model(provider: ProviderConfig) -> None:
+    if provider.type not in {"gemini", "google-gemini", "google"}:
+        return
+    upstream = "gemini-3.5-transcribe"
+    if not any(model.upstream_model == upstream for model in provider.models.values()):
+        provider.models[upstream] = ModelConfig(
+            id=upstream,
+            name="Gemini 3.5 Transcribe",
+            upstream_model=upstream,
+            settings={
+                "model": upstream,
+                "base_url": "https://generativelanguage.googleapis.com",
+                "interactions_timeout_seconds": 300,
+                "transcription_mode": "smart",
+                "custom_vocabulary_limit": 100,
+            },
+            modes={InputMode.FILE_UPLOAD: ModeConfig()},
+        )
+    provider.hidden = False
+
+
 class PromptManager:
     """Single-source manager for reusable prompts.
 
@@ -250,6 +271,7 @@ class ProviderManager:
                 provider_id = yaml_file.stem
                 provider = self._parse_provider(provider_id, data)
                 _add_qwen_audio_3_1_model(provider)
+                _add_gemini_transcribe_model(provider)
 
                 self.providers[provider_id] = provider
 

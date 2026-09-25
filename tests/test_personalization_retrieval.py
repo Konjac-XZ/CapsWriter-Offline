@@ -1,9 +1,11 @@
 import asyncio
+import logging
 import time
 
 from src.infra.runtime_logging import TRACE_LEVEL
 from src.personalization import retrieval
 from src.personalization.retrieval import (
+    RetrievedPreferenceMessage,
     get_retrieval_settings,
     render_preference_message,
 )
@@ -120,11 +122,54 @@ def test_rendering_drops_whole_entries_instead_of_truncating_data():
     assert render_preference_message([preference], 200) is None
 
 
+def test_usage_counts_only_preferences_in_rendered_prompt(monkeypatch):
+    short = RetrievedPreference(
+        id=1,
+        kind="terminology",
+        preferred_value="TypeScript",
+        avoid_values=("Type Script",),
+        matched_keywords=("Type Script",),
+        evidence_count=1,
+        score=5,
+    )
+    oversized = RetrievedPreference(
+        id=2,
+        kind="style",
+        preferred_value="x" * 500,
+        avoid_values=(),
+        matched_keywords=("表达",),
+        evidence_count=2,
+        score=4,
+    )
+    monkeypatch.setattr(
+        retrieval, "search_preferences", lambda *_args, **_kwargs: [short, oversized]
+    )
+
+    message = asyncio.run(
+        retrieval.retrieve_preference_message(
+            cfg={
+                "personalization": {
+                    "enabled": True,
+                    "retrieval": {"max_prompt_chars": 200},
+                }
+            },
+            asr_text="Type Script",
+            textbox_context=None,
+        )
+    )
+
+    assert message is not None
+    assert "TypeScript" in message.text
+    assert "x" * 500 not in message.text
+    assert message.preference_ids == (1,)
+
+
 def test_every_polish_request_retrieves_and_attaches_matching_preferences(
     monkeypatch,
     caplog,
 ):
     captured_messages = []
+    recorded_usage: list[tuple[int, ...]] = []
 
     class FakeProvider:
         async def complete(self, request, **_kwargs):
@@ -145,7 +190,7 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
     async def fake_retrieve(**kwargs):
         assert kwargs["asr_text"] == "Type Script"
         assert kwargs["textbox_context"] == "前端项目"
-        return "命中的长期偏好"
+        return RetrievedPreferenceMessage("命中的长期偏好", (42,))
 
     context = PolishRequestContext(
         cfg={"enabled": True, "personalization": {"enabled": True}},
@@ -173,6 +218,10 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
     monkeypatch.setattr(llm_polish, "_cfg", lambda: {"enabled": True})
     monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(retrieval, "retrieve_preference_message", fake_retrieve)
+    monkeypatch.setattr(
+        "src.personalization.store.record_preference_usage",
+        lambda ids: recorded_usage.append(tuple(ids)),
+    )
     caplog.set_level(TRACE_LEVEL, logger="capswriter.polish.llm")
 
     result = asyncio.run(
@@ -182,5 +231,57 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
     assert result == "润色结果"
     assert any(message["content"] == "命中的长期偏好" for message in captured_messages)
     assert captured_messages[-1]["content"].endswith("Type Script")
+    assert recorded_usage == [(42,)]
     assert "cached_tokens=750" in caplog.text
     assert "cache_hit_ratio=0.7500" in caplog.text
+
+
+def test_retrieval_failure_logs_warning_and_polish_continues(monkeypatch, caplog):
+    class FakeProvider:
+        async def complete(self, _request, **_kwargs):
+            return PolishCompletionResult("润色结果", 200)
+
+    async def fake_get_provider(_config):
+        return FakeProvider()
+
+    async def failed_retrieve(**_kwargs):
+        raise RuntimeError("retrieval unavailable")
+
+    context = PolishRequestContext(
+        cfg={"enabled": True, "personalization": {"enabled": True}},
+        provider_name="openai",
+        provider_options={"reuse_client": True},
+        base_url="https://example.test",
+        api_key="test-key",
+        model="openai/test-model",
+        timeout_s=5,
+        temperature=0,
+        max_output_tokens=100,
+        prompt="校对",
+        session_constraint="",
+        captured_textbox_context=None,
+        textbox_context=None,
+        textbox_context_has_position=False,
+        active_textbox_state=None,
+        vision_context=None,
+        history=[],
+        asr_history=[],
+        lexicon_message=None,
+        prepared_at=time.time(),
+        timing={},
+    )
+    monkeypatch.setattr(llm_polish, "_cfg", lambda: {"enabled": True})
+    monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(retrieval, "retrieve_preference_message", failed_retrieve)
+
+    with caplog.at_level(logging.WARNING, logger="capswriter.polish.llm"):
+        result = asyncio.run(
+            llm_polish.polish_text("Type Script", prepared_context=context)
+        )
+
+    assert result == "润色结果"
+    assert any(
+        getattr(record, "diagnostic_event", None) == "personalization.retrieval.failed"
+        and record.levelno == logging.WARNING
+        for record in caplog.records
+    )

@@ -8,7 +8,7 @@ lossy prompt mappings rather than claiming native support.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from src.transcribe.contracts import (
     BackendProjection,
@@ -244,4 +244,167 @@ class GeminiGenerateContentProfile:
         )
 
 
-GEMINI_PROFILES = {"gemini": GeminiGenerateContentProfile()}
+_LANGUAGE_ALIASES = {
+    "en": "en-US",
+    "zh": "cmn-Hans-CN",
+    "zh-cn": "cmn-Hans-CN",
+    "cmn-hans-cn": "cmn-Hans-CN",
+    "yue": "yue-Hant-HK",
+    "yue-hant-hk": "yue-Hant-HK",
+}
+
+
+def _language_code(hint: str) -> str | None:
+    normalized = hint.strip().replace("_", "-").lower()
+    if normalized in _LANGUAGE_ALIASES:
+        return _LANGUAGE_ALIASES[normalized]
+    parts = normalized.split("-")
+    if len(parts) < 2 or not all(part.isalnum() for part in parts):
+        return None
+    return "-".join(
+        part.title() if len(part) == 4 else part.upper() if len(part) == 2 else part
+        for part in parts
+    )
+
+
+class GeminiTranscribeProfile:
+    """Map semantic ASR controls to Gemini 3.5 transcription fields."""
+
+    def capabilities(
+        self, target: BackendTarget, model: ResolvedModel
+    ) -> TranscriptionCapabilities:
+        del model
+        native = FeatureSupport(
+            status=SupportStatus.CONDITIONAL,
+            mapping=MappingKind.NATIVE,
+            target_slugs=(target.provider_slug,) if target.provider_slug else (),
+        )
+        unsupported = FeatureSupport(status=SupportStatus.UNSUPPORTED)
+        return TranscriptionCapabilities(
+            hotwords=native,
+            language_hints=native,
+            output_options={
+                "punctuation": unsupported,
+                "text_normalization": native,
+                "disfluency_removal": native,
+                "timestamps": native,
+                "diarization": native,
+                "audio_events": unsupported,
+                "endpointing": unsupported,
+            },
+        )
+
+    def project(
+        self,
+        target: BackendTarget,
+        model: ResolvedModel,
+        context: RecognitionContext,
+        options: RecognitionOptions,
+    ) -> BackendProjection:
+        config: dict[str, Any] = {}
+        encoded: list[str] = []
+        omitted: list[str] = []
+        truncated: list[str] = []
+        unsupported: list[str] = []
+
+        languages = tuple(
+            dict.fromkeys(
+                code
+                for hint in context.language_hints
+                if (code := _language_code(hint)) is not None
+            )
+        )
+        if languages:
+            config["language_codes"] = list(languages)
+            encoded.append("language_hints")
+        if len(languages) < len(context.language_hints):
+            omitted.append("language_hints")
+
+        has_word_timestamps = options.timestamps is TimestampGranularity.WORD
+        if options.timestamps not in (
+            TimestampGranularity.NONE,
+            TimestampGranularity.WORD,
+        ):
+            unsupported.append("timestamps")
+        if has_word_timestamps or options.diarization:
+            mode: dict[str, Any] = {"type": "verbatim"}
+            if has_word_timestamps:
+                mode["timestamp_granularities"] = ["word"]
+                encoded.append("timestamps")
+            if options.diarization:
+                mode["diarization_mode"] = "speaker"
+                encoded.append("diarization")
+            config["mode"] = mode
+            if options.disfluency_removal is True:
+                unsupported.append("disfluency_removal")
+            if options.text_normalization is True:
+                unsupported.append("text_normalization")
+        else:
+            preferred_mode = str(
+                model.settings.get("transcription_mode", "smart")
+            ).lower()
+            smart = preferred_mode == "smart"
+            if options.disfluency_removal is not None:
+                smart = options.disfluency_removal
+            if (
+                options.text_normalization is not None
+                and options.disfluency_removal is None
+            ):
+                smart = options.text_normalization
+            config["mode"] = "smart" if smart else {"type": "verbatim"}
+            if options.disfluency_removal is not None:
+                encoded.append("disfluency_removal")
+            if options.text_normalization is not None:
+                if options.text_normalization == smart:
+                    encoded.append("text_normalization")
+                else:
+                    unsupported.append("text_normalization")
+
+        if context.hotwords:
+            if has_word_timestamps or options.diarization:
+                omitted.append("hotwords")
+            else:
+                try:
+                    configured_limit = int(
+                        model.settings.get("custom_vocabulary_limit", 100)
+                    )
+                except (TypeError, ValueError):
+                    configured_limit = 100
+                limit = min(1000, max(0, configured_limit))
+                words = list(dict.fromkeys(hint.text for hint in context.hotwords))
+                if limit:
+                    config["custom_vocabulary"] = words[:limit]
+                    encoded.append("hotwords")
+                else:
+                    omitted.append("hotwords")
+                if len(words) > limit:
+                    truncated.append("hotwords")
+
+        if context.background:
+            unsupported.append("background")
+        if context.text_items:
+            unsupported.append("text_context")
+        if options.punctuation is not None:
+            unsupported.append("punctuation")
+        if options.audio_events:
+            unsupported.append("audio_events")
+        if options.endpointing is not None:
+            unsupported.append("endpointing")
+
+        return BackendProjection(
+            target=target,
+            payload={"transcription_config": config},
+            report=ProjectionReport(
+                encoded=tuple(dict.fromkeys(encoded)),
+                omitted=tuple(dict.fromkeys(omitted)),
+                truncated=tuple(dict.fromkeys(truncated)),
+                unsupported=tuple(dict.fromkeys(unsupported)),
+                target_slug=target.provider_slug,
+            ),
+        )
+
+
+GEMINI_PROFILES: dict[str, GeminiGenerateContentProfile | GeminiTranscribeProfile] = {
+    "gemini": GeminiGenerateContentProfile(),
+    "gemini_transcribe": GeminiTranscribeProfile(),
+}

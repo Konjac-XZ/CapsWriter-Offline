@@ -94,7 +94,9 @@ def get_reflection_status_snapshot() -> dict[str, object]:
         }
     )
     try:
-        runtime["storage"] = get_reflection_store_snapshot()
+        runtime["storage"] = get_reflection_store_snapshot(
+            settle_seconds=settings.settle_seconds
+        )
     except Exception as exc:  # noqa: BLE001 - diagnostics must not affect the worker
         runtime["storage_error"] = type(exc).__name__
     return runtime
@@ -440,7 +442,7 @@ async def _discard_tip_prefix_truncations(
         )
         for event in discarded
     ]
-    applied, stale = await asyncio.to_thread(
+    applied, stale, _ = await asyncio.to_thread(
         apply_reflection_outcomes,
         discarded,
         outcomes,
@@ -502,13 +504,13 @@ async def _process_reflection_event(
             raise ValueError("empty reflection response")
         outcomes = parse_reflection_response(result.text, events)
         async with write_lock:
-            applied, stale = await asyncio.to_thread(
+            applied, stale, stored_preferences = await asyncio.to_thread(
                 apply_reflection_outcomes,
                 events,
                 outcomes,
             )
             proposal = outcomes[0].proposal
-            if applied > 0 and proposal is not None:
+            if stored_preferences > 0 and proposal is not None:
                 log_event(
                     _LOGGER,
                     "INFO",
@@ -541,6 +543,7 @@ async def _process_reflection_event(
             event_count=len(events),
             applied_count=applied,
             stale_count=stale,
+            stored_preference_count=stored_preferences,
             elapsed_ms=round((time.time() - started_at) * 1000, 1),
             response_status_code=response_status_code,
             response_chars=response_chars,

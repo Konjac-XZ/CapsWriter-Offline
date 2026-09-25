@@ -44,6 +44,10 @@ dev = [
 addopts = "-s"
 pythonpath = ["."]
 
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+
 [tool.ruff.lint.per-file-ignores]
 "core_client.py" = ["E402"]
 

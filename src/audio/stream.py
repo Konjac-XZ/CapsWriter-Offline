@@ -299,7 +299,7 @@ def _watch_default_input() -> None:
         enumerator = AudioUtilities.GetDeviceEnumerator()
         notifications = DefaultInputNotifications(_wake.set)
         try:
-            enumerator.RegisterEndpointNotificationCallback(notifications)
+            getattr(enumerator, "RegisterEndpointNotificationCallback")(notifications)
             registered = True
         except Exception:
             _LOGGER.warning("默认输入设备通知不可用，已切换定期校验", exc_info=True)
@@ -332,7 +332,9 @@ def _watch_default_input() -> None:
     finally:
         try:
             if registered and enumerator is not None:
-                enumerator.UnregisterEndpointNotificationCallback(notifications)
+                getattr(enumerator, "UnregisterEndpointNotificationCallback")(
+                    notifications
+                )
         finally:
             try:
                 stream_close()

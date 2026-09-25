@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import logging
+import os
 import time
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -38,6 +39,8 @@ def _clean_base_url(url: str) -> str:
 def get_api_key() -> str:
     return (
         ps_get_str("api_key", env=("GEMINI_API_KEY", "GOOGLE_API_KEY"), default="")
+        or os.getenv("GEMINI_API_KEY")
+        or os.getenv("GOOGLE_API_KEY")
         or ""
     )
 

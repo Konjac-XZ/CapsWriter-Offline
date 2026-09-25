@@ -4,8 +4,8 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import AsyncIterable, Mapping
+from typing import Any, cast
 
 import litellm
 from litellm import acompletion
@@ -134,7 +134,7 @@ class LiteLLMPolishProvider:
                 error_detail=_safe_error_detail(exc),
             )
             if self._debug:
-                litellm._turn_on_debug()
+                getattr(litellm, "_turn_on_debug")()
                 raise
             result = PolishCompletionResult(None, 0)
 
@@ -269,7 +269,7 @@ class LiteLLMPolishProvider:
         response = await acompletion(**self._build_kwargs(request, stream=True))
         if not hasattr(response, "__aiter__"):
             raise TypeError("LiteLLM streaming response is not async iterable")
-        stream = response
+        stream = cast(AsyncIterable[Any], response)
         current_text = ""
         usage = None
         guard = HighConfidenceStreamGuard(request.source_text)

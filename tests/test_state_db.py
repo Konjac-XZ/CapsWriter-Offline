@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from pathlib import Path
 
 from src.infra import state_db
@@ -41,6 +42,50 @@ def test_migration_marker_is_persistent(monkeypatch, tmp_path: Path):
     assert state_db.migration_completed("legacy") is False
     state_db.mark_migration_completed("legacy")
     assert state_db.migration_completed("legacy") is True
+
+
+def test_schema_upgrade_protects_existing_manual_only_preferences(
+    monkeypatch, tmp_path: Path
+):
+    path = tmp_path / "state.db"
+    monkeypatch.setattr(state_db, "database_path", lambda: path)
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        database.execute(
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '6')"
+        )
+        database.execute(
+            "CREATE TABLE learned_preferences("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "canonical_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, "
+            "preferred_value TEXT NOT NULL, "
+            "avoid_values_json TEXT NOT NULL DEFAULT '[]', "
+            "confidence REAL NOT NULL, status TEXT NOT NULL, "
+            "evidence_count INTEGER NOT NULL DEFAULT 0, "
+            "created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+            "last_matched_at REAL, match_count INTEGER NOT NULL DEFAULT 0)"
+        )
+        database.execute(
+            "INSERT INTO learned_preferences("
+            "canonical_key, kind, preferred_value, confidence, status, "
+            "evidence_count, created_at, updated_at) "
+            "VALUES('manual', 'terminology', 'CapsWriter', 1, 'candidate', 0, 1, 1)"
+        )
+
+    with state_db.connection() as database:
+        row = database.execute(
+            "SELECT manual_override FROM learned_preferences "
+            "WHERE canonical_key = 'manual'"
+        ).fetchone()
+        suppression_table = database.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'preference_suppressions'"
+        ).fetchone()
+
+    assert row["manual_override"] == 1
+    assert suppression_table is not None
 
 
 def test_schema_upgrade_splits_preference_values_saved_with_cr(

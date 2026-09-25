@@ -60,8 +60,8 @@ def test_provider_pool_isolates_transport_configurations(_reset_provider_pool) -
 
     assert foreground is foreground_again
     assert reflection is not foreground
-    assert foreground.closed is False
-    assert reflection.closed is False
+    assert cast(_FakeProvider, foreground).closed is False
+    assert cast(_FakeProvider, reflection).closed is False
     assert len(_reset_provider_pool) == 2
 
 
@@ -111,8 +111,8 @@ def test_nonreused_provider_does_not_replace_or_close_cached_provider(
 
     assert cached is cached_again
     assert temporary is not cached
-    assert cached.closed is False
-    assert temporary.closed is False
+    assert cast(_FakeProvider, cached).closed is False
+    assert cast(_FakeProvider, temporary).closed is False
     assert len(_reset_provider_pool) == 2
 
 
@@ -129,8 +129,8 @@ def test_close_polish_provider_closes_every_cached_configuration(
 
     foreground, reflection = asyncio.run(exercise())
 
-    assert foreground.closed is True
-    assert reflection.closed is True
+    assert cast(_FakeProvider, foreground).closed is True
+    assert cast(_FakeProvider, reflection).closed is True
 
 
 def test_concurrent_gets_create_one_provider_per_key(_reset_provider_pool) -> None:
