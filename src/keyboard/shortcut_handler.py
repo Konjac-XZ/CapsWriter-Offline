@@ -564,7 +564,7 @@ def escape_abort_handler(e: keyboard.KeyboardEvent) -> bool:
         return True
     if escape_abort_pressed:
         return False
-    if not Cosmic.on:
+    if not Cosmic.on and not _has_unfinished_nonrecording_task():
         return True
 
     escape_abort_pressed = True

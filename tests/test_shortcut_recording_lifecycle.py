@@ -6,8 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 
+import src.audio.send_audio as send_audio_module
 from src.infra.cosmic import Cosmic
 from src.keyboard import shortcut_handler
+from src.transcribe.events import TranscriptionCancelledEvent
 
 
 class _RunningTask:
@@ -160,6 +162,86 @@ def test_escape_hook_suppresses_only_the_press_that_cancels(monkeypatch) -> None
     assert handler(key_up) is False
     assert handler(key_down) is True
     assert handler(key_up) is True
+
+
+@pytest.mark.parametrize("stage", ["transcribing", "polishing"])
+def test_escape_cancels_after_recording_stops(monkeypatch, stage: str) -> None:
+    abandon = Mock()
+    monkeypatch.setattr(shortcut_handler, "abandon_current_task", abandon)
+    monkeypatch.setattr(shortcut_handler, "gui_event", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(shortcut_handler, "escape_abort_pressed", False)
+    monkeypatch.setattr(Cosmic, "on", False)
+    monkeypatch.setattr(Cosmic, "active_task_id", "task")
+    monkeypatch.setattr(Cosmic, "transcribe_busy", stage == "transcribing")
+    monkeypatch.setattr(
+        Cosmic,
+        "active_send_task",
+        cast(Any, _RunningTask()) if stage == "transcribing" else None,
+    )
+    monkeypatch.setattr(
+        Cosmic,
+        "active_polish_task",
+        cast(Any, _RunningTask()) if stage == "polishing" else None,
+    )
+    key_down = shortcut_handler.keyboard.KeyboardEvent("down", 1, "esc")
+    key_up = shortcut_handler.keyboard.KeyboardEvent("up", 1, "esc")
+
+    assert shortcut_handler.escape_abort_handler(key_down) is False
+    assert shortcut_handler.escape_abort_handler(key_up) is False
+    abandon.assert_called_once_with()
+
+
+def test_escape_passes_through_when_idle(monkeypatch) -> None:
+    abandon = Mock()
+    monkeypatch.setattr(shortcut_handler, "abandon_current_task", abandon)
+    monkeypatch.setattr(shortcut_handler, "escape_abort_pressed", False)
+    monkeypatch.setattr(Cosmic, "on", False)
+    monkeypatch.setattr(Cosmic, "active_task_id", None)
+    monkeypatch.setattr(Cosmic, "transcribe_busy", False)
+    monkeypatch.setattr(Cosmic, "active_send_task", None)
+    monkeypatch.setattr(Cosmic, "active_polish_task", None)
+
+    assert (
+        shortcut_handler.escape_abort_handler(
+            shortcut_handler.keyboard.KeyboardEvent("down", 1, "esc")
+        )
+        is True
+    )
+    abandon.assert_not_called()
+
+
+def test_aborted_transcription_emits_terminal_cancel(monkeypatch) -> None:
+    async def scenario() -> None:
+        entered = asyncio.Event()
+
+        async def wait_for_audio(*_args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        output = asyncio.Queue()
+        monkeypatch.setattr(Cosmic, "queue_out", output, raising=False)
+        monkeypatch.setattr(Cosmic, "transcribe_busy", False)
+        monkeypatch.setattr(Cosmic, "active_task_id", None)
+        monkeypatch.setattr(Cosmic, "active_send_task", None)
+        monkeypatch.setattr(Cosmic, "abandon_requested", False)
+        monkeypatch.setattr(Cosmic, "abandoned_task_ids", set())
+        monkeypatch.setattr(send_audio_module, "_gather_audio_once", wait_for_audio)
+        monkeypatch.setattr(
+            send_audio_module, "get_tsf_speech_tip_bridge", lambda: Mock()
+        )
+
+        task = asyncio.create_task(send_audio_module.send_audio())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        event = output.get_nowait()
+        assert isinstance(event, TranscriptionCancelledEvent)
+        assert Cosmic.active_task_id == event.task_id
+        assert Cosmic.active_send_task is None
+
+    asyncio.run(scenario())
 
 
 def test_recording_shortcut_is_suppressed(monkeypatch) -> None:

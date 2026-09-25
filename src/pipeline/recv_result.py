@@ -449,6 +449,8 @@ async def _handle_failure(tsf_bridge, event: TranscriptionFailureEvent) -> None:
 
 async def _handle_cancelled(tsf_bridge, event: TranscriptionCancelledEvent) -> None:
     await _cancel_composition(tsf_bridge, event.task_id)
+    Cosmic.abandoned_task_ids.discard(event.task_id)
+    Cosmic.abandon_requested = False
     log_event(
         logger,
         "DEBUG",
@@ -470,7 +472,12 @@ async def recv_result() -> None:
                 await _handle_revision(tsf_bridge, event)
                 continue
             if isinstance(event, TranscriptionFinalEvent):
-                await _handle_final(tsf_bridge, event)
+                if event.task_id in Cosmic.abandoned_task_ids:
+                    await _cancel_composition(tsf_bridge, event.task_id)
+                    Cosmic.abandoned_task_ids.discard(event.task_id)
+                    Cosmic.abandon_requested = False
+                else:
+                    await _handle_final(tsf_bridge, event)
             elif isinstance(event, TranscriptionEmptyEvent):
                 await _handle_empty(tsf_bridge, event)
             elif isinstance(event, TranscriptionFailureEvent):

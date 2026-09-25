@@ -647,6 +647,7 @@ async def _gather_audio_once(
 
 async def send_audio():
     task_id = str(uuid.uuid1())
+    started_at = time.time()
     machine = TranscriptionTaskMachine(task_id, Cosmic.queue_out)
     await machine.begin()
     get_tsf_speech_tip_bridge().reset_route_log()
@@ -788,6 +789,14 @@ async def send_audio():
         )
         if message_queued:
             polish_prefetch_task = None
+    except asyncio.CancelledError:
+        if not machine.terminal:
+            now = time.time()
+            message_queued = await machine.cancel(
+                CancellationReason.USER_ABORT,
+                TranscriptionTiming(started_at, None, now),
+            )
+        raise
     except Exception as e:
         _emit_status_overlay("hide")
         log_exception(
@@ -815,6 +824,14 @@ async def send_audio():
             )
             message_queued = True
     finally:
+        if not machine.terminal and (
+            Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids
+        ):
+            now = time.time()
+            message_queued = await machine.cancel(
+                CancellationReason.USER_ABORT,
+                TranscriptionTiming(started_at, None, now),
+            )
         if archive_task is not None:
             try:
                 await asyncio.shield(archive_task)
