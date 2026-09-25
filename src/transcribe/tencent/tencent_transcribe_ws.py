@@ -33,7 +33,7 @@ from src.provider.provider_settings import (
     get_int as ps_get_int,
     get_str as ps_get_str,
 )
-from src.transcribe.contracts import PreparedRequestExtensions
+from src.transcribe.contracts import BackendProjection, PreparedRequestExtensions
 from src.transcribe.streaming import StreamingTranscriptionSession
 
 if TYPE_CHECKING:
@@ -108,21 +108,47 @@ def should_emit_deltas() -> bool:
     )
 
 
-def query_options_from_extensions(
+def _tencent_projection(
     extensions: PreparedRequestExtensions,
-) -> dict[str, int]:
-    """Extract allowlisted Tencent query fields from a prepared projection."""
+) -> BackendProjection | None:
     for projection in extensions.backend_projections:
         slug = (projection.target.provider_slug or "").strip().casefold()
         profile_id = projection.target.profile_id.strip().casefold()
         if slug != "tencent" and not profile_id.startswith("tencent"):
             continue
+        return projection
+    return None
+
+
+def query_options_from_extensions(
+    extensions: PreparedRequestExtensions,
+) -> dict[str, int]:
+    """Extract allowlisted Tencent query fields from a prepared projection."""
+    projection = _tencent_projection(extensions)
+    if projection is not None:
         return {
             key: int(value)
             for key, value in projection.payload.items()
             if key in _EXTENSION_QUERY_FIELDS
         }
     return {}
+
+
+def context_message_from_extensions(
+    extensions: PreparedRequestExtensions,
+) -> dict[str, Any] | None:
+    projection = _tencent_projection(extensions)
+    if projection is None:
+        return None
+    value = projection.payload.get("context_message")
+    if not isinstance(value, Mapping) or value.get("context_type") != "context":
+        return None
+    message: dict[str, Any] = {"context_type": "context"}
+    if isinstance(value.get("hotword_list"), str):
+        message["hotword_list"] = value["hotword_list"]
+    if isinstance(value.get("prompt"), list):
+        message["prompt"] = value["prompt"]
+    return message if len(message) > 1 else None
 
 
 def build_query_params(
@@ -286,6 +312,11 @@ class TencentStreamingSession(StreamingTranscriptionSession):
                 self._websocket.recv(), timeout=get_timeout_seconds()
             )
             parse_message(handshake)
+            context_message = context_message_from_extensions(self._extensions)
+            if context_message is not None:
+                await self._websocket.send(
+                    json.dumps(context_message, ensure_ascii=False)
+                )
         except BaseException:
             await self._close()
             raise

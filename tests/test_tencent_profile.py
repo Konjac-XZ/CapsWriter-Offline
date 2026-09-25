@@ -47,14 +47,14 @@ def _target() -> BackendTarget:
     )
 
 
-def test_preview_capabilities_do_not_inherit_old_engine_hotwords():
+def test_preview_capabilities_include_context_and_hotwords():
     profile = TENCENT_PROFILES["tencent.hy-asr-3.0-preview"]
 
     capabilities = profile.capabilities(_target(), _model())
 
-    assert capabilities.background.status is SupportStatus.UNSUPPORTED
-    assert capabilities.text_context.status is SupportStatus.UNSUPPORTED
-    assert capabilities.hotwords.status is SupportStatus.UNSUPPORTED
+    assert capabilities.background.status is SupportStatus.GUARANTEED
+    assert capabilities.text_context.status is SupportStatus.GUARANTEED
+    assert capabilities.hotwords.status is SupportStatus.CONDITIONAL
     assert capabilities.language_hints.status is SupportStatus.UNSUPPORTED
     assert (
         capabilities.output_options["timestamps.sentence"].status
@@ -69,7 +69,7 @@ def test_preview_capabilities_do_not_inherit_old_engine_hotwords():
     )
     assert (
         capabilities.output_options["endpointing.enabled"].status
-        is SupportStatus.GUARANTEED
+        is SupportStatus.UNSUPPORTED
     )
     assert (
         capabilities.output_options["endpointing.silence_ms"].status
@@ -77,7 +77,7 @@ def test_preview_capabilities_do_not_inherit_old_engine_hotwords():
     )
 
 
-def test_preview_projection_encodes_only_documented_current_controls():
+def test_preview_projection_encodes_context_and_hotwords():
     profile = TENCENT_PROFILES["tencent"]
     context = RecognitionContext(
         background="medical consultation",
@@ -103,22 +103,35 @@ def test_preview_projection_encodes_only_documented_current_controls():
     projection = profile.project(_target(), _model(), context, options)
 
     assert dict(projection.payload) == {
+        "context_message": {
+            "context_type": "context",
+            "hotword_list": "CapsWriter|11",
+            "prompt": [
+                {
+                    "context_type": "scene",
+                    "context_data": [{"text": "medical consultation"}],
+                },
+                {
+                    "context_type": "scene",
+                    "context_data": [{"text": "existing note"}],
+                },
+            ],
+        },
         "filter_punc": 1,
         "convert_num_mode": 1,
         "filter_modal": 1,
-        "needvad": 1,
     }
     assert set(projection.report.encoded) == {
-        "options.punctuation",
-        "options.text_normalization",
-        "options.disfluency_removal",
-        "options.endpointing.enabled",
-    }
-    assert set(projection.report.unsupported) == {
         "background",
         "text_context",
         "hotwords",
+        "options.punctuation",
+        "options.text_normalization",
+        "options.disfluency_removal",
+    }
+    assert set(projection.report.unsupported) == {
         "language_hints",
+        "options.endpointing.enabled",
         "options.timestamps.word",
         "options.diarization",
         "options.audio_events",
@@ -126,7 +139,12 @@ def test_preview_projection_encodes_only_documented_current_controls():
         "options.endpointing.sensitivity",
         "options.endpointing.semantic",
     }
-    assert "hotword_list" not in projection.payload
+    assert (
+        tencent.context_message_from_extensions(
+            PreparedRequestExtensions(backend_projections=(projection,))
+        )
+        == projection.payload["context_message"]
+    )
     assert "hotword_id" not in projection.payload
     assert "vad_silence_time" not in projection.payload
     assert "word_info" not in projection.payload

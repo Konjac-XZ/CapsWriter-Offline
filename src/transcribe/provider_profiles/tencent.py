@@ -1,10 +1,4 @@
-"""Tencent Hy-ASR backend profile.
-
-The realtime API documents hotword and context parameters for older engines,
-but explicitly says those controls are not yet available for
-``Hy-ASR-3.0-preview``.  Keep the preview profile fail-closed instead of
-assuming that a parameter accepted by another Tencent engine also works here.
-"""
+"""Tencent Hy-ASR backend profile."""
 
 from __future__ import annotations
 
@@ -13,17 +7,58 @@ from src.transcribe.contracts import (
     BackendProjection,
     BackendTarget,
     FeatureSupport,
+    HintStrength,
     MappingKind,
     ProjectionReport,
     RecognitionContext,
     RecognitionOptions,
     SupportStatus,
+    TextContextKind,
     TimestampGranularity,
     TranscriptionCapabilities,
 )
 
 _TARGET_SLUGS = ("tencent",)
 _PREVIEW_MODEL = "hy-asr-3.0-preview"
+_MAX_HOTWORDS = 128
+_HOTWORD_WEIGHTS = {
+    HintStrength.NORMAL: 5,
+    HintStrength.HIGH: 10,
+    HintStrength.CRITICAL: 11,
+}
+
+
+def _hotword_list(context: RecognitionContext) -> tuple[str, bool]:
+    words: dict[str, int] = {}
+    omitted = False
+    for hint in context.hotwords:
+        word = hint.text.strip()
+        if (
+            len(word) > 30
+            or sum("\u4e00" <= char <= "\u9fff" for char in word) > 10
+            or any(char.isspace() or char in ",|" for char in word)
+        ):
+            omitted = True
+            continue
+        if word not in words and len(words) >= _MAX_HOTWORDS:
+            omitted = True
+            continue
+        words[word] = max(words.get(word, 0), _HOTWORD_WEIGHTS[hint.strength])
+    return ",".join(f"{word}|{weight}" for word, weight in words.items()), omitted
+
+
+def _context_prompt(context: RecognitionContext) -> list[dict[str, object]]:
+    prompts: list[dict[str, object]] = []
+    if context.background:
+        prompts.append(
+            {"context_type": "scene", "context_data": [{"text": context.background}]}
+        )
+    for item in context.text_items:
+        prompt_type = "domain" if item.kind is TextContextKind.DOMAIN else "scene"
+        prompts.append(
+            {"context_type": prompt_type, "context_data": [{"text": item.text}]}
+        )
+    return prompts
 
 
 def _support(
@@ -52,15 +87,24 @@ class TencentHyAsrPreviewProfile:
         if not is_preview:
             return TranscriptionCapabilities.none()
 
-        unavailable_until_opened = _support(
-            SupportStatus.UNSUPPORTED,
-            reason="Hy-ASR-3.0-preview documentation says this is not open yet",
-            model=model.upstream_model,
-        )
         return TranscriptionCapabilities(
-            background=unavailable_until_opened,
-            text_context=unavailable_until_opened,
-            hotwords=unavailable_until_opened,
+            background=_support(
+                SupportStatus.GUARANTEED,
+                MappingKind.LOSSY,
+                upstream_field="prompt[].context_data[].text",
+            ),
+            text_context=_support(
+                SupportStatus.GUARANTEED,
+                MappingKind.LOSSY,
+                upstream_field="prompt[].context_data[].text",
+            ),
+            hotwords=_support(
+                SupportStatus.CONDITIONAL,
+                MappingKind.LOSSY,
+                upstream_field="hotword_list",
+                max_words=_MAX_HOTWORDS,
+                max_chars_per_word=30,
+            ),
             language_hints=_support(
                 SupportStatus.UNSUPPORTED,
                 reason=(
@@ -109,9 +153,8 @@ class TencentHyAsrPreviewProfile:
                 ),
                 "audio_events": _support(SupportStatus.UNSUPPORTED),
                 "endpointing.enabled": _support(
-                    SupportStatus.GUARANTEED,
-                    MappingKind.NATIVE,
-                    upstream_field="needvad",
+                    SupportStatus.UNSUPPORTED,
+                    reason="Hy-ASR-3.0-preview documentation excludes VAD",
                 ),
                 "endpointing.silence_ms": _support(
                     SupportStatus.UNSUPPORTED,
@@ -136,9 +179,10 @@ class TencentHyAsrPreviewProfile:
         context: RecognitionContext,
         options: RecognitionOptions,
     ) -> BackendProjection:
-        payload: dict[str, int] = {}
+        payload: dict[str, object] = {}
         encoded: list[str] = []
         conditional: list[str] = []
+        omitted: list[str] = []
         unsupported: list[str] = []
 
         is_preview = model.upstream_model.strip().casefold() == _PREVIEW_MODEL
@@ -152,12 +196,24 @@ class TencentHyAsrPreviewProfile:
                 ),
             )
 
-        if context.background:
-            unsupported.append("background")
-        if context.text_items:
-            unsupported.append("text_context")
-        if context.hotwords:
-            unsupported.append("hotwords")
+        content: dict[str, object] = {"context_type": "context"}
+        prompt = _context_prompt(context)
+        if prompt:
+            content["prompt"] = prompt
+            if context.background:
+                encoded.append("background")
+            if context.text_items:
+                encoded.append("text_context")
+            conditional.append("text_context:types mapped to scene or domain")
+        hotwords, hotwords_omitted = _hotword_list(context)
+        if hotwords:
+            content["hotword_list"] = hotwords
+            encoded.append("hotwords")
+            conditional.append("hotwords:strength mapped to Tencent weights")
+        if hotwords_omitted:
+            omitted.append("hotwords")
+        if len(content) > 1:
+            payload["context_message"] = content
         if context.language_hints:
             unsupported.append("language_hints")
 
@@ -195,8 +251,7 @@ class TencentHyAsrPreviewProfile:
         endpointing = options.endpointing
         if endpointing is not None:
             if endpointing.enabled is not None:
-                payload["needvad"] = int(endpointing.enabled)
-                encoded.append("options.endpointing.enabled")
+                unsupported.append("options.endpointing.enabled")
             if endpointing.silence_ms is not None:
                 unsupported.append("options.endpointing.silence_ms")
             if endpointing.sensitivity is not None:
@@ -209,6 +264,7 @@ class TencentHyAsrPreviewProfile:
             payload=payload,
             report=ProjectionReport(
                 encoded=tuple(encoded),
+                omitted=tuple(omitted),
                 conditional=tuple(conditional),
                 unsupported=tuple(unsupported),
                 target_slug=target.provider_slug,
