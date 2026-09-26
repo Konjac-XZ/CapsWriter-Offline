@@ -128,8 +128,13 @@ def test_polish_context_allows_litellm_to_resolve_credentials(
     assert context.base_url is None
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["openai/mimo-v2.5", "openai/doubao-seed-2-0-lite-260428"],
+)
 def test_litellm_nonstream_forwards_unified_request_options(
     monkeypatch: pytest.MonkeyPatch,
+    model: str,
 ) -> None:
     import src.polish.providers.litellm_provider as litellm_provider
 
@@ -162,13 +167,13 @@ def test_litellm_nonstream_forwards_unified_request_options(
     result = asyncio.run(
         provider.complete(
             PolishCompletionRequest(
-                model="openai/mimo-v2.5",
+                model=model,
                 messages=[{"role": "user", "content": "data"}],
                 temperature=1,
                 max_output_tokens=2048,
                 stream=False,
                 response_format={"type": "json_object"},
-                thinking={"type": "enabled"},
+                thinking={"type": "disabled"},
             )
         )
     )
@@ -180,7 +185,7 @@ def test_litellm_nonstream_forwards_unified_request_options(
     assert calls == [
         {
             "provider": {"sort": "latency"},
-            "model": "openai/mimo-v2.5",
+            "model": model,
             "messages": [{"role": "user", "content": "data"}],
             "stream": False,
             "timeout": 12.5,
@@ -189,7 +194,7 @@ def test_litellm_nonstream_forwards_unified_request_options(
             "temperature": 1,
             "max_tokens": 2048,
             "response_format": {"type": "json_object"},
-            "extra_body": {"thinking": {"type": "enabled"}},
+            "extra_body": {"thinking": {"type": "disabled"}},
         }
     ]
 
@@ -320,7 +325,7 @@ def test_litellm_debug_mode_turns_on_debug_and_propagates_stream_error(
     assert turned_on == [True]
 
 
-def test_mimo_foreground_reasoning_is_disabled() -> None:
+def test_gateway_foreground_reasoning_is_disabled() -> None:
     from src.polish.llm_polish import _foreground_reasoning_options
 
     for model in (
@@ -329,6 +334,7 @@ def test_mimo_foreground_reasoning_is_disabled() -> None:
         "openai/mimo-v2.6-flash",
         "openai/mimo-v2.6-pro",
         "openai/deepseek-flash",
+        "openai/doubao-seed-2-0-lite-260428",
     ):
         assert _foreground_reasoning_options(model) == (
             None,

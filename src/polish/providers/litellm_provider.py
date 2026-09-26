@@ -249,6 +249,7 @@ class LiteLLMPolishProvider:
                 "mimo-v2.6-flash",
                 "mimo-v2.6-pro",
                 "deepseek-flash",
+                "doubao-seed-2-0-lite-260428",
             }:
                 extra_body["thinking"] = dict(request.thinking)
             else:

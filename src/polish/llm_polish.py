@@ -1554,6 +1554,7 @@ def _foreground_reasoning_options(
         "mimo-v2.6-flash",
         "mimo-v2.6-pro",
         "deepseek-flash",
+        "doubao-seed-2-0-lite-260428",
     }:
         return None, {"thinking": {"type": "disabled"}}
     try:
