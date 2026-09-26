@@ -327,13 +327,14 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         int limit,
         int offset,
         string status,
+        string review,
         string sort,
         string query,
         CancellationToken cancellationToken = default)
     {
         JsonElement result = await SendCommandAsync(
             "get_learned_preferences",
-            new { limit, offset, status, sort, query },
+            new { limit, offset, status, review, sort, query },
             cancellationToken);
         return result.Deserialize<LearnedPreferencesResult>()
             ?? throw new InvalidDataException("Python 后端返回了无效偏好列表");
@@ -376,6 +377,15 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         SendCommandAsync(
             "delete_learned_preference",
             new { preference_id = preferenceId },
+            cancellationToken);
+
+    public Task<JsonElement> SetLearnedPreferenceReviewedAsync(
+        int preferenceId,
+        bool reviewed,
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync(
+            "set_learned_preference_reviewed",
+            new { preference_id = preferenceId, reviewed },
             cancellationToken);
 
     public Task<JsonElement> ClearPersonalizationAsync(

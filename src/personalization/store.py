@@ -10,7 +10,7 @@ import re
 import sqlite3
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from typing import Iterable, Sequence
 
@@ -530,6 +530,20 @@ def _upsert_preference(
 ) -> int | None:
     if proposal.kind not in ALLOWED_PREFERENCE_KINDS:
         raise ValueError(f"unsupported preference kind: {proposal.kind}")
+    original = database.execute(
+        "SELECT kind FROM learned_preferences "
+        "WHERE preferred_value = ? COLLATE BINARY "
+        "ORDER BY created_at, id LIMIT 1",
+        (proposal.preferred_value,),
+    ).fetchone()
+    if original is not None and original["kind"] != proposal.kind:
+        _LOGGER.debug(
+            "Using original preference kind for %r: %s instead of %s",
+            proposal.preferred_value,
+            original["kind"],
+            proposal.kind,
+        )
+        proposal = replace(proposal, kind=str(original["kind"]))
     canonical_key = _canonical_key(proposal)
     if database.execute(
         "SELECT 1 FROM preference_suppressions WHERE canonical_key = ?",
@@ -1076,6 +1090,7 @@ def get_learned_preferences_snapshot(
     limit: int = 500,
     offset: int = 0,
     status: str = "all",
+    review: str = "all",
     sort: str = "usage_desc",
     query: str = "",
 ) -> dict[str, object]:
@@ -1085,6 +1100,9 @@ def get_learned_preferences_snapshot(
     safe_status = status.strip().lower()
     if safe_status != "all" and safe_status not in ALLOWED_PREFERENCE_STATUSES:
         raise ValueError("unsupported preference status")
+    safe_review = review.strip().lower()
+    if safe_review not in {"all", "reviewed", "unreviewed"}:
+        raise ValueError("unsupported preference review")
     order_by = {
         "usage_desc": "match_count DESC, updated_at DESC, id DESC",
         "updated_desc": "updated_at DESC, id DESC",
@@ -1097,6 +1115,9 @@ def get_learned_preferences_snapshot(
     if safe_status != "all":
         conditions.append("status = ?")
         query_parameters.append(safe_status)
+    if safe_review != "all":
+        conditions.append("user_reviewed = ?")
+        query_parameters.append(1 if safe_review == "reviewed" else 0)
     safe_query = query.strip()[:200]
     if safe_query:
         escaped_query = (
@@ -1126,7 +1147,7 @@ def get_learned_preferences_snapshot(
         )
         rows = database.execute(
             "SELECT id, kind, preferred_value, avoid_values_json, "
-            "status, evidence_count, created_at, updated_at, last_matched_at, "
+            "status, user_reviewed, evidence_count, created_at, updated_at, last_matched_at, "
             "match_count FROM learned_preferences "
             f"{where_clause} ORDER BY {order_by} LIMIT ? OFFSET ?",
             (*query_parameters, safe_limit, safe_offset),
@@ -1169,6 +1190,7 @@ def get_learned_preferences_snapshot(
                 "avoid_values": avoid_values,
                 "keywords": keywords_by_preference.get(preference_id, []),
                 "status": str(row["status"]),
+                "user_reviewed": bool(row["user_reviewed"]),
                 "evidence_count": int(row["evidence_count"]),
                 "created_at": float(row["created_at"]),
                 "updated_at": float(row["updated_at"]),
@@ -1264,8 +1286,8 @@ def create_learned_preference(
         cursor = database.execute(
             "INSERT INTO learned_preferences("
             "canonical_key, kind, preferred_value, avoid_values_json, confidence, "
-            "status, manual_override, evidence_count, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, 1, ?, 1, 0, ?, ?)",
+            "status, manual_override, user_reviewed, evidence_count, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, 1, ?, 1, 1, 0, ?, ?)",
             (
                 canonical_key,
                 safe_kind,
@@ -1304,6 +1326,23 @@ def create_learned_preference(
             )
         database.commit()
     return preference_id
+
+
+def set_learned_preference_reviewed(preference_id: int, reviewed: bool) -> None:
+    """Set a preference's user review flag without changing its learning status."""
+    safe_id = int(preference_id)
+    if safe_id <= 0:
+        raise ValueError("preference_id must be positive")
+    if not isinstance(reviewed, bool):
+        raise ValueError("reviewed must be a boolean")
+    with state_db.connection() as database:
+        cursor = database.execute(
+            "UPDATE learned_preferences SET user_reviewed = ? WHERE id = ?",
+            (int(reviewed), safe_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("learned preference does not exist")
+        database.commit()
 
 
 def update_learned_preference(

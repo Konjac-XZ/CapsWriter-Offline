@@ -38,7 +38,7 @@ public sealed partial class ReflectionPage : Page
         _preferenceSearchTimer.Interval = TimeSpan.FromMilliseconds(300);
         _preferenceSearchTimer.IsRepeating = false;
         _preferenceSearchTimer.Tick += PreferenceSearchTimer_Tick;
-        StatusFilter.SelectedIndex = 1;
+        ReviewFilter.SelectedIndex = 0;
         PreferenceSort.SelectedIndex = 0;
         _preferenceControlsReady = true;
     }
@@ -287,6 +287,18 @@ public sealed partial class ReflectionPage : Page
             "删除偏好失败");
     }
 
+    private async void ToggleReview_Click(object sender, RoutedEventArgs e)
+    {
+        LearnedPreferenceState? preference = FindPreference(sender);
+        if (preference is null || _mutatingPreferences)
+        {
+            return;
+        }
+        await RunPreferenceMutationAsync(
+            () => _client.SetLearnedPreferenceReviewedAsync(preference.Id, !preference.UserReviewed),
+            "更新审核状态失败");
+    }
+
     private async void AddPreference_Click(object sender, RoutedEventArgs e)
     {
         if (_mutatingPreferences)
@@ -419,7 +431,7 @@ public sealed partial class ReflectionPage : Page
         try
         {
             await operation();
-            await LoadPreferencesAsync();
+            await LoadPreferencesAsync(Math.Max(PreferencePageSize, _allPreferences.Count));
         }
         catch (Exception exception)
         {
@@ -499,7 +511,7 @@ public sealed partial class ReflectionPage : Page
         {
             PreferencesProgress.IsActive = true;
         }
-        StatusFilter.IsEnabled = false;
+        ReviewFilter.IsEnabled = false;
         PreferenceSort.IsEnabled = false;
         if (!preserveExistingOnFailure)
         {
@@ -507,12 +519,13 @@ public sealed partial class ReflectionPage : Page
         }
         try
         {
-            string status = SelectedTag(StatusFilter, "all");
+            string review = SelectedTag(ReviewFilter, "unreviewed");
             string sort = SelectedTag(PreferenceSort, "updated_desc");
             LearnedPreferencesResult result = await _client.GetLearnedPreferencesAsync(
                 Math.Clamp(requestedCount, PreferencePageSize, 500),
                 0,
-                status,
+                "all",
+                review,
                 sort,
                 PreferenceSearchBox.Text.Trim());
             if (!showProgress && !_pageLoaded)
@@ -564,14 +577,14 @@ public sealed partial class ReflectionPage : Page
             {
                 PreferencesProgress.IsActive = false;
             }
-            StatusFilter.IsEnabled = true;
+            ReviewFilter.IsEnabled = true;
             PreferenceSort.IsEnabled = true;
             _loadingPreferences = false;
             TryStartAutomaticPreferenceRefresh();
         }
     }
 
-    private async void StatusFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private async void ReviewFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_preferenceControlsReady)
         {
@@ -590,7 +603,7 @@ public sealed partial class ReflectionPage : Page
     private void OpenPreferenceSearch_Click(object sender, RoutedEventArgs e)
     {
         OpenPreferenceSearchButton.Visibility = Visibility.Collapsed;
-        StatusFilter.Visibility = Visibility.Collapsed;
+        ReviewFilter.Visibility = Visibility.Collapsed;
         PreferenceSort.Visibility = Visibility.Collapsed;
         PreferenceSearchPanel.Visibility = Visibility.Visible;
         PreferenceSearchBox.Focus(FocusState.Programmatic);
@@ -603,7 +616,7 @@ public sealed partial class ReflectionPage : Page
         PreferenceSearchBox.Text = string.Empty;
         PreferenceSearchPanel.Visibility = Visibility.Collapsed;
         OpenPreferenceSearchButton.Visibility = Visibility.Visible;
-        StatusFilter.Visibility = Visibility.Visible;
+        ReviewFilter.Visibility = Visibility.Visible;
         PreferenceSort.Visibility = Visibility.Visible;
         if (hadQuery)
         {
@@ -650,14 +663,15 @@ public sealed partial class ReflectionPage : Page
         }
         _loadingPreferences = true;
         PreferencesProgress.IsActive = true;
-        StatusFilter.IsEnabled = false;
+        ReviewFilter.IsEnabled = false;
         PreferenceSort.IsEnabled = false;
         try
         {
             LearnedPreferencesResult result = await _client.GetLearnedPreferencesAsync(
                 PreferencePageSize,
                 _allPreferences.Count,
-                SelectedTag(StatusFilter, "all"),
+                "all",
+                SelectedTag(ReviewFilter, "unreviewed"),
                 SelectedTag(PreferenceSort, "updated_desc"),
                 PreferenceSearchBox.Text.Trim());
             _allPreferences = _allPreferences
@@ -681,7 +695,7 @@ public sealed partial class ReflectionPage : Page
         finally
         {
             PreferencesProgress.IsActive = false;
-            StatusFilter.IsEnabled = true;
+            ReviewFilter.IsEnabled = true;
             PreferenceSort.IsEnabled = true;
             _loadingPreferences = false;
             TryStartAutomaticPreferenceRefresh();
@@ -692,7 +706,7 @@ public sealed partial class ReflectionPage : Page
     {
         DisplayedPreferenceCountText.Text = $"{Preferences.Count} / {_filteredPreferenceTotal}";
         bool hasFilter = !string.IsNullOrWhiteSpace(PreferenceSearchBox.Text)
-            || !string.Equals(SelectedTag(StatusFilter, "all"), "all", StringComparison.Ordinal);
+            || !string.Equals(SelectedTag(ReviewFilter, "unreviewed"), "all", StringComparison.Ordinal);
         EmptyPreferencesText.Text = hasFilter ? "没有匹配的偏好" : "还没有学习到偏好";
         EmptyPreferencesText.Visibility = Preferences.Count == 0
             ? Visibility.Visible
@@ -793,6 +807,7 @@ public sealed partial class ReflectionPage : Page
         && left.AvoidValues.SequenceEqual(right.AvoidValues)
         && left.Keywords.SequenceEqual(right.Keywords)
         && left.Status == right.Status
+        && left.UserReviewed == right.UserReviewed
         && left.EvidenceCount == right.EvidenceCount
         && left.CreatedAt == right.CreatedAt
         && left.UpdatedAt == right.UpdatedAt

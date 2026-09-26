@@ -8,6 +8,7 @@ from src.infra import state_db
 from src.personalization.store import (
     PreferenceProposal,
     ReflectionOutcome,
+    _canonical_key,
     apply_reflection_outcomes,
     clear_personalization_data,
     create_learned_preference,
@@ -19,6 +20,7 @@ from src.personalization.store import (
     record_correction,
     record_preference_usage,
     search_preferences,
+    set_learned_preference_reviewed,
     update_learned_preference,
 )
 
@@ -119,6 +121,7 @@ def test_learned_preferences_snapshot_returns_displayable_details():
     assert item["preferred_value"] == "TypeScript"
     assert item["avoid_values"] == ["Type Script"]
     assert item["status"] == "active"
+    assert item["user_reviewed"] is False
     assert item["evidence_count"] == 1
     assert item["keywords"] == ["Type Script"]
     assert "private raw text" not in repr(snapshot)
@@ -188,10 +191,112 @@ def test_learned_preferences_snapshot_pages_filters_and_sorts():
     ] == ["Bravo", "Zulu", "alpha"]
 
 
-@pytest.mark.parametrize("field,value", [("status", "unknown"), ("sort", "unknown")])
+@pytest.mark.parametrize(
+    "field,value", [("status", "unknown"), ("review", "unknown"), ("sort", "unknown")]
+)
 def test_learned_preferences_snapshot_rejects_unknown_query_options(field, value):
     with pytest.raises(ValueError, match=f"unsupported preference {field}"):
         get_learned_preferences_snapshot(**{field: value})
+
+
+def test_review_status_filters_and_preserves_matching_and_edits():
+    _reflect_preference("review-auto", _proposal(), 10)
+    automatic = cast(
+        list[dict[str, object]], get_learned_preferences_snapshot()["items"]
+    )[0]
+    automatic_id = int(cast(int, automatic["id"]))
+    manual_id = create_learned_preference(
+        kind="terminology",
+        preferred_value="CapsWriter",
+        avoid_values=("Caps Writer",),
+        keywords=("Caps Writer",),
+        status="active",
+    )
+
+    assert automatic["user_reviewed"] is False
+    assert get_learned_preferences_snapshot(review="unreviewed")["filtered_total"] == 1
+    assert get_learned_preferences_snapshot(review="reviewed")["filtered_total"] == 1
+    assert search_preferences("Type Script")[0].id == automatic_id
+
+    set_learned_preference_reviewed(automatic_id, True)
+    assert get_learned_preferences_snapshot(review="reviewed")["filtered_total"] == 2
+    second_reviewed_page = get_learned_preferences_snapshot(
+        review="reviewed", limit=1, offset=1
+    )
+    assert len(cast(list[dict[str, object]], second_reviewed_page["items"])) == 1
+    _reflect_preference("review-auto-again", _proposal(), 20)
+    automatic_after = cast(
+        list[dict[str, object]],
+        get_learned_preferences_snapshot(query="TypeScript")["items"],
+    )[0]
+    assert automatic_after["user_reviewed"] is True
+
+    set_learned_preference_reviewed(manual_id, False)
+    update_learned_preference(
+        preference_id=manual_id,
+        kind="terminology",
+        preferred_value="CapsWriter",
+        avoid_values=("Caps Writer",),
+        keywords=("Caps Writer",),
+        status="active",
+    )
+    assert get_learned_preferences_snapshot(review="unreviewed")["filtered_total"] == 1
+    assert search_preferences("Caps Writer")[0].id == manual_id
+    with pytest.raises(ValueError, match="does not exist"):
+        set_learned_preference_reviewed(999999, True)
+    with pytest.raises(ValueError, match="boolean"):
+        set_learned_preference_reviewed(manual_id, cast(bool, 1))
+
+
+def test_reflection_merges_new_kind_into_original_preference():
+    _reflect_preference("first-kind", _proposal(kind="terminology"), 10)
+    original = cast(
+        list[dict[str, object]], get_learned_preferences_snapshot()["items"]
+    )[0]
+    original_id = int(cast(int, original["id"]))
+    incoming = PreferenceProposal(
+        kind="spelling",
+        preferred_value="TypeScript",
+        avoid_values=("TypeS cript",),
+        keywords=("TypeS cript",),
+    )
+    with state_db.connection() as database:
+        database.execute(
+            "INSERT INTO preference_suppressions(canonical_key, created_at) "
+            "VALUES(?, ?)",
+            (_canonical_key(incoming), 15),
+        )
+        database.commit()
+
+    _reflect_preference("second-kind", incoming, 20)
+    _reflect_preference("third-kind", _proposal(kind="casing"), 30)
+
+    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    assert len(items) == 1
+    assert items[0]["id"] == original_id
+    assert items[0]["kind"] == "terminology"
+    assert items[0]["avoid_values"] == ["Type Script", "TypeS cript"]
+    assert items[0]["evidence_count"] == 3
+    assert items[0]["user_reviewed"] is False
+    assert search_preferences("TypeS cript")[0].id == original_id
+
+
+def test_reflection_does_not_duplicate_manually_managed_original_kind():
+    original_id = create_learned_preference(
+        kind="terminology",
+        preferred_value="TypeScript",
+        avoid_values=("Type Script",),
+        keywords=("Type Script",),
+        status="active",
+    )
+
+    _reflect_preference("manual-original", _proposal(kind="spelling"), 10)
+
+    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    assert len(items) == 1
+    assert items[0]["id"] == original_id
+    assert items[0]["kind"] == "terminology"
+    assert items[0]["evidence_count"] == 0
 
 
 def test_learned_preferences_snapshot_searches_visible_preference_fields():

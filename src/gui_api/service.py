@@ -48,6 +48,7 @@ from src.personalization.store import (
     create_learned_preference,
     delete_learned_preference,
     get_learned_preferences_snapshot,
+    set_learned_preference_reviewed,
     update_learned_preference,
 )
 from src.polish.session_constraint import (
@@ -189,6 +190,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
             limit=int(payload.get("limit", 500)),
             offset=int(payload.get("offset", 0)),
             status=str(payload.get("status", "all")),
+            review=str(payload.get("review", "all")),
             sort=str(payload.get("sort", "usage_desc")),
             query=str(payload.get("query", "")),
         )
@@ -230,6 +232,15 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         if not deleted:
             raise ValueError("learned preference does not exist")
         return {"deleted": preference_id}
+    if command == "set_learned_preference_reviewed":
+        preference_id = int(payload.get("preference_id", 0))
+        reviewed = payload.get("reviewed")
+        if not isinstance(reviewed, bool):
+            raise ValueError("reviewed must be a boolean")
+        await asyncio.to_thread(
+            set_learned_preference_reviewed, preference_id, reviewed
+        )
+        return {"updated": preference_id, "user_reviewed": reviewed}
     if command == "clear_personalization":
         return await asyncio.to_thread(clear_personalization_data)
     if command == "inspect_tsf_dll_versions":

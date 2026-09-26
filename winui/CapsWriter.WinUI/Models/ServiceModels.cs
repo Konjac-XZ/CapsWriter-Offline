@@ -250,6 +250,9 @@ public sealed class LearnedPreferenceState
     [JsonPropertyName("status")]
     public string Status { get; set; } = string.Empty;
 
+    [JsonPropertyName("user_reviewed")]
+    public bool UserReviewed { get; set; }
+
     [JsonPropertyName("evidence_count")]
     public int EvidenceCount { get; set; }
 
@@ -286,6 +289,11 @@ public sealed class LearnedPreferenceState
     };
 
     public string StatusAndKind => $"{StatusLabel} · {KindLabel}";
+    public string ReviewToggleLabel => UserReviewed
+        ? "用户已审核，点击标记为未审核"
+        : "用户未审核，点击标记为已审核";
+    public Visibility ReviewedIconVisibility => UserReviewed ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility UnreviewedIconVisibility => UserReviewed ? Visibility.Collapsed : Visibility.Visible;
     public string AvoidSummary => $"避免：{string.Join("、", AvoidValues)}";
     public string KeywordSummary => $"关键词：{string.Join("、", Keywords)}";
     public Visibility AvoidVisibility => AvoidValues.Count > 0 ? Visibility.Visible : Visibility.Collapsed;

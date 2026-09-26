@@ -17,7 +17,7 @@ from src.infra.runtime_logging import application_data_directory
 
 STATE_DIRECTORY_NAME = "State"
 DATABASE_FILE_NAME = "capswriter.db"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 _schema_lock = threading.Lock()
 _initialized_paths: set[Path] = set()
 
@@ -114,6 +114,7 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
                 confidence REAL NOT NULL,
                 status TEXT NOT NULL,
                 manual_override INTEGER NOT NULL DEFAULT 0,
+                user_reviewed INTEGER NOT NULL DEFAULT 0,
                 evidence_count INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
@@ -209,6 +210,12 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             "manual_override",
             "INTEGER NOT NULL DEFAULT 0",
         )
+        _ensure_column(
+            database,
+            "learned_preferences",
+            "user_reviewed",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
         schema_version_row = database.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()
@@ -223,6 +230,8 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
                 "UPDATE learned_preferences SET manual_override = 1 "
                 "WHERE evidence_count = 0"
             )
+        if previous_schema_version < 8:
+            database.execute("UPDATE learned_preferences SET user_reviewed = 1")
         database.execute(
             "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

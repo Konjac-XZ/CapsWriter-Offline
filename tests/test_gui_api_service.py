@@ -283,6 +283,7 @@ def test_get_learned_preferences_is_loaded_on_demand(monkeypatch):
                 "limit": 30,
                 "offset": 60,
                 "status": "active",
+                "review": "unreviewed",
                 "sort": "updated_desc",
                 "query": "Type Script",
             },
@@ -293,6 +294,7 @@ def test_get_learned_preferences_is_loaded_on_demand(monkeypatch):
         "limit": 30,
         "offset": 60,
         "status": "active",
+        "review": "unreviewed",
         "sort": "updated_desc",
         "query": "Type Script",
     }
@@ -331,6 +333,13 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
     )
     monkeypatch.setattr(
         service,
+        "set_learned_preference_reviewed",
+        lambda preference_id, reviewed: calls.append(
+            ("review", preference_id, reviewed)
+        ),
+    )
+    monkeypatch.setattr(
+        service,
         "clear_personalization_data",
         lambda: {"corrections": 3, "preferences": 2, "reflection_runs": 1},
     )
@@ -363,6 +372,12 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
     deleted = asyncio.run(
         service._dispatch_command("delete_learned_preference", {"preference_id": 7})
     )
+    reviewed = asyncio.run(
+        service._dispatch_command(
+            "set_learned_preference_reviewed",
+            {"preference_id": 7, "reviewed": True},
+        )
+    )
     cleared = asyncio.run(service._dispatch_command("clear_personalization", {}))
 
     assert created == {"created": 9}
@@ -373,7 +388,17 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
     assert calls[1][1]["preferred_value"] == "TypeScript"
     assert deleted == {"deleted": 7}
     assert calls[2] == ("delete", 7)
+    assert reviewed == {"updated": 7, "user_reviewed": True}
+    assert calls[3] == ("review", 7, True)
     assert cleared == {"corrections": 3, "preferences": 2, "reflection_runs": 1}
+
+    with pytest.raises(ValueError, match="boolean"):
+        asyncio.run(
+            service._dispatch_command(
+                "set_learned_preference_reviewed",
+                {"preference_id": 7, "reviewed": "true"},
+            )
+        )
 
 
 def test_tsf_dll_inspection_is_loaded_on_demand(monkeypatch):

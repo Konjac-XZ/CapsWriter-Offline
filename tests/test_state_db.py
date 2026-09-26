@@ -76,7 +76,7 @@ def test_schema_upgrade_protects_existing_manual_only_preferences(
 
     with state_db.connection() as database:
         row = database.execute(
-            "SELECT manual_override FROM learned_preferences "
+            "SELECT manual_override, user_reviewed FROM learned_preferences "
             "WHERE canonical_key = 'manual'"
         ).fetchone()
         suppression_table = database.execute(
@@ -85,7 +85,42 @@ def test_schema_upgrade_protects_existing_manual_only_preferences(
         ).fetchone()
 
     assert row["manual_override"] == 1
+    assert row["user_reviewed"] == 1
     assert suppression_table is not None
+
+
+def test_review_migration_marks_existing_rows_once(monkeypatch, tmp_path: Path):
+    path = tmp_path / "state.db"
+    monkeypatch.setattr(state_db, "database_path", lambda: path)
+    with state_db.connection() as database:
+        database.execute(
+            "INSERT INTO learned_preferences("
+            "canonical_key, kind, preferred_value, confidence, status, "
+            "created_at, updated_at) "
+            "VALUES('existing', 'terminology', 'CapsWriter', 1, 'active', 1, 1)"
+        )
+        database.execute(
+            "UPDATE schema_meta SET value = '7' WHERE key = 'schema_version'"
+        )
+        database.commit()
+
+    state_db._initialized_paths.discard(path.resolve())
+    with state_db.connection() as database:
+        reviewed = database.execute(
+            "SELECT user_reviewed FROM learned_preferences WHERE canonical_key = 'existing'"
+        ).fetchone()[0]
+        assert reviewed == 1
+        database.execute(
+            "UPDATE learned_preferences SET user_reviewed = 0 WHERE canonical_key = 'existing'"
+        )
+        database.commit()
+
+    state_db._initialized_paths.discard(path.resolve())
+    with state_db.connection() as database:
+        reviewed = database.execute(
+            "SELECT user_reviewed FROM learned_preferences WHERE canonical_key = 'existing'"
+        ).fetchone()[0]
+        assert reviewed == 0
 
 
 def test_schema_upgrade_splits_preference_values_saved_with_cr(

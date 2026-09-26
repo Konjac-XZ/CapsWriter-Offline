@@ -137,11 +137,10 @@
                                 Glyph="&#xE711;" />
                         </Button>
                     </Grid>
-                    <ComboBox x:Name="StatusFilter" Grid.Column="2" MinWidth="100" SelectionChanged="StatusFilter_SelectionChanged">
+                    <ComboBox x:Name="ReviewFilter" Grid.Column="2" MinWidth="100" SelectionChanged="ReviewFilter_SelectionChanged">
+                        <ComboBoxItem Content="未审核" Tag="unreviewed" />
+                        <ComboBoxItem Content="已审核" Tag="reviewed" />
                         <ComboBoxItem Content="全部" Tag="all" />
-                        <ComboBoxItem Content="生效" Tag="active" />
-                        <ComboBoxItem Content="候选" Tag="candidate" />
-                        <ComboBoxItem Content="已替代" Tag="superseded" />
                     </ComboBox>
                     <ComboBox x:Name="PreferenceSort" Grid.Column="3" MinWidth="150" SelectionChanged="PreferenceSort_SelectionChanged">
                         <ComboBoxItem Content="更新：近到远" Tag="updated_desc" />
@@ -186,6 +185,7 @@
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock FontSize="16" FontWeight="SemiBold" Text="{Binding PreferredValue}" TextWrapping="Wrap" />
                                             <Border Grid.Column="1" Padding="8,3" Background="{ThemeResource ControlFillColorSecondaryBrush}" CornerRadius="10">
@@ -193,6 +193,27 @@
                                             </Border>
                                             <Button
                                                 Grid.Column="2"
+                                                Margin="8,0,0,0"
+                                                AutomationProperties.Name="{Binding ReviewToggleLabel}"
+                                                Click="ToggleReview_Click"
+                                                Style="{StaticResource CompactIconButtonStyle}"
+                                                Tag="{Binding Id}"
+                                                ToolTipService.ToolTip="{Binding ReviewToggleLabel}">
+                                                <Grid>
+                                                    <FontIcon
+                                                        FontFamily="{StaticResource SymbolThemeFontFamily}"
+                                                        FontSize="16"
+                                                        Glyph="&#xE73A;"
+                                                        Visibility="{Binding ReviewedIconVisibility}" />
+                                                    <FontIcon
+                                                        FontFamily="{StaticResource SymbolThemeFontFamily}"
+                                                        FontSize="16"
+                                                        Glyph="&#xE739;"
+                                                        Visibility="{Binding UnreviewedIconVisibility}" />
+                                                </Grid>
+                                            </Button>
+                                            <Button
+                                                Grid.Column="3"
                                                 Margin="8,0,0,0"
                                                 AutomationProperties.Name="编辑偏好"
                                                 Click="EditPreference_Click"
@@ -205,8 +226,8 @@
                                                     Glyph="&#xE70F;" />
                                             </Button>
                                             <Button
-                                                Grid.Column="3"
-                                                Margin="6,0,0,0"
+                                                Grid.Column="4"
+                                                Margin="8,0,0,0"
                                                 AutomationProperties.Name="删除偏好"
                                                 Click="DeletePreference_Click"
                                                 Style="{StaticResource CompactIconButtonStyle}"
