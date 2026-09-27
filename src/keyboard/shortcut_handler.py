@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import os
 import queue
@@ -24,7 +23,7 @@ from src.infra.runtime_logging import log_event
 from src.polish.context_settings import toggle_textbox_context_enabled
 
 _LOGGER = logging.getLogger("capswriter.keyboard.shortcut_handler")
-task = asyncio.Future()
+task: Any | None = None
 status = Status("开始录音", spinner="point")
 unpause_needed = False
 record_shortcut_pressed = False

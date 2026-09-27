@@ -1,4 +1,4 @@
-"""SQLite-backed correction journal and learned-preference store."""
+"""SQLite-backed correction journal and learned-rule store."""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ import re
 import sqlite3
 import time
 import unicodedata
-from dataclasses import dataclass, field, replace
+import uuid
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Iterable, Sequence
 
@@ -21,17 +22,7 @@ from src.infra import state_db
 from src.infra.runtime_logging import log_exception
 
 
-ALLOWED_PREFERENCE_KINDS = {
-    "terminology",
-    "spelling",
-    "casing",
-    "punctuation",
-    "formatting",
-    "style",
-    "avoidance",
-}
-EXACT_REPLACEMENT_KINDS = {"terminology", "spelling", "casing"}
-ALLOWED_PREFERENCE_STATUSES = {"active", "candidate", "superseded"}
+ALLOWED_RULE_STATUSES = {"active", "disabled", "pending_conflict", "superseded"}
 MINIMUM_EDIT_SIMILARITY = 0.5
 _HAN_PATTERN = re.compile(r"[\u3400-\u9fff]")
 _HAN_ONLY_PATTERN = re.compile(r"[\u3400-\u9fff]+")
@@ -74,8 +65,16 @@ class CorrectionEvent:
 
 
 @dataclass(frozen=True, slots=True)
-class PreferenceProposal:
-    kind: str
+class RuleProposal:
+    preferred_value: str
+    avoid_values: tuple[str, ...]
+    keywords: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RuleConflictEdit:
+    id: int
+    updated_at: float
     preferred_value: str
     avoid_values: tuple[str, ...]
     keywords: tuple[str, ...]
@@ -86,13 +85,12 @@ class ReflectionOutcome:
     event_id: int
     event_revision: int
     classification: str
-    proposal: PreferenceProposal | None
+    proposal: RuleProposal | None
 
 
 @dataclass(frozen=True, slots=True)
-class RetrievedPreference:
+class RetrievedRule:
     id: int
-    kind: str
     preferred_value: str
     avoid_values: tuple[str, ...]
     matched_keywords: tuple[str, ...]
@@ -101,8 +99,7 @@ class RetrievedPreference:
 
 
 @dataclass(slots=True)
-class _PreferenceAccumulator:
-    kind: str
+class _RuleAccumulator:
     preferred_value: str
     avoid_values_json: str
     evidence_count: int
@@ -116,10 +113,9 @@ def normalize_match_text(value: str) -> str:
     return re.sub(r"\s+", " ", normalized).strip()
 
 
-def _canonical_key(proposal: PreferenceProposal) -> str:
+def _canonical_key(proposal: RuleProposal) -> str:
     payload = json.dumps(
         {
-            "kind": proposal.kind,
             "preferred": normalize_match_text(proposal.preferred_value),
         },
         ensure_ascii=False,
@@ -127,6 +123,30 @@ def _canonical_key(proposal: PreferenceProposal) -> str:
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _legacy_canonical_keys(preferred_value: str) -> tuple[str, ...]:
+    """Recognize deletions recorded before rule categories were removed."""
+    normalized = normalize_match_text(preferred_value)
+    return tuple(
+        hashlib.sha256(
+            json.dumps(
+                {"kind": kind, "preferred": normalized},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        for kind in (
+            "terminology",
+            "spelling",
+            "casing",
+            "punctuation",
+            "formatting",
+            "style",
+            "avoidance",
+        )
+    )
 
 
 def is_learnable_correction(committed_text: str, corrected_text: str) -> bool:
@@ -239,94 +259,62 @@ def _retract_event_evidence(
 ) -> None:
     """Remove evidence from a correction revision that is no longer current."""
     rows = database.execute(
-        "SELECT DISTINCT preference_id FROM preference_evidence "
-        "WHERE correction_event_id = ?",
+        "SELECT DISTINCT rule_id FROM rule_evidence WHERE correction_event_id = ?",
         (event_id,),
     ).fetchall()
     if not rows:
         return
     database.execute(
-        "DELETE FROM preference_evidence WHERE correction_event_id = ?",
+        "DELETE FROM rule_evidence WHERE correction_event_id = ?",
         (event_id,),
     )
     for row in rows:
-        preference_id = int(row["preference_id"])
-        preference = database.execute(
-            "SELECT kind, status, manual_override, avoid_values_json "
-            "FROM learned_preferences WHERE id = ?",
-            (preference_id,),
+        rule_id = int(row["rule_id"])
+        rule = database.execute(
+            "SELECT status, manual_override, avoid_values_json "
+            "FROM learned_rules WHERE id = ?",
+            (rule_id,),
         ).fetchone()
-        if preference is None:
+        if rule is None:
             continue
         evidence_count = int(
             database.execute(
-                "SELECT COUNT(*) FROM preference_evidence WHERE preference_id = ?",
-                (preference_id,),
+                "SELECT COUNT(*) FROM rule_evidence WHERE rule_id = ?",
+                (rule_id,),
             ).fetchone()[0]
         )
-        manual_override = bool(preference["manual_override"])
+        manual_override = bool(rule["manual_override"])
         if evidence_count == 0 and not manual_override:
-            database.execute(
-                "DELETE FROM learned_preferences WHERE id = ?", (preference_id,)
-            )
+            database.execute("DELETE FROM learned_rules WHERE id = ?", (rule_id,))
             continue
-        status = str(preference["status"])
-        if not manual_override and not _has_enough_evidence(
-            str(preference["kind"]),
-            str(preference["avoid_values_json"]),
-            evidence_count,
-        ):
-            status = "candidate"
         database.execute(
-            "UPDATE learned_preferences SET evidence_count = ?, status = ?, "
-            "updated_at = ? WHERE id = ?",
-            (evidence_count, status, now, preference_id),
+            "UPDATE learned_rules SET evidence_count = ?, updated_at = ? WHERE id = ?",
+            (evidence_count, now, rule_id),
         )
-    _restore_unopposed_preferences(database, now)
+    _recheck_pending_conflicts(database, now)
 
 
-def _has_enough_evidence(kind: str, avoid_values_json: str, count: int) -> bool:
-    if count >= 2:
-        return True
-    if count == 0 or kind not in EXACT_REPLACEMENT_KINDS:
-        return False
-    try:
-        avoid_values = json.loads(avoid_values_json)
-    except json.JSONDecodeError:
-        return False
-    return isinstance(avoid_values, list) and bool(avoid_values)
-
-
-def _restore_unopposed_preferences(database: sqlite3.Connection, now: float) -> None:
-    """Reconsider automatic rules after a conflicting rule loses its evidence."""
+def _recheck_pending_conflicts(database: sqlite3.Connection, now: float) -> None:
+    """Activate pending rules once their opposing active rule is gone."""
     rows = database.execute(
-        "SELECT id, kind, preferred_value, avoid_values_json, evidence_count "
-        "FROM learned_preferences WHERE manual_override = 0 "
-        "AND status IN ('candidate', 'superseded') "
-        "ORDER BY evidence_count DESC, updated_at DESC, id DESC"
+        "SELECT id, preferred_value, avoid_values_json "
+        "FROM learned_rules WHERE status = 'pending_conflict' "
+        "ORDER BY created_at, id"
     ).fetchall()
     for row in rows:
-        if not _has_enough_evidence(
-            str(row["kind"]),
-            str(row["avoid_values_json"]),
-            int(row["evidence_count"]),
-        ):
-            continue
         try:
             avoid_values = json.loads(str(row["avoid_values_json"]))
         except json.JSONDecodeError:
             continue
-        if _find_conflicting_active_preferences(
+        if _find_conflicting_active_rules(
             database,
-            preference_id=int(row["id"]),
-            kind=str(row["kind"]),
+            rule_id=int(row["id"]),
             preferred_value=str(row["preferred_value"]),
             avoid_values=avoid_values,
         ):
             continue
         database.execute(
-            "UPDATE learned_preferences SET status = 'active', updated_at = ? "
-            "WHERE id = ?",
+            "UPDATE learned_rules SET status = 'active', updated_at = ? WHERE id = ?",
             (now, int(row["id"])),
         )
 
@@ -492,8 +480,8 @@ def apply_reflection_outcomes(
         key = (outcome.event_id, outcome.event_revision)
         matching = outcome_by_key.setdefault(key, [])
         if matching and (
-            outcome.classification != "preference"
-            or any(previous.classification != "preference" for previous in matching)
+            outcome.classification != "rule"
+            or any(previous.classification != "rule" for previous in matching)
         ):
             raise ValueError(
                 "reflection event has conflicting or duplicate classifications"
@@ -504,7 +492,7 @@ def apply_reflection_outcomes(
 
     applied = 0
     stale = 0
-    stored_preferences = 0
+    stored_rules = 0
     with state_db.connection() as database:
         database.execute("BEGIN IMMEDIATE")
         for key, event in event_by_key.items():
@@ -517,10 +505,10 @@ def apply_reflection_outcomes(
                 continue
 
             for outcome in outcome_by_key[key]:
-                if outcome.proposal is not None and _upsert_preference(
+                if outcome.proposal is not None and _upsert_rule(
                     database, event, outcome.proposal, current_time
                 ):
-                    stored_preferences += 1
+                    stored_rules += 1
             database.execute(
                 "UPDATE correction_events SET processed_revision = ?, "
                 "attempt_count = 0, next_attempt_at = 0, lease_until = 0, "
@@ -529,41 +517,33 @@ def apply_reflection_outcomes(
             )
             applied += 1
         database.commit()
-    return applied, stale, stored_preferences
+    return applied, stale, stored_rules
 
 
-def _upsert_preference(
+def _upsert_rule(
     database: sqlite3.Connection,
     event: CorrectionEvent,
-    proposal: PreferenceProposal,
+    proposal: RuleProposal,
     now: float,
 ) -> int | None:
-    if proposal.kind not in ALLOWED_PREFERENCE_KINDS:
-        raise ValueError(f"unsupported preference kind: {proposal.kind}")
-    original = database.execute(
-        "SELECT kind FROM learned_preferences "
-        "WHERE preferred_value = ? COLLATE BINARY "
-        "ORDER BY created_at, id LIMIT 1",
-        (proposal.preferred_value,),
-    ).fetchone()
-    if original is not None and original["kind"] != proposal.kind:
-        _LOGGER.debug(
-            "Using original preference kind for %r: %s instead of %s",
-            proposal.preferred_value,
-            original["kind"],
-            proposal.kind,
-        )
-        proposal = replace(proposal, kind=str(original["kind"]))
     canonical_key = _canonical_key(proposal)
+    suppression_keys = (
+        canonical_key,
+        *_legacy_canonical_keys(proposal.preferred_value),
+    )
     if database.execute(
-        "SELECT 1 FROM preference_suppressions WHERE canonical_key = ?",
-        (canonical_key,),
+        "SELECT 1 FROM rule_suppressions WHERE canonical_key IN "
+        f"({','.join('?' for _ in suppression_keys)})",
+        suppression_keys,
     ).fetchone():
         return None
     stored_avoid_values = _dedupe_values(proposal.avoid_values)
+    keyword_values = _rule_trigger_values(proposal, stored_avoid_values)
+    if not any(_valid_keyword(value) for value in keyword_values):
+        return None
     existing = database.execute(
-        "SELECT id, evidence_count, avoid_values_json, manual_override "
-        "FROM learned_preferences "
+        "SELECT id, evidence_count, avoid_values_json, manual_override, status "
+        "FROM learned_rules "
         "WHERE canonical_key = ?",
         (canonical_key,),
     ).fetchone()
@@ -572,13 +552,12 @@ def _upsert_preference(
     old_avoid_values: list[str] = []
     if existing is None:
         cursor = database.execute(
-            "INSERT INTO learned_preferences("
-            "canonical_key, kind, preferred_value, avoid_values_json, confidence, "
+            "INSERT INTO learned_rules("
+            "canonical_key, preferred_value, avoid_values_json, confidence, "
             "status, evidence_count, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, 'candidate', 0, ?, ?)",
+            "VALUES(?, ?, ?, ?, 'active', 0, ?, ?)",
             (
                 canonical_key,
-                proposal.kind,
                 proposal.preferred_value,
                 json.dumps(stored_avoid_values, ensure_ascii=False),
                 1.0,
@@ -587,10 +566,10 @@ def _upsert_preference(
             ),
         )
         if cursor.lastrowid is None:
-            raise sqlite3.DatabaseError("preference insert did not return an id")
-        preference_id = int(cursor.lastrowid)
+            raise sqlite3.DatabaseError("rule insert did not return an id")
+        rule_id = int(cursor.lastrowid)
     else:
-        preference_id = int(existing["id"])
+        rule_id = int(existing["id"])
         try:
             old_avoid_values = json.loads(str(existing["avoid_values_json"]))
         except json.JSONDecodeError:
@@ -603,22 +582,22 @@ def _upsert_preference(
         )
         stored_avoid_values = merged_avoid_values
         database.execute(
-            "UPDATE learned_preferences SET preferred_value = ?, "
+            "UPDATE learned_rules SET preferred_value = ?, "
             "avoid_values_json = ?, updated_at = ? WHERE id = ?",
             (
                 proposal.preferred_value,
                 json.dumps(merged_avoid_values, ensure_ascii=False),
                 now,
-                preference_id,
+                rule_id,
             ),
         )
 
     database.execute(
-        "INSERT OR IGNORE INTO preference_evidence("
-        "preference_id, correction_event_id, event_revision, committed_text, "
+        "INSERT OR IGNORE INTO rule_evidence("
+        "rule_id, correction_event_id, event_revision, committed_text, "
         "corrected_text, observed_at) VALUES(?, ?, ?, ?, ?, ?)",
         (
-            preference_id,
+            rule_id,
             event.id,
             event.event_revision,
             event.committed_text,
@@ -628,46 +607,35 @@ def _upsert_preference(
     )
     evidence_count = int(
         database.execute(
-            "SELECT COUNT(*) AS count FROM preference_evidence WHERE preference_id = ?",
-            (preference_id,),
+            "SELECT COUNT(*) AS count FROM rule_evidence WHERE rule_id = ?",
+            (rule_id,),
         ).fetchone()["count"]
     )
-    active = (
-        proposal.kind in EXACT_REPLACEMENT_KINDS and bool(stored_avoid_values)
-    ) or evidence_count >= 2
-    status = "active" if active else "candidate"
-    if active:
-        conflicts = _find_conflicting_active_preferences(
-            database,
-            preference_id=preference_id,
-            kind=proposal.kind,
-            preferred_value=proposal.preferred_value,
-            avoid_values=stored_avoid_values,
-        )
-        if conflicts:
-            can_supersede = evidence_count >= 2 and not any(
-                manually_managed for _, manually_managed in conflicts
-            )
-            if can_supersede:
-                database.executemany(
-                    "UPDATE learned_preferences SET status = 'superseded', "
-                    "updated_at = ? WHERE id = ?",
-                    [(now, conflict_id) for conflict_id, _ in conflicts],
-                )
-            else:
-                status = "candidate"
+    conflicts = _find_conflicting_active_rules(
+        database,
+        rule_id=rule_id,
+        preferred_value=proposal.preferred_value,
+        avoid_values=stored_avoid_values,
+    )
+    status = (
+        "disabled"
+        if existing is not None and existing["status"] == "disabled"
+        else "pending_conflict"
+        if conflicts
+        else "active"
+    )
     database.execute(
-        "UPDATE learned_preferences SET evidence_count = ?, status = ?, "
+        "UPDATE learned_rules SET evidence_count = ?, status = ?, "
         "updated_at = ? WHERE id = ?",
-        (evidence_count, status, now, preference_id),
+        (evidence_count, status, now, rule_id),
     )
 
-    keyword_values = _preference_trigger_values(proposal, stored_avoid_values)
+    keyword_values = _rule_trigger_values(proposal, stored_avoid_values)
     old_keywords = {
         str(row["normalized_keyword"])
         for row in database.execute(
-            "SELECT normalized_keyword FROM preference_keywords WHERE preference_id = ?",
-            (preference_id,),
+            "SELECT normalized_keyword FROM rule_keywords WHERE rule_id = ?",
+            (rule_id,),
         )
     }
     added_avoid = existing is not None and len(stored_avoid_values) > len(
@@ -678,29 +646,29 @@ def _upsert_preference(
         for keyword in keyword_values
     )
     database.executemany(
-        "INSERT INTO preference_keywords("
-        "preference_id, keyword, normalized_keyword, weight) VALUES(?, ?, ?, 1) "
-        "ON CONFLICT(preference_id, normalized_keyword) DO UPDATE SET "
+        "INSERT INTO rule_keywords("
+        "rule_id, keyword, normalized_keyword, weight) VALUES(?, ?, ?, 1) "
+        "ON CONFLICT(rule_id, normalized_keyword) DO UPDATE SET "
         "keyword = excluded.keyword, weight = MAX(weight, excluded.weight)",
         [
-            (preference_id, keyword, normalize_match_text(keyword))
+            (rule_id, keyword, normalize_match_text(keyword))
             for keyword in keyword_values
             if _valid_keyword(keyword)
         ],
     )
     if added_avoid or added_keyword:
         database.execute(
-            "UPDATE learned_preferences SET user_reviewed = 0 WHERE id = ?",
-            (preference_id,),
+            "UPDATE learned_rules SET user_reviewed = 0 WHERE id = ?",
+            (rule_id,),
         )
-    return preference_id
+    _recheck_pending_conflicts(database, now)
+    return rule_id
 
 
-def _find_conflicting_active_preferences(
+def _find_conflicting_active_rules(
     database: sqlite3.Connection,
     *,
-    preference_id: int,
-    kind: str,
+    rule_id: int,
     preferred_value: str,
     avoid_values: Sequence[str],
 ) -> list[tuple[int, bool]]:
@@ -708,8 +676,8 @@ def _find_conflicting_active_preferences(
     avoid_normalized = {normalize_match_text(value) for value in avoid_values}
     rows = database.execute(
         "SELECT id, preferred_value, avoid_values_json, manual_override "
-        "FROM learned_preferences WHERE status = 'active' AND kind = ? AND id <> ?",
-        (kind, preference_id),
+        "FROM learned_rules WHERE status = 'active' AND id <> ?",
+        (rule_id,),
     ).fetchall()
     conflicts: list[tuple[int, bool]] = []
     for row in rows:
@@ -731,36 +699,11 @@ def _find_conflicting_active_preferences(
     return conflicts
 
 
-def _supersede_conflicting_automatic_preferences(
-    database: sqlite3.Connection,
-    *,
-    preference_id: int,
-    kind: str,
-    preferred_value: str,
-    avoid_values: Sequence[str],
-    now: float,
-) -> None:
-    conflicts = _find_conflicting_active_preferences(
-        database,
-        preference_id=preference_id,
-        kind=kind,
-        preferred_value=preferred_value,
-        avoid_values=avoid_values,
-    )
-    database.executemany(
-        "UPDATE learned_preferences SET status = 'superseded', updated_at = ? "
-        "WHERE id = ?",
-        [(now, conflict_id) for conflict_id, manual in conflicts if not manual],
-    )
-
-
-def _preference_trigger_values(
-    proposal: PreferenceProposal,
+def _rule_trigger_values(
+    proposal: RuleProposal,
     avoid_values: Sequence[str],
 ) -> tuple[str, ...]:
-    if proposal.kind in EXACT_REPLACEMENT_KINDS and avoid_values:
-        return _dedupe_values(avoid_values)
-    return _dedupe_values(proposal.keywords)
+    return _dedupe_values(proposal.keywords or avoid_values)
 
 
 def _dedupe_values(values: Iterable[str]) -> tuple[str, ...]:
@@ -790,35 +733,34 @@ def _valid_keyword(value: str) -> bool:
     return normalized in {"r", "c"}
 
 
-def search_preferences(
+def search_rules(
     asr_text: str,
     textbox_context: str | None = None,
     *,
     max_results: int = 5,
     fuzzy_enabled: bool = True,
     pinyin_enabled: bool = True,
-) -> list[RetrievedPreference]:
+) -> list[RetrievedRule]:
     normalized_asr = normalize_match_text(asr_text)
     normalized_context = normalize_match_text(textbox_context or "")
     if not normalized_asr and not normalized_context:
         return []
     with state_db.connection() as database:
         rows = database.execute(
-            "SELECT p.id, p.kind, p.preferred_value, p.avoid_values_json, "
+            "SELECT p.id, p.preferred_value, p.avoid_values_json, "
             "p.evidence_count, k.keyword, k.normalized_keyword, "
-            "k.weight FROM learned_preferences p "
-            "JOIN preference_keywords k ON k.preference_id = p.id "
+            "k.weight FROM learned_rules p "
+            "JOIN rule_keywords k ON k.rule_id = p.id "
             "WHERE p.status = 'active' "
             "ORDER BY p.id, k.normalized_keyword",
         ).fetchall()
 
-    grouped: dict[int, _PreferenceAccumulator] = {}
+    grouped: dict[int, _RuleAccumulator] = {}
     for row in rows:
-        preference_id = int(row["id"])
+        rule_id = int(row["id"])
         entry = grouped.setdefault(
-            preference_id,
-            _PreferenceAccumulator(
-                kind=str(row["kind"]),
+            rule_id,
+            _RuleAccumulator(
                 preferred_value=str(row["preferred_value"]),
                 avoid_values_json=str(row["avoid_values_json"]),
                 evidence_count=int(row["evidence_count"]),
@@ -831,14 +773,12 @@ def search_preferences(
         asr_strength = _keyword_match_strength(
             normalized_keyword,
             normalized_asr,
-            kind=entry.kind,
             fuzzy_enabled=fuzzy_enabled,
             pinyin_enabled=pinyin_enabled,
         )
         context_strength = _keyword_match_strength(
             normalized_keyword,
             normalized_context,
-            kind=entry.kind,
             fuzzy_enabled=fuzzy_enabled,
             pinyin_enabled=False,
         )
@@ -853,8 +793,8 @@ def search_preferences(
             + specificity
         )
 
-    results: list[RetrievedPreference] = []
-    for preference_id, entry in grouped.items():
+    results: list[RetrievedRule] = []
+    for rule_id, entry in grouped.items():
         if not entry.matches:
             continue
         try:
@@ -867,9 +807,8 @@ def search_preferences(
         evidence_count = entry.evidence_count
         score = entry.score + (0.25 * math.log1p(evidence_count))
         results.append(
-            RetrievedPreference(
-                id=preference_id,
-                kind=entry.kind,
+            RetrievedRule(
+                id=rule_id,
                 preferred_value=entry.preferred_value,
                 avoid_values=avoid_values,
                 matched_keywords=_dedupe_values(entry.matches),
@@ -881,19 +820,17 @@ def search_preferences(
     return results[: max(1, min(20, int(max_results)))]
 
 
-def record_preference_usage(
-    preference_ids: Sequence[int], *, now: float | None = None
-) -> None:
-    """Count preferences included in a successful polish request."""
-    unique_ids = tuple(dict.fromkeys(preference_ids))
+def record_rule_usage(rule_ids: Sequence[int], *, now: float | None = None) -> None:
+    """Count rules included in a successful polish request."""
+    unique_ids = tuple(dict.fromkeys(rule_ids))
     if not unique_ids:
         return
     matched_at = time.time() if now is None else float(now)
     with state_db.connection() as database:
         database.executemany(
-            "UPDATE learned_preferences SET last_matched_at = ?, "
+            "UPDATE learned_rules SET last_matched_at = ?, "
             "match_count = match_count + 1 WHERE id = ? AND status = 'active'",
-            [(matched_at, preference_id) for preference_id in unique_ids],
+            [(matched_at, rule_id) for rule_id in unique_ids],
         )
         database.commit()
 
@@ -916,7 +853,6 @@ def _keyword_match_strength(
     keyword: str,
     text: str,
     *,
-    kind: str,
     fuzzy_enabled: bool,
     pinyin_enabled: bool,
 ) -> float:
@@ -927,14 +863,10 @@ def _keyword_match_strength(
     if _separator_flexible_matches(keyword, text):
         return 0.97
     if fuzzy_enabled:
-        fuzzy_score = _fuzzy_keyword_score(keyword, text, kind=kind)
+        fuzzy_score = _fuzzy_keyword_score(keyword, text)
         if fuzzy_score > 0:
             return 0.70 + (0.30 * fuzzy_score)
-    if (
-        pinyin_enabled
-        and kind in EXACT_REPLACEMENT_KINDS
-        and _pinyin_keyword_matches(keyword, text)
-    ):
+    if pinyin_enabled and _pinyin_keyword_matches(keyword, text):
         return 0.88
     return 0.0
 
@@ -951,8 +883,8 @@ def _separator_flexible_matches(keyword: str, text: str) -> bool:
     return re.search(pattern, text) is not None
 
 
-def _fuzzy_keyword_score(keyword: str, text: str, *, kind: str) -> float:
-    threshold = _fuzzy_threshold(keyword, kind=kind)
+def _fuzzy_keyword_score(keyword: str, text: str) -> float:
+    threshold = _fuzzy_threshold(keyword)
     if threshold is None:
         return 0.0
     alignment = fuzz.partial_ratio_alignment(keyword, text)
@@ -970,7 +902,7 @@ def _fuzzy_keyword_score(keyword: str, text: str, *, kind: str) -> float:
     return float(alignment.score) / 100.0
 
 
-def _fuzzy_threshold(keyword: str, *, kind: str) -> float | None:
+def _fuzzy_threshold(keyword: str) -> float | None:
     visible_length = sum(char.isalnum() for char in keyword)
     han_length = len(_HAN_PATTERN.findall(keyword))
     if visible_length <= 0:
@@ -997,8 +929,6 @@ def _fuzzy_threshold(keyword: str, *, kind: str) -> float | None:
         if visible_length <= 5:
             return None
         threshold = 92.0 if visible_length <= 10 else 88.0
-    if kind not in EXACT_REPLACEMENT_KINDS:
-        threshold = min(98.0, threshold + 4.0)
     return threshold
 
 
@@ -1073,15 +1003,15 @@ def get_reflection_store_snapshot(
             "FROM correction_events",
             (cutoff, current_time, current_time, current_time),
         ).fetchone()
-        preference_counts = database.execute(
-            "SELECT status, COUNT(*) AS count FROM learned_preferences GROUP BY status"
+        rule_counts = database.execute(
+            "SELECT status, COUNT(*) AS count FROM learned_rules GROUP BY status"
         ).fetchall()
         latest_run = database.execute(
             "SELECT started_at, completed_at, provider, model, event_count, "
             "outcome, error_type FROM reflection_runs ORDER BY id DESC LIMIT 1"
         ).fetchone()
 
-    preferences = {str(row["status"]): int(row["count"]) for row in preference_counts}
+    rules = {str(row["status"]): int(row["count"]) for row in rule_counts}
     latest = (
         {
             "started_at": float(latest_run["started_at"]),
@@ -1110,12 +1040,12 @@ def get_reflection_store_snapshot(
             "due": int(counts["due"] or 0),
             "leased": int(counts["leased"] or 0),
         },
-        "preferences": preferences,
+        "rules": rules,
         "latest_run": latest,
     }
 
 
-def get_learned_preferences_snapshot(
+def get_learned_rules_snapshot(
     *,
     limit: int = 500,
     offset: int = 0,
@@ -1124,22 +1054,22 @@ def get_learned_preferences_snapshot(
     sort: str = "usage_desc",
     query: str = "",
 ) -> dict[str, object]:
-    """Return learned preference details for the private, on-demand GUI view."""
+    """Return learned rule details for the private, on-demand GUI view."""
     safe_limit = max(1, min(500, int(limit)))
     safe_offset = max(0, int(offset))
     safe_status = status.strip().lower()
-    if safe_status != "all" and safe_status not in ALLOWED_PREFERENCE_STATUSES:
-        raise ValueError("unsupported preference status")
+    if safe_status != "all" and safe_status not in ALLOWED_RULE_STATUSES:
+        raise ValueError("unsupported rule status")
     safe_review = review.strip().lower()
     if safe_review not in {"all", "reviewed", "unreviewed"}:
-        raise ValueError("unsupported preference review")
+        raise ValueError("unsupported rule review")
     order_by = {
         "usage_desc": "match_count DESC, updated_at DESC, id DESC",
         "updated_desc": "updated_at DESC, id DESC",
         "preferred_asc": "preferred_value COLLATE NOCASE ASC, id ASC",
     }.get(sort.strip().lower())
     if order_by is None:
-        raise ValueError("unsupported preference sort")
+        raise ValueError("unsupported rule sort")
     conditions: list[str] = []
     query_parameters: list[object] = []
     if safe_status != "all":
@@ -1158,8 +1088,8 @@ def get_learned_preferences_snapshot(
             "(preferred_value LIKE ? ESCAPE '\\' COLLATE NOCASE "
             "OR avoid_values_json LIKE ? ESCAPE '\\' COLLATE NOCASE "
             "OR EXISTS ("
-            "SELECT 1 FROM preference_keywords "
-            "WHERE preference_id = learned_preferences.id "
+            "SELECT 1 FROM rule_keywords "
+            "WHERE rule_id = learned_rules.id "
             "AND keyword LIKE ? ESCAPE '\\' COLLATE NOCASE"
             "))"
         )
@@ -1167,38 +1097,34 @@ def get_learned_preferences_snapshot(
     where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     with state_db.connection() as database:
         total = int(
-            database.execute("SELECT COUNT(*) FROM learned_preferences").fetchone()[0]
+            database.execute("SELECT COUNT(*) FROM learned_rules").fetchone()[0]
         )
         filtered_total = int(
             database.execute(
-                f"SELECT COUNT(*) FROM learned_preferences {where_clause}",
+                f"SELECT COUNT(*) FROM learned_rules {where_clause}",
                 tuple(query_parameters),
             ).fetchone()[0]
         )
         rows = database.execute(
-            "SELECT id, kind, preferred_value, avoid_values_json, "
+            "SELECT id, preferred_value, avoid_values_json, "
             "status, user_reviewed, evidence_count, created_at, updated_at, last_matched_at, "
-            "match_count FROM learned_preferences "
+            "match_count FROM learned_rules "
             f"{where_clause} ORDER BY {order_by} LIMIT ? OFFSET ?",
             (*query_parameters, safe_limit, safe_offset),
         ).fetchall()
-        preference_ids = [int(row["id"]) for row in rows]
-        keywords_by_preference: dict[int, list[str]] = {
-            preference_id: [] for preference_id in preference_ids
-        }
-        if preference_ids:
-            placeholders = ",".join("?" for _ in preference_ids)
+        rule_ids = [int(row["id"]) for row in rows]
+        keywords_by_rule: dict[int, list[str]] = {rule_id: [] for rule_id in rule_ids}
+        if rule_ids:
+            placeholders = ",".join("?" for _ in rule_ids)
             keyword_rows = database.execute(
-                "SELECT preference_id, keyword FROM preference_keywords "
-                f"WHERE preference_id IN ({placeholders}) "
-                "ORDER BY preference_id, weight DESC, normalized_keyword",
-                preference_ids,
+                "SELECT rule_id, keyword FROM rule_keywords "
+                f"WHERE rule_id IN ({placeholders}) "
+                "ORDER BY rule_id, weight DESC, normalized_keyword",
+                rule_ids,
             ).fetchall()
             for keyword_row in keyword_rows:
-                preference_id = int(keyword_row["preference_id"])
-                keywords_by_preference[preference_id].append(
-                    str(keyword_row["keyword"])
-                )
+                rule_id = int(keyword_row["rule_id"])
+                keywords_by_rule[rule_id].append(str(keyword_row["keyword"]))
 
     items: list[dict[str, object]] = []
     for row in rows:
@@ -1211,14 +1137,13 @@ def get_learned_preferences_snapshot(
             if isinstance(parsed_avoid_values, list)
             else []
         )
-        preference_id = int(row["id"])
+        rule_id = int(row["id"])
         items.append(
             {
-                "id": preference_id,
-                "kind": str(row["kind"]),
+                "id": rule_id,
                 "preferred_value": str(row["preferred_value"]),
                 "avoid_values": avoid_values,
-                "keywords": keywords_by_preference.get(preference_id, []),
+                "keywords": keywords_by_rule.get(rule_id, []),
                 "status": str(row["status"]),
                 "user_reviewed": bool(row["user_reviewed"]),
                 "evidence_count": int(row["evidence_count"]),
@@ -1235,69 +1160,46 @@ def get_learned_preferences_snapshot(
     return {"total": total, "filtered_total": filtered_total, "items": items}
 
 
-def _prepare_manual_preference(
+def _prepare_manual_rule(
     *,
-    kind: str,
     preferred_value: str,
     avoid_values: Sequence[str],
     keywords: Sequence[str],
     status: str,
-) -> tuple[str, str, str, tuple[str, ...], tuple[str, ...], str, tuple[str, ...]]:
-    safe_kind = kind.strip().lower()
+) -> tuple[str, str, tuple[str, ...], tuple[str, ...], str, tuple[str, ...]]:
     safe_status = status.strip().lower()
     safe_preferred = preferred_value.strip()
-    if safe_kind not in ALLOWED_PREFERENCE_KINDS:
-        raise ValueError("unsupported preference kind")
-    if safe_status not in ALLOWED_PREFERENCE_STATUSES:
-        raise ValueError("unsupported preference status")
+    if safe_status not in {"active", "disabled"}:
+        raise ValueError("manual rule status must be active or disabled")
     if not safe_preferred or len(safe_preferred) > 200:
         raise ValueError("preferred_value must contain 1 to 200 characters")
     safe_avoid = _validated_values(avoid_values, max_items=8, max_chars=80)
     safe_keywords = _validated_values(keywords, max_items=12, max_chars=80)
-    requested_triggers = safe_keywords
-    if not requested_triggers and safe_kind in EXACT_REPLACEMENT_KINDS:
-        requested_triggers = safe_avoid
-    trigger_values = tuple(
-        value for value in requested_triggers if _valid_keyword(value)
+    triggers = tuple(
+        value for value in (safe_keywords or safe_avoid) if _valid_keyword(value)
     )
-    if safe_status == "active" and not trigger_values:
-        raise ValueError("active preference must contain retrieval keywords")
-    proposal = PreferenceProposal(
-        kind=safe_kind,
-        preferred_value=safe_preferred,
-        avoid_values=safe_avoid,
-        keywords=safe_keywords,
-    )
+    if not triggers:
+        raise ValueError("rule must contain a valid retrieval trigger")
+    proposal = RuleProposal(safe_preferred, safe_avoid, safe_keywords)
     return (
-        safe_kind,
         safe_status,
         safe_preferred,
         safe_avoid,
         safe_keywords,
         _canonical_key(proposal),
-        trigger_values,
+        triggers,
     )
 
 
-def create_learned_preference(
+def create_learned_rule(
     *,
-    kind: str,
     preferred_value: str,
     avoid_values: Sequence[str],
     keywords: Sequence[str],
     status: str,
 ) -> int:
-    """Create one manual learned rule and its explicit retrieval triggers."""
-    (
-        safe_kind,
-        safe_status,
-        safe_preferred,
-        safe_avoid,
-        _safe_keywords,
-        canonical_key,
-        trigger_values,
-    ) = _prepare_manual_preference(
-        kind=kind,
+    """Create a manually managed rule."""
+    safe_status, safe_preferred, safe_avoid, _, key, triggers = _prepare_manual_rule(
         preferred_value=preferred_value,
         avoid_values=avoid_values,
         keywords=keywords,
@@ -1306,21 +1208,17 @@ def create_learned_preference(
     now = time.time()
     with state_db.connection() as database:
         database.execute("BEGIN IMMEDIATE")
-        duplicate = database.execute(
-            "SELECT id FROM learned_preferences WHERE canonical_key = ?",
-            (canonical_key,),
-        ).fetchone()
-        if duplicate is not None:
-            database.rollback()
-            raise ValueError("another learned preference already uses this value")
+        if database.execute(
+            "SELECT 1 FROM learned_rules WHERE canonical_key = ?", (key,)
+        ).fetchone():
+            raise ValueError("another learned rule already uses this value")
         cursor = database.execute(
-            "INSERT INTO learned_preferences("
-            "canonical_key, kind, preferred_value, avoid_values_json, confidence, "
+            "INSERT INTO learned_rules("
+            "canonical_key, preferred_value, avoid_values_json, confidence, "
             "status, manual_override, user_reviewed, evidence_count, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, 1, ?, 1, 1, 0, ?, ?)",
+            "VALUES(?, ?, ?, 1, ?, 1, 1, 0, ?, ?)",
             (
-                canonical_key,
-                safe_kind,
+                key,
                 safe_preferred,
                 json.dumps(safe_avoid, ensure_ascii=False),
                 safe_status,
@@ -1328,124 +1226,150 @@ def create_learned_preference(
                 now,
             ),
         )
-        if cursor.lastrowid is None:
-            database.rollback()
-            raise RuntimeError("failed to create learned preference")
-        preference_id = cursor.lastrowid
+        rule_id = int(cursor.lastrowid or 0)
         database.executemany(
-            "INSERT INTO preference_keywords("
-            "preference_id, keyword, normalized_keyword, weight) VALUES(?, ?, ?, 1)",
-            [
-                (preference_id, keyword, normalize_match_text(keyword))
-                for keyword in trigger_values
-                if _valid_keyword(keyword)
-            ],
+            "INSERT INTO rule_keywords("
+            "rule_id, keyword, normalized_keyword, weight) VALUES(?, ?, ?, 1)",
+            [(rule_id, value, normalize_match_text(value)) for value in triggers],
         )
-        database.execute(
-            "DELETE FROM preference_suppressions WHERE canonical_key = ?",
-            (canonical_key,),
+        database.executemany(
+            "DELETE FROM rule_suppressions WHERE canonical_key = ?",
+            [(value,) for value in (key, *_legacy_canonical_keys(safe_preferred))],
         )
         if safe_status == "active":
-            _supersede_conflicting_automatic_preferences(
+            conflicts = _find_conflicting_active_rules(
                 database,
-                preference_id=preference_id,
-                kind=safe_kind,
+                rule_id=rule_id,
                 preferred_value=safe_preferred,
                 avoid_values=safe_avoid,
-                now=now,
             )
+            if conflicts:
+                database.execute(
+                    "UPDATE learned_rules SET status = 'pending_conflict' WHERE id = ?",
+                    (rule_id,),
+                )
         database.commit()
-    return preference_id
+    return rule_id
 
 
-def set_learned_preference_reviewed(preference_id: int, reviewed: bool) -> None:
-    """Set a preference's user review flag without changing its learning status."""
-    safe_id = int(preference_id)
-    if safe_id <= 0:
-        raise ValueError("preference_id must be positive")
-    if not isinstance(reviewed, bool):
-        raise ValueError("reviewed must be a boolean")
+def set_learned_rule_reviewed(rule_id: int, reviewed: bool) -> None:
+    """Set the user review flag."""
+    if int(rule_id) <= 0 or not isinstance(reviewed, bool):
+        raise ValueError("invalid rule review request")
     with state_db.connection() as database:
         cursor = database.execute(
-            "UPDATE learned_preferences SET user_reviewed = ? WHERE id = ?",
-            (int(reviewed), safe_id),
+            "UPDATE learned_rules SET user_reviewed = ? WHERE id = ?",
+            (int(reviewed), int(rule_id)),
         )
         if cursor.rowcount != 1:
-            raise ValueError("learned preference does not exist")
+            raise ValueError("learned rule does not exist")
         database.commit()
 
 
-def update_learned_preference(
+def set_learned_rule_enabled(rule_id: int, enabled: bool) -> str:
+    """Toggle a rule without rewriting its content, routing reversals to review."""
+    if type(rule_id) is not int or rule_id <= 0 or not isinstance(enabled, bool):
+        raise ValueError("invalid rule enabled request")
+    with state_db.connection() as database:
+        database.execute("BEGIN IMMEDIATE")
+        row = database.execute(
+            "SELECT status, preferred_value, avoid_values_json "
+            "FROM learned_rules WHERE id = ?",
+            (rule_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("learned rule does not exist")
+        current_status = str(row["status"])
+        if enabled and current_status not in {"active", "pending_conflict"}:
+            conflicts = _find_conflicting_active_rules(
+                database,
+                rule_id=rule_id,
+                preferred_value=str(row["preferred_value"]),
+                avoid_values=json.loads(str(row["avoid_values_json"])),
+            )
+            next_status = "pending_conflict" if conflicts else "active"
+        elif not enabled and current_status == "active":
+            next_status = "disabled"
+        else:
+            next_status = current_status
+        if next_status != current_status:
+            now = time.time()
+            database.execute(
+                "UPDATE learned_rules SET status = ?, manual_override = 1, "
+                "updated_at = ? WHERE id = ?",
+                (next_status, now, rule_id),
+            )
+            _recheck_pending_conflicts(database, now)
+            row = database.execute(
+                "SELECT status FROM learned_rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+            if row is not None:
+                next_status = str(row["status"])
+        database.commit()
+    return next_status
+
+
+def update_learned_rule(
     *,
-    preference_id: int,
-    kind: str,
+    rule_id: int,
     preferred_value: str,
     avoid_values: Sequence[str],
     keywords: Sequence[str],
     status: str,
 ) -> None:
-    """Update one learned rule and rebuild its explicit retrieval triggers."""
-    safe_id = int(preference_id)
+    """Update a rule and its retrieval triggers atomically."""
+    safe_id = int(rule_id)
     if safe_id <= 0:
-        raise ValueError("preference_id must be positive")
-    (
-        safe_kind,
-        safe_status,
-        safe_preferred,
-        safe_avoid,
-        _safe_keywords,
-        canonical_key,
-        trigger_values,
-    ) = _prepare_manual_preference(
-        kind=kind,
+        raise ValueError("rule_id must be positive")
+    _, safe_preferred, safe_avoid, _, key, triggers = _prepare_manual_rule(
         preferred_value=preferred_value,
         avoid_values=avoid_values,
         keywords=keywords,
-        status=status,
+        status="active",
     )
+    safe_status = status.strip().lower()
+    if safe_status not in ALLOWED_RULE_STATUSES:
+        raise ValueError("invalid learned rule status")
     now = time.time()
     with state_db.connection() as database:
         database.execute("BEGIN IMMEDIATE")
         row = database.execute(
-            "SELECT canonical_key, avoid_values_json FROM learned_preferences WHERE id = ?",
+            "SELECT canonical_key, avoid_values_json, status "
+            "FROM learned_rules WHERE id = ?",
             (safe_id,),
         ).fetchone()
         if row is None:
-            database.rollback()
-            raise ValueError("learned preference does not exist")
+            raise ValueError("learned rule does not exist")
+        if (
+            safe_status in {"pending_conflict", "superseded"}
+            and row["status"] != safe_status
+        ):
+            raise ValueError("rule status changed; reload it before editing")
+        if database.execute(
+            "SELECT 1 FROM learned_rules WHERE canonical_key = ? AND id <> ?",
+            (key, safe_id),
+        ).fetchone():
+            raise ValueError("another learned rule already uses this value")
         old_avoid = json.loads(str(row["avoid_values_json"]))
-        old_avoid_normalized = {
-            normalize_match_text(value) for value in old_avoid if isinstance(value, str)
-        }
-        old_keywords = {
-            str(keyword_row["normalized_keyword"])
-            for keyword_row in database.execute(
-                "SELECT normalized_keyword FROM preference_keywords WHERE preference_id = ?",
+        old_terms = {normalize_match_text(str(v)) for v in old_avoid}
+        old_terms.update(
+            str(item["normalized_keyword"])
+            for item in database.execute(
+                "SELECT normalized_keyword FROM rule_keywords WHERE rule_id = ?",
                 (safe_id,),
             )
-        }
-        added_terms = any(
-            normalize_match_text(value) not in old_avoid_normalized
-            for value in safe_avoid
-        ) or any(
-            normalize_match_text(value) not in old_keywords for value in trigger_values
         )
-        duplicate = database.execute(
-            "SELECT id FROM learned_preferences WHERE canonical_key = ? AND id <> ?",
-            (canonical_key, safe_id),
-        ).fetchone()
-        if duplicate is not None:
-            database.rollback()
-            raise ValueError("another learned preference already uses this value")
+        added_terms = any(
+            normalize_match_text(value) not in old_terms
+            for value in (*safe_avoid, *triggers)
+        )
         database.execute(
-            "UPDATE learned_preferences SET canonical_key = ?, kind = ?, "
-            "preferred_value = ?, avoid_values_json = ?, status = ?, "
-            "manual_override = 1, user_reviewed = CASE WHEN ? THEN 0 ELSE user_reviewed END, "
-            "updated_at = ? "
-            "WHERE id = ?",
+            "UPDATE learned_rules SET canonical_key = ?, preferred_value = ?, "
+            "avoid_values_json = ?, status = ?, manual_override = 1, "
+            "user_reviewed = CASE WHEN ? THEN 0 ELSE user_reviewed END, "
+            "updated_at = ? WHERE id = ?",
             (
-                canonical_key,
-                safe_kind,
+                key,
                 safe_preferred,
                 json.dumps(safe_avoid, ensure_ascii=False),
                 safe_status,
@@ -1454,66 +1378,318 @@ def update_learned_preference(
                 safe_id,
             ),
         )
-        database.execute(
-            "DELETE FROM preference_keywords WHERE preference_id = ?", (safe_id,)
-        )
+        database.execute("DELETE FROM rule_keywords WHERE rule_id = ?", (safe_id,))
         database.executemany(
-            "INSERT INTO preference_keywords("
-            "preference_id, keyword, normalized_keyword, weight) VALUES(?, ?, ?, 1)",
-            [
-                (safe_id, keyword, normalize_match_text(keyword))
-                for keyword in trigger_values
-                if _valid_keyword(keyword)
-            ],
+            "INSERT INTO rule_keywords("
+            "rule_id, keyword, normalized_keyword, weight) VALUES(?, ?, ?, 1)",
+            [(safe_id, value, normalize_match_text(value)) for value in triggers],
         )
         old_key = str(row["canonical_key"])
-        if old_key != canonical_key:
+        if old_key != key:
             database.execute(
-                "INSERT OR IGNORE INTO preference_suppressions("
-                "canonical_key, created_at) VALUES(?, ?)",
+                "INSERT OR IGNORE INTO rule_suppressions(canonical_key, created_at) "
+                "VALUES(?, ?)",
                 (old_key, now),
             )
         database.execute(
-            "DELETE FROM preference_suppressions WHERE canonical_key = ?",
-            (canonical_key,),
+            "DELETE FROM rule_suppressions WHERE canonical_key = ?", (key,)
         )
-        if safe_status == "active":
-            _supersede_conflicting_automatic_preferences(
-                database,
-                preference_id=safe_id,
-                kind=safe_kind,
-                preferred_value=safe_preferred,
-                avoid_values=safe_avoid,
-                now=now,
+        if safe_status == "active" and _find_conflicting_active_rules(
+            database,
+            rule_id=safe_id,
+            preferred_value=safe_preferred,
+            avoid_values=safe_avoid,
+        ):
+            database.execute(
+                "UPDATE learned_rules SET status = 'pending_conflict' WHERE id = ?",
+                (safe_id,),
             )
-        _restore_unopposed_preferences(database, now)
+        _recheck_pending_conflicts(database, now)
         database.commit()
 
 
-def delete_learned_preference(preference_id: int) -> bool:
-    """Delete one learned preference and its cascading evidence and keywords."""
-    safe_id = int(preference_id)
+def delete_learned_rule(rule_id: int) -> bool:
+    """Delete a rule and suppress relearning the same target."""
+    safe_id = int(rule_id)
     if safe_id <= 0:
-        raise ValueError("preference_id must be positive")
+        raise ValueError("rule_id must be positive")
     with state_db.connection() as database:
         database.execute("BEGIN IMMEDIATE")
         row = database.execute(
-            "SELECT canonical_key FROM learned_preferences WHERE id = ?", (safe_id,)
+            "SELECT canonical_key FROM learned_rules WHERE id = ?", (safe_id,)
         ).fetchone()
         if row is None:
             database.commit()
             return False
         database.execute(
-            "INSERT OR IGNORE INTO preference_suppressions("
-            "canonical_key, created_at) VALUES(?, ?)",
+            "INSERT OR IGNORE INTO rule_suppressions(canonical_key, created_at) "
+            "VALUES(?, ?)",
             (str(row["canonical_key"]), time.time()),
         )
-        cursor = database.execute(
-            "DELETE FROM learned_preferences WHERE id = ?", (safe_id,)
-        )
-        _restore_unopposed_preferences(database, time.time())
+        database.execute("DELETE FROM learned_rules WHERE id = ?", (safe_id,))
+        _recheck_pending_conflicts(database, time.time())
         database.commit()
-    return cursor.rowcount > 0
+    return True
+
+
+def resolve_rule_conflict(rule_id: int, action: str) -> None:
+    """Resolve a pending reversal within one write transaction."""
+    if action not in {"use_new", "keep_old", "later"}:
+        raise ValueError("unsupported conflict action")
+    with state_db.connection() as database:
+        database.execute("BEGIN IMMEDIATE")
+        row = database.execute(
+            "SELECT id, canonical_key, preferred_value, avoid_values_json "
+            "FROM learned_rules WHERE id = ? AND status = 'pending_conflict'",
+            (int(rule_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError("pending conflict does not exist")
+        if action == "later":
+            database.commit()
+            return
+        if action == "keep_old":
+            database.execute(
+                "INSERT OR IGNORE INTO rule_suppressions(canonical_key, created_at) "
+                "VALUES(?, ?)",
+                (str(row["canonical_key"]), time.time()),
+            )
+            database.execute("DELETE FROM learned_rules WHERE id = ?", (int(rule_id),))
+        else:
+            avoid = json.loads(str(row["avoid_values_json"]))
+            conflicts = _find_conflicting_active_rules(
+                database,
+                rule_id=int(rule_id),
+                preferred_value=str(row["preferred_value"]),
+                avoid_values=avoid,
+            )
+            database.executemany(
+                "UPDATE learned_rules SET status = 'superseded', updated_at = ? "
+                "WHERE id = ?",
+                [(time.time(), conflict_id) for conflict_id, _ in conflicts],
+            )
+            database.execute(
+                "UPDATE learned_rules SET status = 'active', user_reviewed = 1, "
+                "updated_at = ? WHERE id = ?",
+                (time.time(), int(rule_id)),
+            )
+        _recheck_pending_conflicts(database, time.time())
+        database.commit()
+
+
+def save_rule_conflict_edits(
+    rule_id: int,
+    new_rule: RuleConflictEdit,
+    old_rules: Sequence[RuleConflictEdit],
+) -> None:
+    """Save both sides of a conflict and activate them if the reversal is gone."""
+    if rule_id <= 0 or new_rule.id != rule_id or not old_rules:
+        raise ValueError("invalid conflict edit")
+    edits = (new_rule, *old_rules)
+    ids = [edit.id for edit in edits]
+    if any(rule_id <= 0 for rule_id in ids) or len(set(ids)) != len(ids):
+        raise ValueError("invalid conflict rule ids")
+    prepared = {
+        edit.id: _prepare_manual_rule(
+            preferred_value=edit.preferred_value,
+            avoid_values=edit.avoid_values,
+            keywords=edit.keywords,
+            status="active",
+        )
+        for edit in edits
+    }
+    final_keys = [values[4] for values in prepared.values()]
+    if len(set(final_keys)) != len(final_keys):
+        raise ValueError("edited rules must have different preferred values")
+
+    now = time.time()
+    with state_db.connection() as database:
+        database.execute("BEGIN IMMEDIATE")
+        rows = database.execute(
+            "SELECT id, canonical_key, preferred_value, avoid_values_json, "
+            "status, updated_at FROM learned_rules "
+            f"WHERE id IN ({','.join('?' for _ in ids)})",
+            ids,
+        ).fetchall()
+        by_id = {int(row["id"]): row for row in rows}
+        if set(by_id) != set(ids) or any(
+            not math.isfinite(edit.updated_at)
+            or float(by_id[edit.id]["updated_at"]) != edit.updated_at
+            or by_id[edit.id]["status"]
+            != ("pending_conflict" if edit.id == rule_id else "active")
+            for edit in edits
+        ):
+            raise ValueError("conflict changed; reload it before saving")
+        current_conflicts = _find_conflicting_active_rules(
+            database,
+            rule_id=rule_id,
+            preferred_value=str(by_id[rule_id]["preferred_value"]),
+            avoid_values=json.loads(str(by_id[rule_id]["avoid_values_json"])),
+        )
+        if {conflict_id for conflict_id, _ in current_conflicts} != set(ids[1:]):
+            raise ValueError("conflict changed; reload it before saving")
+        if database.execute(
+            "SELECT 1 FROM learned_rules WHERE canonical_key IN "
+            f"({','.join('?' for _ in final_keys)}) "
+            f"AND id NOT IN ({','.join('?' for _ in ids)})",
+            (*final_keys, *ids),
+        ).fetchone():
+            raise ValueError("another learned rule already uses this value")
+
+        changed: set[int] = set()
+        for edit in edits:
+            row = by_id[edit.id]
+            stored_triggers = tuple(
+                str(item["keyword"])
+                for item in database.execute(
+                    "SELECT keyword FROM rule_keywords WHERE rule_id = ? "
+                    "ORDER BY rowid",
+                    (edit.id,),
+                )
+            )
+            if (
+                str(row["preferred_value"]) != prepared[edit.id][1]
+                or tuple(json.loads(str(row["avoid_values_json"])))
+                != prepared[edit.id][2]
+                or stored_triggers != prepared[edit.id][5]
+            ):
+                changed.add(edit.id)
+
+        # Free all old keys first, allowing two edited rules to exchange targets.
+        database.executemany(
+            "UPDATE learned_rules SET canonical_key = ? WHERE id = ?",
+            [
+                (f"conflict-edit:{edit.id}:{uuid.uuid4().hex}", edit.id)
+                for edit in edits
+                if str(by_id[edit.id]["canonical_key"]) != prepared[edit.id][4]
+            ],
+        )
+        for edit in edits:
+            if edit.id not in changed and edit.id != rule_id:
+                continue
+            _, preferred, avoid, _, key, triggers = prepared[edit.id]
+            database.execute(
+                "UPDATE learned_rules SET canonical_key = ?, preferred_value = ?, "
+                "avoid_values_json = ?, status = 'active', "
+                "manual_override = CASE WHEN ? THEN 1 ELSE manual_override END, "
+                "user_reviewed = 1, updated_at = ? WHERE id = ?",
+                (
+                    key,
+                    preferred,
+                    json.dumps(avoid, ensure_ascii=False),
+                    int(edit.id in changed),
+                    now,
+                    edit.id,
+                ),
+            )
+            if edit.id in changed:
+                database.execute(
+                    "DELETE FROM rule_keywords WHERE rule_id = ?", (edit.id,)
+                )
+                database.executemany(
+                    "INSERT INTO rule_keywords(rule_id, keyword, normalized_keyword, weight) "
+                    "VALUES(?, ?, ?, 1)",
+                    [
+                        (edit.id, value, normalize_match_text(value))
+                        for value in triggers
+                    ],
+                )
+        if any(
+            _find_conflicting_active_rules(
+                database,
+                rule_id=edit.id,
+                preferred_value=prepared[edit.id][1],
+                avoid_values=prepared[edit.id][2],
+            )
+            for edit in edits
+        ):
+            raise ValueError("edited rules still conflict")
+
+        for row in rows:
+            old_key = str(row["canonical_key"])
+            if old_key not in final_keys:
+                database.execute(
+                    "INSERT OR IGNORE INTO rule_suppressions(canonical_key, created_at) "
+                    "VALUES(?, ?)",
+                    (old_key, now),
+                )
+        for edit in edits:
+            preferred = prepared[edit.id][1]
+            database.executemany(
+                "DELETE FROM rule_suppressions WHERE canonical_key = ?",
+                [
+                    (key,)
+                    for key in (
+                        prepared[edit.id][4],
+                        *_legacy_canonical_keys(preferred),
+                    )
+                ],
+            )
+        _recheck_pending_conflicts(database, now)
+        database.commit()
+
+
+def get_pending_rule_conflicts() -> list[dict[str, object]]:
+    """Return pending rules and the active rules they directly reverse."""
+    with state_db.connection() as database:
+        pending = database.execute(
+            "SELECT id, preferred_value, avoid_values_json, updated_at "
+            "FROM learned_rules WHERE status = 'pending_conflict' "
+            "ORDER BY created_at, id"
+        ).fetchall()
+        results: list[dict[str, object]] = []
+        for row in pending:
+            avoid = json.loads(str(row["avoid_values_json"]))
+            conflicts = _find_conflicting_active_rules(
+                database,
+                rule_id=int(row["id"]),
+                preferred_value=str(row["preferred_value"]),
+                avoid_values=avoid,
+            )
+            if not conflicts:
+                continue
+            active = database.execute(
+                "SELECT id, preferred_value, avoid_values_json, updated_at "
+                "FROM learned_rules "
+                f"WHERE id IN ({','.join('?' for _ in conflicts)})",
+                tuple(conflict_id for conflict_id, _ in conflicts),
+            ).fetchall()
+            results.append(
+                {
+                    "new_rule": {
+                        "id": int(row["id"]),
+                        "preferred_value": str(row["preferred_value"]),
+                        "avoid_values": json.loads(str(row["avoid_values_json"])),
+                        "updated_at": float(row["updated_at"]),
+                        "keywords": [
+                            str(item["keyword"])
+                            for item in database.execute(
+                                "SELECT keyword FROM rule_keywords WHERE rule_id = ? "
+                                "ORDER BY rowid",
+                                (int(row["id"]),),
+                            )
+                        ],
+                    },
+                    "old_rules": [
+                        {
+                            "id": int(item["id"]),
+                            "preferred_value": str(item["preferred_value"]),
+                            "avoid_values": json.loads(str(item["avoid_values_json"])),
+                            "updated_at": float(item["updated_at"]),
+                            "keywords": [
+                                str(keyword["keyword"])
+                                for keyword in database.execute(
+                                    "SELECT keyword FROM rule_keywords WHERE rule_id = ? "
+                                    "ORDER BY rowid",
+                                    (int(item["id"]),),
+                                )
+                            ],
+                        }
+                        for item in active
+                    ],
+                }
+            )
+    return results
 
 
 def clear_personalization_data() -> dict[str, int]:
@@ -1524,17 +1700,15 @@ def clear_personalization_data() -> dict[str, int]:
             "corrections": int(
                 database.execute("SELECT COUNT(*) FROM correction_events").fetchone()[0]
             ),
-            "preferences": int(
-                database.execute("SELECT COUNT(*) FROM learned_preferences").fetchone()[
-                    0
-                ]
+            "rules": int(
+                database.execute("SELECT COUNT(*) FROM learned_rules").fetchone()[0]
             ),
             "reflection_runs": int(
                 database.execute("SELECT COUNT(*) FROM reflection_runs").fetchone()[0]
             ),
         }
-        database.execute("DELETE FROM learned_preferences")
-        database.execute("DELETE FROM preference_suppressions")
+        database.execute("DELETE FROM learned_rules")
+        database.execute("DELETE FROM rule_suppressions")
         database.execute("DELETE FROM correction_events")
         database.execute("DELETE FROM reflection_runs")
         database.commit()
@@ -1547,16 +1721,16 @@ def _validated_values(
     cleaned: list[str] = []
     for value in values:
         if not isinstance(value, str):
-            raise ValueError("preference values must be strings")
+            raise ValueError("rule values must be strings")
         if not value.strip():
-            raise ValueError("preference value has an invalid length")
+            raise ValueError("rule value has an invalid length")
         for part in re.split(r"[\r\n]+", value):
             item = part.strip()
             if not item:
                 continue
             if len(item) > max_chars:
-                raise ValueError("preference value has an invalid length")
+                raise ValueError("rule value has an invalid length")
             cleaned.append(item)
     if len(cleaned) > max_items:
-        raise ValueError("too many preference values")
+        raise ValueError("too many rule values")
     return _dedupe_values(cleaned)

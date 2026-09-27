@@ -323,7 +323,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             .ToArray();
     }
 
-    public async Task<LearnedPreferencesResult> GetLearnedPreferencesAsync(
+    public async Task<LearnedRulesResult> GetLearnedRulesAsync(
         int limit,
         int offset,
         string status,
@@ -333,64 +333,111 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         JsonElement result = await SendCommandAsync(
-            "get_learned_preferences",
+            "get_learned_rules",
             new { limit, offset, status, review, sort, query },
             cancellationToken);
-        return result.Deserialize<LearnedPreferencesResult>()
-            ?? throw new InvalidDataException("Python 后端返回了无效偏好列表");
+        return result.Deserialize<LearnedRulesResult>()
+            ?? throw new InvalidDataException("Python 后端返回了无效规则列表");
     }
 
-    public Task<JsonElement> CreateLearnedPreferenceAsync(
-        LearnedPreferenceState preference,
+    public Task<JsonElement> CreateLearnedRuleAsync(
+        LearnedRuleState rule,
         CancellationToken cancellationToken = default) =>
         SendCommandAsync(
-            "create_learned_preference",
+            "create_learned_rule",
             new
             {
-                kind = preference.Kind,
-                preferred_value = preference.PreferredValue,
-                avoid_values = preference.AvoidValues,
-                keywords = preference.Keywords,
-                status = preference.Status,
+                preferred_value = rule.PreferredValue,
+                avoid_values = rule.AvoidValues,
+                keywords = rule.Keywords,
+                status = rule.Status,
             },
             cancellationToken);
 
-    public Task<JsonElement> UpdateLearnedPreferenceAsync(
-        LearnedPreferenceState preference,
+    public Task<JsonElement> UpdateLearnedRuleAsync(
+        LearnedRuleState rule,
         CancellationToken cancellationToken = default) =>
         SendCommandAsync(
-            "update_learned_preference",
+            "update_learned_rule",
             new
             {
-                preference_id = preference.Id,
-                kind = preference.Kind,
-                preferred_value = preference.PreferredValue,
-                avoid_values = preference.AvoidValues,
-                keywords = preference.Keywords,
-                status = preference.Status,
+                rule_id = rule.Id,
+                preferred_value = rule.PreferredValue,
+                avoid_values = rule.AvoidValues,
+                keywords = rule.Keywords,
+                status = rule.Status,
             },
             cancellationToken);
 
-    public Task<JsonElement> DeleteLearnedPreferenceAsync(
-        int preferenceId,
+    public Task<JsonElement> DeleteLearnedRuleAsync(
+        int ruleId,
         CancellationToken cancellationToken = default) =>
         SendCommandAsync(
-            "delete_learned_preference",
-            new { preference_id = preferenceId },
+            "delete_learned_rule",
+            new { rule_id = ruleId },
             cancellationToken);
 
-    public Task<JsonElement> SetLearnedPreferenceReviewedAsync(
-        int preferenceId,
+    public Task<JsonElement> SetLearnedRuleReviewedAsync(
+        int ruleId,
         bool reviewed,
         CancellationToken cancellationToken = default) =>
         SendCommandAsync(
-            "set_learned_preference_reviewed",
-            new { preference_id = preferenceId, reviewed },
+            "set_learned_rule_reviewed",
+            new { rule_id = ruleId, reviewed },
+            cancellationToken);
+
+    public Task<JsonElement> SetLearnedRuleEnabledAsync(
+        int ruleId,
+        bool enabled,
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync(
+            "set_learned_rule_enabled",
+            new { rule_id = ruleId, enabled },
             cancellationToken);
 
     public Task<JsonElement> ClearPersonalizationAsync(
         CancellationToken cancellationToken = default) =>
         SendCommandAsync("clear_personalization", null, cancellationToken);
+
+    public async Task<RuleConflictResult> GetRuleConflictsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync(
+            "get_rule_conflicts", null, cancellationToken);
+        return result.Deserialize<RuleConflictResult>()
+            ?? throw new InvalidDataException("Python 后端返回了无效规则冲突列表");
+    }
+
+    public Task<JsonElement> ResolveRuleConflictAsync(
+        int ruleId,
+        string action,
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync(
+            "resolve_rule_conflict", new { rule_id = ruleId, action }, cancellationToken);
+
+    public Task<JsonElement> SaveRuleConflictEditsAsync(
+        int ruleId,
+        LearnedRuleState newRule,
+        IReadOnlyList<LearnedRuleState> oldRules,
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync(
+            "save_rule_conflict_edits",
+            new
+            {
+                rule_id = ruleId,
+                new_rule = ConflictEditPayload(newRule),
+                old_rules = oldRules.Select(ConflictEditPayload).ToArray(),
+            },
+            cancellationToken);
+
+    private static object ConflictEditPayload(LearnedRuleState rule) => new
+    {
+        id = rule.Id,
+        updated_at = rule.UpdatedAt,
+        preferred_value = rule.PreferredValue,
+        avoid_values = rule.AvoidValues,
+        keywords = rule.Keywords,
+    };
 
     public Task<JsonElement> StartPersonalizationLearningAsync(
         CancellationToken cancellationToken = default) =>

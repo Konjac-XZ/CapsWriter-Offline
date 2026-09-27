@@ -22,8 +22,8 @@ from src.personalization.reflection import (
 )
 from src.personalization.store import (
     CorrectionEvent,
-    create_learned_preference,
-    delete_learned_preference,
+    create_learned_rule,
+    delete_learned_rule,
     lease_due_corrections,
     record_correction,
 )
@@ -59,9 +59,8 @@ def _response(event_id: int, revision: int) -> str:
                 {
                     "event_id": event_id,
                     "event_revision": revision,
-                    "classification": "preference",
-                    "preference": {
-                        "kind": "spelling",
+                    "classification": "rule",
+                    "rule": {
                         "preferred_value": "TypeScript",
                         "avoid_values": ["Type Script"],
                         "keywords": [],
@@ -88,12 +87,20 @@ def test_parse_reflection_response_requires_exact_event_coverage():
         parse_reflection_response(_response(999, event.event_revision), [event])
 
 
+def test_rule_response_rejects_category_field():
+    event = _event()
+    payload = json.loads(_response(event.id, event.event_revision))
+    payload["results"][0]["rule"]["kind"] = "spelling"
+    with pytest.raises(ValueError, match="must not contain kind"):
+        parse_reflection_response(json.dumps(payload), [event])
+
+
 def test_parse_reflection_response_accepts_multiple_preferences_for_one_event():
     event = _event()
     payload = json.loads(_response(event.id, event.event_revision))
     second = json.loads(json.dumps(payload["results"][0]))
-    second["preference"]["preferred_value"] = "TS"
-    second["preference"]["avoid_values"] = ["T S"]
+    second["rule"]["preferred_value"] = "TS"
+    second["rule"]["avoid_values"] = ["T S"]
     payload["results"].append(second)
 
     outcomes = parse_reflection_response(json.dumps(payload), [event])
@@ -114,7 +121,7 @@ def test_parse_reflection_response_rejects_mixed_results_for_one_event():
             "event_id": event.id,
             "event_revision": event.event_revision,
             "classification": "discard",
-            "preference": None,
+            "rule": None,
         }
     )
 
@@ -131,7 +138,7 @@ def test_parse_reflection_response_accepts_complete_singleton_object():
     assert len(outcomes) == 1
     assert outcomes[0].event_id == event.id
     assert outcomes[0].event_revision == event.event_revision
-    assert outcomes[0].classification == "preference"
+    assert outcomes[0].classification == "rule"
 
 
 def test_parse_reflection_response_rejects_incomplete_singleton_object():
@@ -166,25 +173,14 @@ def test_reflection_payload_includes_asr_only_for_source_diagnosis():
     assert payload[0]["polish_history_context"] == ["更早的上屏", "最近的上屏"]
     assert payload[0]["committed_text"] == "Type Script"
     assert payload[0]["corrected_text"] == "TypeScript"
-    assert "asr_text 仅用于诊断" in messages[0]["content"]
-    assert "它本身不是用户偏好证据" in messages[0]["content"]
-    assert "不得根据 asr_text 到 committed_text" in messages[0]["content"]
-    assert "不得从上下文本身提取偏好" in messages[0]["content"]
-    assert "实际提供给润色 LLM 的最近上屏历史快照" in messages[0]["content"]
-    assert (
-        "不得直接从 polish_history_context 中提取 preference" in messages[0]["content"]
-    )
-    assert "必须返回 content_revision" in messages[0]["content"]
-    assert "直接差异只用于定位编辑位置" in messages[0]["content"]
-    assert "最短但语义完整、作用域安全" in messages[0]["content"]
-    assert "必要语义锚点是偏好规则本体的一部分" in messages[0]["content"]
-    assert "preferred_value 与每个 avoid_value 必须结构对齐" in messages[0]["content"]
-    assert "不能用来弥补过宽" in messages[0]["content"]
-    assert "非空的 keywords（retrieval keywords）数组" in messages[0]["content"]
-    assert "不得遗漏，也不得返回空数组" in messages[0]["content"]
-    assert "不要输出confidence" in messages[0]["content"].replace(" ", "")
-    assert "单纯的标点变化不应形成学习偏好" in messages[0]["content"]
-    assert "casing|punctuation" not in messages[0]["content"]
+    prompt = messages[0]["content"]
+    assert "唯一直接证据是 committed_text 到 corrected_text" in prompt
+    assert "不得从中单独提取规则" in prompt
+    assert "content_revision" in prompt
+    assert "单纯标点变化" in prompt
+    assert '"classification":"rule|content_revision|discard|ambiguous"' in prompt
+    assert '"rule":null' in prompt
+    assert "不要输出 kind" in prompt
 
 
 def test_reflection_retry_includes_safe_previous_failure():
@@ -200,7 +196,7 @@ def test_reflection_retry_includes_safe_previous_failure():
     assert payload[0]["previous_failure"] == (
         "ValueError: reflection response must contain a results array"
     )
-    assert "只能用于修正本次输出格式" in messages[0]["content"]
+    assert "只帮助修正响应格式" in messages[0]["content"]
 
 
 def test_reflection_request_rejects_multiple_correction_events():
@@ -227,10 +223,9 @@ def test_reflection_reasoning_settings_support_both_litellm_forms() -> None:
     ) == (None, None, "invalid_reasoning_effort")
 
 
-def test_reflection_response_discards_punctuation_preference():
-    event = _event()
+def test_reflection_response_discards_punctuation_only_edit():
+    event = replace(_event(), committed_text="你好，世界", corrected_text="你好。世界")
     payload = json.loads(_response(event.id, event.event_revision))
-    payload["results"][0]["preference"]["kind"] = "punctuation"
 
     outcomes = parse_reflection_response(json.dumps(payload), [event])
 
@@ -292,7 +287,7 @@ def test_process_batch_discards_tip_prefix_truncation_without_provider(monkeypat
             "FROM correction_events"
         ).fetchone()
         preference_count = database.execute(
-            "SELECT COUNT(*) AS count FROM learned_preferences"
+            "SELECT COUNT(*) AS count FROM learned_rules"
         ).fetchone()["count"]
         run = database.execute(
             "SELECT provider, model, event_count, outcome FROM reflection_runs"
@@ -541,7 +536,7 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
             "SELECT event_revision, processed_revision FROM correction_events"
         ).fetchone()
         preference = database.execute(
-            "SELECT preferred_value, status FROM learned_preferences"
+            "SELECT preferred_value, status FROM learned_rules"
         ).fetchone()
         run = database.execute("SELECT outcome FROM reflection_runs").fetchone()
     assert tuple(correction) == (1, 1)
@@ -558,13 +553,12 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
         record
         for record in caplog.records
         if getattr(record, "diagnostic_event", None)
-        == "personalization.reflection.preference_learned"
+        == "personalization.reflection.rule_learned"
     )
     assert learned.levelno == logging.INFO
-    assert learned.getMessage() == "个性化反思学习到新偏好：TypeScript"
+    assert learned.getMessage() == "个性化反思学习到新规则：TypeScript"
     assert learned.diagnostic_fields == {
         "correction_event_id": events[0].id,
-        "preference_kind": "spelling",
         "preferred_value": "TypeScript",
         "avoid_value_count": 1,
         "keyword_count": 0,
@@ -572,14 +566,13 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
 
 
 def test_suppressed_proposal_is_not_logged_as_learned(monkeypatch, caplog):
-    preference_id = create_learned_preference(
-        kind="spelling",
+    rule_id = create_learned_rule(
         preferred_value="TypeScript",
         avoid_values=("Type Script",),
         keywords=(),
         status="active",
     )
-    assert delete_learned_preference(preference_id)
+    assert delete_learned_rule(rule_id)
     assert record_correction(
         session_id="session-suppressed",
         asr_text="Type Script",
@@ -616,13 +609,13 @@ def test_suppressed_proposal_is_not_logged_as_learned(monkeypatch, caplog):
             "SELECT processed_revision FROM correction_events WHERE id = ?", (event.id,)
         ).fetchone()
         preference_count = database.execute(
-            "SELECT COUNT(*) FROM learned_preferences"
+            "SELECT COUNT(*) FROM learned_rules"
         ).fetchone()[0]
     assert correction["processed_revision"] == event.event_revision
     assert preference_count == 0
     assert not any(
         getattr(record, "diagnostic_event", None)
-        == "personalization.reflection.preference_learned"
+        == "personalization.reflection.rule_learned"
         for record in caplog.records
     )
 
@@ -657,7 +650,7 @@ def test_process_batch_runs_eight_single_event_requests_concurrently(monkeypatch
                             "event_id": event["event_id"],
                             "event_revision": event["event_revision"],
                             "classification": "discard",
-                            "preference": None,
+                            "rule": None,
                         }
                     ),
                     200,

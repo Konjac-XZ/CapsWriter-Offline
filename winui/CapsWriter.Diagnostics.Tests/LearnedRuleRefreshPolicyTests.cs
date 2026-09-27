@@ -3,31 +3,31 @@ using Xunit;
 
 namespace CapsWriter.Diagnostics.Tests;
 
-public sealed class LearnedPreferenceRefreshPolicyTests
+public sealed class LearnedRuleRefreshPolicyTests
 {
     [Theory]
     [InlineData("success")]
     [InlineData("partial_failure")]
-    public void CanChangePreferences_AcceptsOutcomesWithAppliedEvents(string outcome)
+    public void CanChangeRules_AcceptsOutcomesWithAppliedEvents(string outcome)
     {
-        Assert.True(LearnedPreferenceRefreshPolicy.CanChangePreferences(outcome));
+        Assert.True(LearnedRuleRefreshPolicy.CanChangeRules(outcome));
     }
 
     [Theory]
     [InlineData(null)]
     [InlineData("failure")]
     [InlineData("cancelled")]
-    public void CanChangePreferences_RejectsOutcomesWithoutAppliedEvents(string? outcome)
+    public void CanChangeRules_RejectsOutcomesWithoutAppliedEvents(string? outcome)
     {
-        Assert.False(LearnedPreferenceRefreshPolicy.CanChangePreferences(outcome));
+        Assert.False(LearnedRuleRefreshPolicy.CanChangeRules(outcome));
     }
 
     [Fact]
     public void GetRequestCount_AddsLookaheadWithoutExceedingLimit()
     {
-        Assert.Equal(20, LearnedPreferenceRefreshPolicy.GetRequestCount(0, 20));
-        Assert.Equal(40, LearnedPreferenceRefreshPolicy.GetRequestCount(20, 20));
-        Assert.Equal(500, LearnedPreferenceRefreshPolicy.GetRequestCount(490, 20));
+        Assert.Equal(20, LearnedRuleRefreshPolicy.GetRequestCount(0, 20));
+        Assert.Equal(40, LearnedRuleRefreshPolicy.GetRequestCount(20, 20));
+        Assert.Equal(500, LearnedRuleRefreshPolicy.GetRequestCount(490, 20));
     }
 
     [Fact]
@@ -36,7 +36,7 @@ public sealed class LearnedPreferenceRefreshPolicyTests
         int[] previouslyLoaded = [.. Enumerable.Range(1, 20)];
         int[] refreshed = [100, .. Enumerable.Range(1, 39)];
 
-        int retained = LearnedPreferenceRefreshPolicy.GetRetainedPrefixCount(
+        int retained = LearnedRuleRefreshPolicy.GetRetainedPrefixCount(
             previouslyLoaded,
             refreshed,
             minimumCount: previouslyLoaded.Length);
@@ -51,7 +51,7 @@ public sealed class LearnedPreferenceRefreshPolicyTests
         int[] previouslyLoaded = [.. Enumerable.Range(1, 20)];
         int[] refreshed = [.. Enumerable.Range(1, 40)];
 
-        int retained = LearnedPreferenceRefreshPolicy.GetRetainedPrefixCount(
+        int retained = LearnedRuleRefreshPolicy.GetRetainedPrefixCount(
             previouslyLoaded,
             refreshed,
             minimumCount: previouslyLoaded.Length);

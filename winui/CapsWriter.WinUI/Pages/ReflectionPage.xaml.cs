@@ -11,36 +11,38 @@ namespace CapsWriter_WinUI.Pages;
 
 public sealed partial class ReflectionPage : Page
 {
-    private const int PreferencePageSize = 20;
+    private const int RulePageSize = 20;
     private readonly PythonServiceClient _client;
-    private readonly DispatcherQueueTimer _preferenceSearchTimer;
-    private IReadOnlyList<LearnedPreferenceState> _allPreferences = [];
-    private ScrollViewer? _preferencesScrollViewer;
-    private int _filteredPreferenceTotal;
-    private bool _preferenceControlsReady;
+    private readonly DispatcherQueueTimer _ruleSearchTimer;
+    private IReadOnlyList<LearnedRuleState> _allRules = [];
+    private ScrollViewer? _rulesScrollViewer;
+    private int _filteredRuleTotal;
+    private bool _ruleControlsReady;
     private bool _subscribed;
-    private bool _loadingPreferences;
-    private bool _mutatingPreferences;
+    private bool _loadingRules;
+    private bool _mutatingRules;
     private bool _startingLearning;
     private bool _pageLoaded;
     private double _lastAppliedReflectionCompletion = double.MinValue;
     private double? _pendingReflectionCompletion;
-    private Task? _automaticPreferenceRefreshTask;
+    private Task? _automaticRuleRefreshTask;
+    private bool _showingRuleConflicts;
+    private readonly HashSet<int> _deferredRuleConflicts = [];
 
-    public ObservableCollection<LearnedPreferenceState> Preferences { get; } = [];
+    public ObservableCollection<LearnedRuleState> Rules { get; } = [];
 
     public ReflectionPage()
     {
         InitializeComponent();
-        PreferencesList.ItemsSource = Preferences;
+        RulesList.ItemsSource = Rules;
         _client = ((App)Application.Current).ServiceClient;
-        _preferenceSearchTimer = DispatcherQueue.CreateTimer();
-        _preferenceSearchTimer.Interval = TimeSpan.FromMilliseconds(300);
-        _preferenceSearchTimer.IsRepeating = false;
-        _preferenceSearchTimer.Tick += PreferenceSearchTimer_Tick;
+        _ruleSearchTimer = DispatcherQueue.CreateTimer();
+        _ruleSearchTimer.Interval = TimeSpan.FromMilliseconds(300);
+        _ruleSearchTimer.IsRepeating = false;
+        _ruleSearchTimer.Tick += RuleSearchTimer_Tick;
         ReviewFilter.SelectedIndex = 0;
-        PreferenceSort.SelectedIndex = 0;
-        _preferenceControlsReady = true;
+        RuleSort.SelectedIndex = 0;
+        _ruleControlsReady = true;
     }
 
     private async void Page_Loaded(object sender, RoutedEventArgs e)
@@ -57,28 +59,30 @@ public sealed partial class ReflectionPage : Page
             Apply(snapshot.Reflection);
             reflectionCompletion = SuccessfulReflectionCompletion(snapshot.Reflection);
         }
-        if (await LoadPreferencesAsync())
+        if (await LoadRulesAsync())
         {
             AcknowledgeReflectionCompletion(reflectionCompletion);
         }
-        TryStartAutomaticPreferenceRefresh();
+        await ShowPendingRuleConflictsAsync();
+        TryStartAutomaticRuleRefresh();
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
         _pageLoaded = false;
+        _deferredRuleConflicts.Clear();
         _pendingReflectionCompletion = null;
-        _preferenceSearchTimer.Stop();
+        _ruleSearchTimer.Stop();
         if (!_subscribed)
         {
             return;
         }
         _client.SnapshotReceived -= Client_SnapshotReceived;
         _subscribed = false;
-        if (_preferencesScrollViewer is not null)
+        if (_rulesScrollViewer is not null)
         {
-            _preferencesScrollViewer.ViewChanged -= PreferencesScrollViewer_ViewChanged;
-            _preferencesScrollViewer = null;
+            _rulesScrollViewer.ViewChanged -= RulesScrollViewer_ViewChanged;
+            _rulesScrollViewer = null;
         }
     }
 
@@ -86,7 +90,7 @@ public sealed partial class ReflectionPage : Page
         DispatcherQueue.TryEnqueue(() =>
         {
             Apply(snapshot.Reflection);
-            QueueAutomaticPreferenceRefresh(snapshot.Reflection);
+            QueueAutomaticRuleRefresh(snapshot.Reflection);
         });
 
     private void Apply(ReflectionState state)
@@ -97,11 +101,11 @@ public sealed partial class ReflectionPage : Page
                 ? $"{phase}（{state.ActiveEventCount} 个）"
                 : phase;
         PendingText.Text = (state.Storage?.Corrections.Pending ?? 0).ToString();
-        PreferenceText.Text = (state.Storage?.Preferences.Values.Sum() ?? 0).ToString();
+        RuleText.Text = (state.Storage?.Rules.Values.Sum() ?? 0).ToString();
         UpdateStartLearningButtonState(state);
     }
 
-    private void QueueAutomaticPreferenceRefresh(ReflectionState state)
+    private void QueueAutomaticRuleRefresh(ReflectionState state)
     {
         if (SuccessfulReflectionCompletion(state) is not double completion
             || completion <= _lastAppliedReflectionCompletion)
@@ -111,30 +115,30 @@ public sealed partial class ReflectionPage : Page
         _pendingReflectionCompletion = Math.Max(
             _pendingReflectionCompletion ?? double.MinValue,
             completion);
-        TryStartAutomaticPreferenceRefresh();
+        TryStartAutomaticRuleRefresh();
     }
 
-    private void TryStartAutomaticPreferenceRefresh()
+    private void TryStartAutomaticRuleRefresh()
     {
         if (!_pageLoaded
-            || _loadingPreferences
-            || _mutatingPreferences
+            || _loadingRules
+            || _mutatingRules
             || _pendingReflectionCompletion is null
             || _pendingReflectionCompletion <= _lastAppliedReflectionCompletion
-            || _automaticPreferenceRefreshTask is { IsCompleted: false })
+            || _automaticRuleRefreshTask is { IsCompleted: false })
         {
             return;
         }
-        _automaticPreferenceRefreshTask = RefreshPreferencesAfterReflectionAsync();
+        _automaticRuleRefreshTask = RefreshRulesAfterReflectionAsync();
     }
 
-    private async Task RefreshPreferencesAfterReflectionAsync()
+    private async Task RefreshRulesAfterReflectionAsync()
     {
         bool restartIfPending = true;
         try
         {
             while (_pageLoaded
-                && !_mutatingPreferences
+                && !_mutatingRules
                 && _pendingReflectionCompletion is double completion)
             {
                 _pendingReflectionCompletion = null;
@@ -142,10 +146,10 @@ public sealed partial class ReflectionPage : Page
                 {
                     continue;
                 }
-                int requestedCount = LearnedPreferenceRefreshPolicy.GetRequestCount(
-                    _allPreferences.Count,
-                    PreferencePageSize);
-                bool refreshed = await LoadPreferencesAsync(
+                int requestedCount = LearnedRuleRefreshPolicy.GetRequestCount(
+                    _allRules.Count,
+                    RulePageSize);
+                bool refreshed = await LoadRulesAsync(
                     requestedCount,
                     showProgress: false,
                     preserveExistingOnFailure: true,
@@ -162,14 +166,15 @@ public sealed partial class ReflectionPage : Page
                     break;
                 }
                 AcknowledgeReflectionCompletion(completion);
+                await ShowPendingRuleConflictsAsync();
             }
         }
         finally
         {
-            _automaticPreferenceRefreshTask = null;
+            _automaticRuleRefreshTask = null;
             if (restartIfPending)
             {
-                TryStartAutomaticPreferenceRefresh();
+                TryStartAutomaticRuleRefresh();
             }
         }
     }
@@ -190,13 +195,176 @@ public sealed partial class ReflectionPage : Page
     }
 
     private static double? SuccessfulReflectionCompletion(ReflectionState state) =>
-        LearnedPreferenceRefreshPolicy.CanChangePreferences(state.LastOutcome)
+        LearnedRuleRefreshPolicy.CanChangeRules(state.LastOutcome)
         && state.LastCompletedAt is double completion
             ? completion
             : null;
 
-    private async void ReloadPreferences_Click(object sender, RoutedEventArgs e) =>
-        await LoadPreferencesAsync();
+    private async void ReloadRules_Click(object sender, RoutedEventArgs e) =>
+        await RefreshRulesAndConflictsAsync();
+
+    private async Task RefreshRulesAndConflictsAsync()
+    {
+        await LoadRulesAsync();
+        await ShowPendingRuleConflictsAsync();
+    }
+
+    private async Task ShowPendingRuleConflictsAsync(int? preferredRuleId = null)
+    {
+        if (!_pageLoaded || _showingRuleConflicts || _mutatingRules)
+        {
+            return;
+        }
+        _showingRuleConflicts = true;
+        try
+        {
+            while (_pageLoaded)
+            {
+                RuleConflictResult result = await _client.GetRuleConflictsAsync();
+                RuleConflictState? conflict = result.Items.FirstOrDefault(
+                    item => item.NewRule.Id == preferredRuleId)
+                    ?? result.Items.FirstOrDefault(
+                        item => !_deferredRuleConflicts.Contains(item.NewRule.Id));
+                preferredRuleId = null;
+                if (conflict is null)
+                {
+                    break;
+                }
+                Grid comparison = new() { ColumnSpacing = 12, MinWidth = 620 };
+                comparison.ColumnDefinitions.Add(new ColumnDefinition());
+                comparison.ColumnDefinitions.Add(new ColumnDefinition());
+                StackPanel oldPanel = new() { Spacing = 12 };
+                oldPanel.Children.Add(new TextBlock { Text = "当前规则", FontSize = 16 });
+                List<Func<LearnedRuleState>> readOldRules = [];
+                foreach (LearnedRuleState oldRule in conflict.OldRules)
+                {
+                    (StackPanel editor, Func<LearnedRuleState> read) = ConflictEditor(oldRule);
+                    oldPanel.Children.Add(editor);
+                    readOldRules.Add(read);
+                }
+                Grid.SetColumn(oldPanel, 0);
+                comparison.Children.Add(oldPanel);
+                StackPanel newPanel = new() { Spacing = 12 };
+                newPanel.Children.Add(new TextBlock { Text = "新规则", FontSize = 16 });
+                (StackPanel newEditor, Func<LearnedRuleState> readNewRule) =
+                    ConflictEditor(conflict.NewRule);
+                newPanel.Children.Add(newEditor);
+                Grid.SetColumn(newPanel, 1);
+                comparison.Children.Add(newPanel);
+                Button saveEditsButton = new() { Content = "保存编辑" };
+                TextBlock editError = new()
+                {
+                    TextWrapping = TextWrapping.Wrap,
+                    Visibility = Visibility.Collapsed,
+                };
+                StackPanel content = new() { Spacing = 12 };
+                content.Children.Add(comparison);
+                content.Children.Add(saveEditsButton);
+                content.Children.Add(editError);
+                ContentDialog dialog = new()
+                {
+                    XamlRoot = XamlRoot,
+                    Title = "规则冲突",
+                    Content = new ScrollViewer { Content = content, MaxHeight = 560 },
+                    PrimaryButtonText = "使用新规则",
+                    SecondaryButtonText = "保留旧规则",
+                    CloseButtonText = "稍后",
+                    DefaultButton = ContentDialogButton.Close,
+                };
+                bool savedEdits = false;
+                saveEditsButton.Click += async (_, _) =>
+                {
+                    saveEditsButton.IsEnabled = false;
+                    editError.Visibility = Visibility.Collapsed;
+                    try
+                    {
+                        await _client.SaveRuleConflictEditsAsync(
+                            conflict.NewRule.Id,
+                            readNewRule(),
+                            readOldRules.Select(read => read()).ToList());
+                        savedEdits = true;
+                        dialog.Hide();
+                    }
+                    catch (Exception exception)
+                    {
+                        _client.ReportLocalException(
+                            "personalization.rule_conflict_edit_failed", "保存冲突规则失败", exception);
+                        editError.Text = exception.Message;
+                        editError.Visibility = Visibility.Visible;
+                        saveEditsButton.IsEnabled = true;
+                    }
+                };
+                ContentDialogResult choice = await dialog.ShowAsync();
+                if (!_pageLoaded)
+                {
+                    break;
+                }
+                if (savedEdits)
+                {
+                    await LoadRulesAsync(Math.Max(RulePageSize, _allRules.Count));
+                    continue;
+                }
+                if (choice == ContentDialogResult.None)
+                {
+                    _deferredRuleConflicts.Add(conflict.NewRule.Id);
+                    continue;
+                }
+                string action = choice == ContentDialogResult.Primary
+                    ? "use_new" : "keep_old";
+                await _client.ResolveRuleConflictAsync(conflict.NewRule.Id, action);
+                await LoadRulesAsync(Math.Max(RulePageSize, _allRules.Count));
+            }
+        }
+        catch (Exception exception)
+        {
+            _client.ReportLocalException(
+                "personalization.rule_conflict_failed", "处理规则冲突失败", exception);
+        }
+        finally
+        {
+            _showingRuleConflicts = false;
+        }
+    }
+
+    private static (StackPanel Editor, Func<LearnedRuleState> Read) ConflictEditor(
+        LearnedRuleState rule)
+    {
+        TextBox preferred = new()
+        {
+            Header = "首选内容",
+            Text = rule.PreferredValue,
+            MaxLength = 200,
+        };
+        TextBox avoid = new()
+        {
+            Header = "避免内容（每行一项）",
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MinHeight = 72,
+        };
+        avoid.Text = string.Join(Environment.NewLine, rule.AvoidValues);
+        TextBox keywords = new()
+        {
+            Header = "检索触发词（每行一项）",
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MinHeight = 72,
+        };
+        keywords.Text = string.Join(Environment.NewLine, rule.Keywords);
+        StackPanel editor = new() { Spacing = 8 };
+        editor.Children.Add(preferred);
+        editor.Children.Add(avoid);
+        editor.Children.Add(keywords);
+        LearnedRuleState Read() => new()
+        {
+            Id = rule.Id,
+            UpdatedAt = rule.UpdatedAt,
+            PreferredValue = preferred.Text.Trim(),
+            AvoidValues = ParseLines(avoid.Text),
+            Keywords = ParseLines(keywords.Text),
+        };
+        return (editor, Read);
+    }
 
     private async void StartLearning_Click(object sender, RoutedEventArgs e)
     {
@@ -253,7 +421,7 @@ public sealed partial class ReflectionPage : Page
 
     private async void ClearPersonalization_Click(object sender, RoutedEventArgs e)
     {
-        if (_mutatingPreferences)
+        if (_mutatingRules)
         {
             return;
         }
@@ -261,7 +429,7 @@ public sealed partial class ReflectionPage : Page
         {
             XamlRoot = XamlRoot,
             Title = "清空全部学习数据？",
-            Content = "这会删除修正队列、已学习偏好和反思运行记录；最近上屏内容、每日统计和任务约束不会受影响",
+            Content = "这会删除修正队列、已学习规则和反思运行记录；最近上屏内容、每日统计和任务约束不会受影响",
             PrimaryButtonText = "清空",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Close,
@@ -270,85 +438,108 @@ public sealed partial class ReflectionPage : Page
         {
             return;
         }
-        await RunPreferenceMutationAsync(
+        await RunRuleMutationAsync(
             () => _client.ClearPersonalizationAsync(),
             "清空学习数据失败");
     }
 
-    private async void DeletePreference_Click(object sender, RoutedEventArgs e)
+    private async void DeleteRule_Click(object sender, RoutedEventArgs e)
     {
-        LearnedPreferenceState? preference = FindPreference(sender);
-        if (preference is null || _mutatingPreferences)
+        LearnedRuleState? rule = FindRule(sender);
+        if (rule is null || _mutatingRules)
         {
             return;
         }
-        await RunPreferenceMutationAsync(
-            () => _client.DeleteLearnedPreferenceAsync(preference.Id),
-            "删除偏好失败");
+        await RunRuleMutationAsync(
+            () => _client.DeleteLearnedRuleAsync(rule.Id),
+            "删除规则失败");
     }
 
     private async void ToggleReview_Click(object sender, RoutedEventArgs e)
     {
-        LearnedPreferenceState? preference = FindPreference(sender);
-        if (preference is null || _mutatingPreferences)
+        LearnedRuleState? rule = FindRule(sender);
+        if (rule is null || _mutatingRules)
         {
             return;
         }
-        await RunPreferenceMutationAsync(
-            () => _client.SetLearnedPreferenceReviewedAsync(preference.Id, !preference.UserReviewed),
+        await RunRuleMutationAsync(
+            () => _client.SetLearnedRuleReviewedAsync(rule.Id, !rule.UserReviewed),
             "更新审核状态失败");
     }
 
-    private async void AddPreference_Click(object sender, RoutedEventArgs e)
+    private async void ToggleRuleEnabled_Click(object sender, RoutedEventArgs e)
     {
-        if (_mutatingPreferences)
+        LearnedRuleState? rule = FindRule(sender);
+        if (rule is null || _mutatingRules)
         {
             return;
         }
-        LearnedPreferenceState? created = await ShowPreferenceEditorAsync(
-            new LearnedPreferenceState
+        if (rule.Status == "pending_conflict")
+        {
+            _deferredRuleConflicts.Remove(rule.Id);
+            await ShowPendingRuleConflictsAsync(rule.Id);
+            return;
+        }
+        bool enable = rule.Status != "active";
+        if (enable)
+        {
+            _deferredRuleConflicts.Remove(rule.Id);
+        }
+        await RunRuleMutationAsync(
+            () => _client.SetLearnedRuleEnabledAsync(rule.Id, enable),
+            enable ? "启用规则失败" : "停用规则失败",
+            enable ? rule.Id : null);
+    }
+
+    private async void AddRule_Click(object sender, RoutedEventArgs e)
+    {
+        if (_mutatingRules)
+        {
+            return;
+        }
+        LearnedRuleState? created = await ShowRuleEditorAsync(
+            new LearnedRuleState
             {
-                Kind = "terminology",
                 Status = "active",
             },
-            "手动添加偏好");
+            "手动添加规则");
         if (created is null)
         {
             return;
         }
-        await RunPreferenceMutationAsync(
-            () => _client.CreateLearnedPreferenceAsync(created),
-            "添加偏好失败");
+        await RunRuleMutationAsync(
+            () => _client.CreateLearnedRuleAsync(created),
+            "添加规则失败");
     }
 
-    private async void EditPreference_Click(object sender, RoutedEventArgs e)
+    private async void EditRule_Click(object sender, RoutedEventArgs e)
     {
-        LearnedPreferenceState? preference = FindPreference(sender);
-        if (preference is null || _mutatingPreferences)
+        LearnedRuleState? rule = FindRule(sender);
+        if (rule is null || _mutatingRules)
         {
             return;
         }
-        LearnedPreferenceState? updated = await ShowPreferenceEditorAsync(
-            preference,
-            "编辑学习偏好");
+        LearnedRuleState? updated = await ShowRuleEditorAsync(
+            rule,
+            "编辑学习规则");
         if (updated is null)
         {
             return;
         }
-        updated.Id = preference.Id;
-        await RunPreferenceMutationAsync(
-            () => _client.UpdateLearnedPreferenceAsync(updated),
-            "保存偏好失败");
+        updated.Id = rule.Id;
+        await RunRuleMutationAsync(
+            () => _client.UpdateLearnedRuleAsync(updated),
+            "保存规则失败");
     }
 
-    private async Task<LearnedPreferenceState?> ShowPreferenceEditorAsync(
-        LearnedPreferenceState preference,
+    private async Task<LearnedRuleState?> ShowRuleEditorAsync(
+        LearnedRuleState rule,
         string title)
     {
         TextBox preferredValueBox = new()
         {
             Header = "首选内容",
-            Text = preference.PreferredValue,
+            Text = rule.PreferredValue,
             MaxLength = 200,
         };
         TextBox avoidValuesBox = new()
@@ -360,7 +551,7 @@ public sealed partial class ReflectionPage : Page
         };
         // Assign Text only after AcceptsReturn is enabled. Setting multiline text
         // while the control is still single-line truncates it at the first break.
-        avoidValuesBox.Text = string.Join(Environment.NewLine, preference.AvoidValues);
+        avoidValuesBox.Text = string.Join(Environment.NewLine, rule.AvoidValues);
         TextBox keywordsBox = new()
         {
             Header = "检索触发词（每行一项）",
@@ -368,33 +559,9 @@ public sealed partial class ReflectionPage : Page
             TextWrapping = TextWrapping.Wrap,
             MinHeight = 72,
         };
-        keywordsBox.Text = string.Join(Environment.NewLine, preference.Keywords);
-        ComboBox kindBox = BuildOptionBox(
-            "类型",
-            new (string Value, string Label)[]
-            {
-                ("terminology", "术语"),
-                ("spelling", "拼写"),
-                ("casing", "大小写"),
-                ("punctuation", "标点"),
-                ("formatting", "格式"),
-                ("style", "风格"),
-                ("avoidance", "规避"),
-            },
-            preference.Kind);
-        ComboBox statusBox = BuildOptionBox(
-            "状态",
-            new (string Value, string Label)[]
-            {
-                ("active", "生效"),
-                ("candidate", "候选"),
-                ("superseded", "已替代"),
-            },
-            preference.Status);
+        keywordsBox.Text = string.Join(Environment.NewLine, rule.Keywords);
         StackPanel editor = new() { Spacing = 10, MinWidth = 440 };
         editor.Children.Add(preferredValueBox);
-        editor.Children.Add(kindBox);
-        editor.Children.Add(statusBox);
         editor.Children.Add(avoidValuesBox);
         editor.Children.Add(keywordsBox);
 
@@ -412,26 +579,26 @@ public sealed partial class ReflectionPage : Page
             return null;
         }
 
-        return new LearnedPreferenceState
+        return new LearnedRuleState
         {
-            Kind = SelectedOption(kindBox),
             PreferredValue = preferredValueBox.Text.Trim(),
             AvoidValues = ParseLines(avoidValuesBox.Text),
             Keywords = ParseLines(keywordsBox.Text),
-            Status = SelectedOption(statusBox),
+            Status = rule.Status,
         };
     }
 
-    private async Task RunPreferenceMutationAsync(
+    private async Task RunRuleMutationAsync(
         Func<Task<System.Text.Json.JsonElement>> operation,
-        string errorTitle)
+        string errorTitle,
+        int? preferredConflictId = null)
     {
-        _mutatingPreferences = true;
-        PreferencesProgress.IsActive = true;
+        _mutatingRules = true;
+        RulesProgress.IsActive = true;
         try
         {
             await operation();
-            await LoadPreferencesAsync(Math.Max(PreferencePageSize, _allPreferences.Count));
+            await LoadRulesAsync(Math.Max(RulePageSize, _allRules.Count));
         }
         catch (Exception exception)
         {
@@ -450,13 +617,14 @@ public sealed partial class ReflectionPage : Page
         }
         finally
         {
-            PreferencesProgress.IsActive = false;
-            _mutatingPreferences = false;
-            TryStartAutomaticPreferenceRefresh();
+            RulesProgress.IsActive = false;
+            _mutatingRules = false;
+            TryStartAutomaticRuleRefresh();
+            await ShowPendingRuleConflictsAsync(preferredConflictId);
         }
     }
 
-    private LearnedPreferenceState? FindPreference(object sender)
+    private LearnedRuleState? FindRule(object sender)
     {
         if (sender is not Button button || button.Tag is null)
         {
@@ -466,28 +634,8 @@ public sealed partial class ReflectionPage : Page
         {
             return null;
         }
-        return _allPreferences.FirstOrDefault(preference => preference.Id == id);
+        return _allRules.FirstOrDefault(rule => rule.Id == id);
     }
-
-    private static ComboBox BuildOptionBox(
-        string header,
-        IEnumerable<(string Value, string Label)> options,
-        string selectedValue)
-    {
-        ComboBox comboBox = new() { Header = header, HorizontalAlignment = HorizontalAlignment.Stretch };
-        foreach ((string value, string label) in options)
-        {
-            comboBox.Items.Add(new ComboBoxItem { Content = label, Tag = value });
-        }
-        comboBox.SelectedItem = comboBox.Items
-            .OfType<ComboBoxItem>()
-            .FirstOrDefault(item => string.Equals(item.Tag?.ToString(), selectedValue, StringComparison.Ordinal))
-            ?? comboBox.Items[0];
-        return comboBox;
-    }
-
-    private static string SelectedOption(ComboBox comboBox) =>
-        (comboBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? string.Empty;
 
     private static List<string> ParseLines(string text) =>
         text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
@@ -496,219 +644,219 @@ public sealed partial class ReflectionPage : Page
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-    private async Task<bool> LoadPreferencesAsync(
-        int requestedCount = PreferencePageSize,
+    private async Task<bool> LoadRulesAsync(
+        int requestedCount = RulePageSize,
         bool showProgress = true,
         bool preserveExistingOnFailure = false,
         bool preserveLoadedPrefix = false)
     {
-        if (_loadingPreferences)
+        if (_loadingRules)
         {
             return false;
         }
-        _loadingPreferences = true;
+        _loadingRules = true;
         if (showProgress)
         {
-            PreferencesProgress.IsActive = true;
+            RulesProgress.IsActive = true;
         }
         ReviewFilter.IsEnabled = false;
-        PreferenceSort.IsEnabled = false;
+        RuleSort.IsEnabled = false;
         if (!preserveExistingOnFailure)
         {
-            EmptyPreferencesText.Visibility = Visibility.Collapsed;
+            EmptyRulesText.Visibility = Visibility.Collapsed;
         }
         try
         {
             string review = SelectedTag(ReviewFilter, "unreviewed");
-            string sort = SelectedTag(PreferenceSort, "updated_desc");
-            LearnedPreferencesResult result = await _client.GetLearnedPreferencesAsync(
-                Math.Clamp(requestedCount, PreferencePageSize, 500),
+            string sort = SelectedTag(RuleSort, "updated_desc");
+            LearnedRulesResult result = await _client.GetLearnedRulesAsync(
+                Math.Clamp(requestedCount, RulePageSize, 500),
                 0,
                 "all",
                 review,
                 sort,
-                PreferenceSearchBox.Text.Trim());
+                RuleSearchBox.Text.Trim());
             if (!showProgress && !_pageLoaded)
             {
                 return false;
             }
             if (preserveLoadedPrefix)
             {
-                int retainedCount = LearnedPreferenceRefreshPolicy.GetRetainedPrefixCount(
-                    _allPreferences.Select(preference => preference.Id).ToList(),
-                    result.Items.Select(preference => preference.Id).ToList(),
-                    _allPreferences.Count);
-                _allPreferences = result.Items.Take(retainedCount).ToList();
+                int retainedCount = LearnedRuleRefreshPolicy.GetRetainedPrefixCount(
+                    _allRules.Select(rule => rule.Id).ToList(),
+                    result.Items.Select(rule => rule.Id).ToList(),
+                    _allRules.Count);
+                _allRules = result.Items.Take(retainedCount).ToList();
             }
             else
             {
-                _allPreferences = result.Items;
+                _allRules = result.Items;
             }
-            _filteredPreferenceTotal = result.FilteredTotal;
-            SynchronizePreferences(_allPreferences);
-            UpdatePreferenceListState();
-            PreferenceText.Text = result.Total.ToString();
+            _filteredRuleTotal = result.FilteredTotal;
+            SynchronizeRules(_allRules);
+            UpdateRuleListState();
+            RuleText.Text = result.Total.ToString();
             return true;
         }
         catch (Exception exception)
         {
             string eventId = _client.ReportLocalException(
                 preserveExistingOnFailure
-                    ? "personalization.preferences_refresh_failed"
-                    : "personalization.preferences_read_failed",
-                "读取偏好失败",
+                    ? "personalization.rules_refresh_failed"
+                    : "personalization.rules_read_failed",
+                "读取规则失败",
                 exception,
                 level: preserveExistingOnFailure ? "WARNING" : "ERROR");
             if (preserveExistingOnFailure)
             {
                 return false;
             }
-            _allPreferences = [];
-            _filteredPreferenceTotal = 0;
-            Preferences.Clear();
-            DisplayedPreferenceCountText.Text = string.Empty;
-            EmptyPreferencesText.Text = $"读取偏好失败（事件 {eventId}）";
-            EmptyPreferencesText.Visibility = Visibility.Visible;
+            _allRules = [];
+            _filteredRuleTotal = 0;
+            Rules.Clear();
+            DisplayedRuleCountText.Text = string.Empty;
+            EmptyRulesText.Text = $"读取规则失败（事件 {eventId}）";
+            EmptyRulesText.Visibility = Visibility.Visible;
             return false;
         }
         finally
         {
             if (showProgress)
             {
-                PreferencesProgress.IsActive = false;
+                RulesProgress.IsActive = false;
             }
             ReviewFilter.IsEnabled = true;
-            PreferenceSort.IsEnabled = true;
-            _loadingPreferences = false;
-            TryStartAutomaticPreferenceRefresh();
+            RuleSort.IsEnabled = true;
+            _loadingRules = false;
+            TryStartAutomaticRuleRefresh();
         }
     }
 
     private async void ReviewFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_preferenceControlsReady)
+        if (_ruleControlsReady)
         {
-            await LoadPreferencesAsync();
+            await LoadRulesAsync();
         }
     }
 
-    private async void PreferenceSort_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private async void RuleSort_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_preferenceControlsReady)
+        if (_ruleControlsReady)
         {
-            await LoadPreferencesAsync();
+            await LoadRulesAsync();
         }
     }
 
-    private void OpenPreferenceSearch_Click(object sender, RoutedEventArgs e)
+    private void OpenRuleSearch_Click(object sender, RoutedEventArgs e)
     {
-        OpenPreferenceSearchButton.Visibility = Visibility.Collapsed;
+        OpenRuleSearchButton.Visibility = Visibility.Collapsed;
         ReviewFilter.Visibility = Visibility.Collapsed;
-        PreferenceSort.Visibility = Visibility.Collapsed;
-        PreferenceSearchPanel.Visibility = Visibility.Visible;
-        PreferenceSearchBox.Focus(FocusState.Programmatic);
+        RuleSort.Visibility = Visibility.Collapsed;
+        RuleSearchPanel.Visibility = Visibility.Visible;
+        RuleSearchBox.Focus(FocusState.Programmatic);
     }
 
-    private async void ClosePreferenceSearch_Click(object sender, RoutedEventArgs e)
+    private async void CloseRuleSearch_Click(object sender, RoutedEventArgs e)
     {
-        _preferenceSearchTimer.Stop();
-        bool hadQuery = !string.IsNullOrWhiteSpace(PreferenceSearchBox.Text);
-        PreferenceSearchBox.Text = string.Empty;
-        PreferenceSearchPanel.Visibility = Visibility.Collapsed;
-        OpenPreferenceSearchButton.Visibility = Visibility.Visible;
+        _ruleSearchTimer.Stop();
+        bool hadQuery = !string.IsNullOrWhiteSpace(RuleSearchBox.Text);
+        RuleSearchBox.Text = string.Empty;
+        RuleSearchPanel.Visibility = Visibility.Collapsed;
+        OpenRuleSearchButton.Visibility = Visibility.Visible;
         ReviewFilter.Visibility = Visibility.Visible;
-        PreferenceSort.Visibility = Visibility.Visible;
+        RuleSort.Visibility = Visibility.Visible;
         if (hadQuery)
         {
-            if (_loadingPreferences)
+            if (_loadingRules)
             {
-                _preferenceSearchTimer.Start();
+                _ruleSearchTimer.Start();
             }
             else
             {
-                await LoadPreferencesAsync();
+                await LoadRulesAsync();
             }
         }
     }
 
-    private void PreferenceSearchBox_TextChanged(
+    private void RuleSearchBox_TextChanged(
         AutoSuggestBox sender,
         AutoSuggestBoxTextChangedEventArgs args)
     {
-        if (!_preferenceControlsReady
+        if (!_ruleControlsReady
             || args.Reason is not AutoSuggestionBoxTextChangeReason.UserInput)
         {
             return;
         }
-        _preferenceSearchTimer.Stop();
-        _preferenceSearchTimer.Start();
+        _ruleSearchTimer.Stop();
+        _ruleSearchTimer.Start();
     }
 
-    private async void PreferenceSearchTimer_Tick(DispatcherQueueTimer sender, object args)
+    private async void RuleSearchTimer_Tick(DispatcherQueueTimer sender, object args)
     {
         sender.Stop();
-        if (_loadingPreferences)
+        if (_loadingRules)
         {
             sender.Start();
             return;
         }
-        await LoadPreferencesAsync();
+        await LoadRulesAsync();
     }
 
-    private async Task LoadNextPreferencePageAsync()
+    private async Task LoadNextRulePageAsync()
     {
-        if (_loadingPreferences || _allPreferences.Count >= _filteredPreferenceTotal)
+        if (_loadingRules || _allRules.Count >= _filteredRuleTotal)
         {
             return;
         }
-        _loadingPreferences = true;
-        PreferencesProgress.IsActive = true;
+        _loadingRules = true;
+        RulesProgress.IsActive = true;
         ReviewFilter.IsEnabled = false;
-        PreferenceSort.IsEnabled = false;
+        RuleSort.IsEnabled = false;
         try
         {
-            LearnedPreferencesResult result = await _client.GetLearnedPreferencesAsync(
-                PreferencePageSize,
-                _allPreferences.Count,
+            LearnedRulesResult result = await _client.GetLearnedRulesAsync(
+                RulePageSize,
+                _allRules.Count,
                 "all",
                 SelectedTag(ReviewFilter, "unreviewed"),
-                SelectedTag(PreferenceSort, "updated_desc"),
-                PreferenceSearchBox.Text.Trim());
-            _allPreferences = _allPreferences
+                SelectedTag(RuleSort, "updated_desc"),
+                RuleSearchBox.Text.Trim());
+            _allRules = _allRules
                 .Concat(result.Items)
-                .DistinctBy(preference => preference.Id)
+                .DistinctBy(rule => rule.Id)
                 .ToList();
-            _filteredPreferenceTotal = result.FilteredTotal;
-            SynchronizePreferences(_allPreferences);
-            UpdatePreferenceListState();
-            PreferenceText.Text = result.Total.ToString();
+            _filteredRuleTotal = result.FilteredTotal;
+            SynchronizeRules(_allRules);
+            UpdateRuleListState();
+            RuleText.Text = result.Total.ToString();
         }
         catch (Exception exception)
         {
             string eventId = _client.ReportLocalException(
-                "personalization.preferences_page_failed",
-                "继续读取偏好失败",
+                "personalization.rules_page_failed",
+                "继续读取规则失败",
                 exception);
-            EmptyPreferencesText.Text = $"继续读取偏好失败（事件 {eventId}）";
-            EmptyPreferencesText.Visibility = Visibility.Visible;
+            EmptyRulesText.Text = $"继续读取规则失败（事件 {eventId}）";
+            EmptyRulesText.Visibility = Visibility.Visible;
         }
         finally
         {
-            PreferencesProgress.IsActive = false;
+            RulesProgress.IsActive = false;
             ReviewFilter.IsEnabled = true;
-            PreferenceSort.IsEnabled = true;
-            _loadingPreferences = false;
-            TryStartAutomaticPreferenceRefresh();
+            RuleSort.IsEnabled = true;
+            _loadingRules = false;
+            TryStartAutomaticRuleRefresh();
         }
     }
 
-    private void UpdatePreferenceListState()
+    private void UpdateRuleListState()
     {
-        DisplayedPreferenceCountText.Text = $"{Preferences.Count} / {_filteredPreferenceTotal}";
-        bool hasFilter = !string.IsNullOrWhiteSpace(PreferenceSearchBox.Text)
+        DisplayedRuleCountText.Text = $"{Rules.Count} / {_filteredRuleTotal}";
+        bool hasFilter = !string.IsNullOrWhiteSpace(RuleSearchBox.Text)
             || !string.Equals(SelectedTag(ReviewFilter, "unreviewed"), "all", StringComparison.Ordinal);
-        EmptyPreferencesText.Text = hasFilter ? "没有匹配的偏好" : "还没有学习到偏好";
-        EmptyPreferencesText.Visibility = Preferences.Count == 0
+        EmptyRulesText.Text = hasFilter ? "没有匹配的规则" : "还没有学习到规则";
+        EmptyRulesText.Visibility = Rules.Count == 0
             ? Visibility.Visible
             : Visibility.Collapsed;
     }
@@ -716,28 +864,28 @@ public sealed partial class ReflectionPage : Page
     private static string SelectedTag(ComboBox comboBox, string fallback) =>
         (comboBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? fallback;
 
-    private void PreferencesList_Loaded(object sender, RoutedEventArgs e)
+    private void RulesList_Loaded(object sender, RoutedEventArgs e)
     {
-        if (_preferencesScrollViewer is not null)
+        if (_rulesScrollViewer is not null)
         {
             return;
         }
-        _preferencesScrollViewer = FindDescendant<ScrollViewer>(PreferencesList);
-        if (_preferencesScrollViewer is not null)
+        _rulesScrollViewer = FindDescendant<ScrollViewer>(RulesList);
+        if (_rulesScrollViewer is not null)
         {
-            _preferencesScrollViewer.ViewChanged += PreferencesScrollViewer_ViewChanged;
+            _rulesScrollViewer.ViewChanged += RulesScrollViewer_ViewChanged;
         }
     }
 
-    private async void PreferencesScrollViewer_ViewChanged(
+    private async void RulesScrollViewer_ViewChanged(
         object? sender,
         ScrollViewerViewChangedEventArgs e)
     {
-        if (_preferencesScrollViewer is not null
-            && _preferencesScrollViewer.ScrollableHeight > 0
-            && _preferencesScrollViewer.VerticalOffset >= _preferencesScrollViewer.ScrollableHeight - 24)
+        if (_rulesScrollViewer is not null
+            && _rulesScrollViewer.ScrollableHeight > 0
+            && _rulesScrollViewer.VerticalOffset >= _rulesScrollViewer.ScrollableHeight - 24)
         {
-            await LoadNextPreferencePageAsync();
+            await LoadNextRulePageAsync();
         }
     }
 
@@ -759,24 +907,24 @@ public sealed partial class ReflectionPage : Page
         return null;
     }
 
-    private void SynchronizePreferences(IReadOnlyList<LearnedPreferenceState> target)
+    private void SynchronizeRules(IReadOnlyList<LearnedRuleState> target)
     {
-        HashSet<int> targetIds = target.Select(preference => preference.Id).ToHashSet();
-        for (int index = Preferences.Count - 1; index >= 0; index--)
+        HashSet<int> targetIds = target.Select(rule => rule.Id).ToHashSet();
+        for (int index = Rules.Count - 1; index >= 0; index--)
         {
-            if (!targetIds.Contains(Preferences[index].Id))
+            if (!targetIds.Contains(Rules[index].Id))
             {
-                Preferences.RemoveAt(index);
+                Rules.RemoveAt(index);
             }
         }
 
         for (int targetIndex = 0; targetIndex < target.Count; targetIndex++)
         {
-            LearnedPreferenceState targetPreference = target[targetIndex];
+            LearnedRuleState targetRule = target[targetIndex];
             int currentIndex = -1;
-            for (int index = targetIndex; index < Preferences.Count; index++)
+            for (int index = targetIndex; index < Rules.Count; index++)
             {
-                if (Preferences[index].Id == targetPreference.Id)
+                if (Rules[index].Id == targetRule.Id)
                 {
                     currentIndex = index;
                     break;
@@ -784,25 +932,24 @@ public sealed partial class ReflectionPage : Page
             }
             if (currentIndex < 0)
             {
-                Preferences.Insert(targetIndex, targetPreference);
+                Rules.Insert(targetIndex, targetRule);
                 continue;
             }
             if (currentIndex != targetIndex)
             {
-                Preferences.Move(currentIndex, targetIndex);
+                Rules.Move(currentIndex, targetIndex);
             }
-            if (!PreferenceEquals(Preferences[targetIndex], targetPreference))
+            if (!RuleEquals(Rules[targetIndex], targetRule))
             {
-                Preferences[targetIndex] = targetPreference;
+                Rules[targetIndex] = targetRule;
             }
         }
     }
 
-    private static bool PreferenceEquals(
-        LearnedPreferenceState left,
-        LearnedPreferenceState right) =>
+    private static bool RuleEquals(
+        LearnedRuleState left,
+        LearnedRuleState right) =>
         left.Id == right.Id
-        && left.Kind == right.Kind
         && left.PreferredValue == right.PreferredValue
         && left.AvoidValues.SequenceEqual(right.AvoidValues)
         && left.Keywords.SequenceEqual(right.Keywords)

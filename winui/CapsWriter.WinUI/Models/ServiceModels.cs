@@ -172,8 +172,8 @@ public sealed class ReflectionStorageState
     [JsonPropertyName("corrections")]
     public ReflectionCorrectionCounts Corrections { get; init; } = new();
 
-    [JsonPropertyName("preferences")]
-    public Dictionary<string, int> Preferences { get; init; } = [];
+    [JsonPropertyName("rules")]
+    public Dictionary<string, int> Rules { get; init; } = [];
 
     [JsonPropertyName("latest_run")]
     public ReflectionRunState? LatestRun { get; init; }
@@ -218,7 +218,7 @@ public sealed class ReflectionRunState
     public string? ErrorType { get; init; }
 }
 
-public sealed class LearnedPreferencesResult
+public sealed class LearnedRulesResult
 {
     [JsonPropertyName("total")]
     public int Total { get; init; }
@@ -227,16 +227,13 @@ public sealed class LearnedPreferencesResult
     public int FilteredTotal { get; init; }
 
     [JsonPropertyName("items")]
-    public List<LearnedPreferenceState> Items { get; init; } = [];
+    public List<LearnedRuleState> Items { get; init; } = [];
 }
 
-public sealed class LearnedPreferenceState
+public sealed class LearnedRuleState
 {
     [JsonPropertyName("id")]
     public int Id { get; set; }
-
-    [JsonPropertyName("kind")]
-    public string Kind { get; set; } = string.Empty;
 
     [JsonPropertyName("preferred_value")]
     public string PreferredValue { get; set; } = string.Empty;
@@ -268,27 +265,20 @@ public sealed class LearnedPreferenceState
     [JsonPropertyName("match_count")]
     public int MatchCount { get; set; }
 
-    public string StatusLabel => Status switch
+    public string StatusToggleLabel => Status switch
     {
-        "active" => "生效",
-        "candidate" => "候选",
-        "superseded" => "已替代",
+        "active" => "已启用，点击停用",
+        "disabled" => "已停用，点击启用",
+        "pending_conflict" => "待解决冲突，点击处理",
+        "superseded" => "已替代，点击启用并处理冲突",
         _ => Status,
     };
 
-    public string KindLabel => Kind switch
-    {
-        "terminology" => "术语",
-        "spelling" => "拼写",
-        "casing" => "大小写",
-        "punctuation" => "标点",
-        "formatting" => "格式",
-        "style" => "风格",
-        "avoidance" => "规避",
-        _ => Kind,
-    };
+    public Visibility ActiveIconVisibility => Status == "active"
+        ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility InactiveIconVisibility => Status == "active"
+        ? Visibility.Collapsed : Visibility.Visible;
 
-    public string StatusAndKind => $"{StatusLabel} · {KindLabel}";
     public string ReviewToggleLabel => UserReviewed
         ? "用户已审核，点击标记为未审核"
         : "用户未审核，点击标记为已审核";
@@ -311,6 +301,21 @@ public sealed class LearnedPreferenceState
             .ToLocalTime()
             .ToString("yyyy-MM-dd HH:mm");
     }
+}
+
+public sealed class RuleConflictResult
+{
+    [JsonPropertyName("items")]
+    public List<RuleConflictState> Items { get; init; } = [];
+}
+
+public sealed class RuleConflictState
+{
+    [JsonPropertyName("new_rule")]
+    public LearnedRuleState NewRule { get; init; } = new();
+
+    [JsonPropertyName("old_rules")]
+    public List<LearnedRuleState> OldRules { get; init; } = [];
 }
 
 public sealed class TsfState

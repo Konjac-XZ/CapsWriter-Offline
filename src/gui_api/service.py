@@ -6,7 +6,7 @@ import logging
 import os
 import sys
 import threading
-from typing import Any
+from typing import Any, cast
 
 from src.infra.cosmic import Cosmic
 from src.audio.stream import (
@@ -44,12 +44,17 @@ from src.personalization.reflection import (
     request_manual_reflection,
 )
 from src.personalization.store import (
+    RuleConflictEdit,
     clear_personalization_data,
-    create_learned_preference,
-    delete_learned_preference,
-    get_learned_preferences_snapshot,
-    set_learned_preference_reviewed,
-    update_learned_preference,
+    create_learned_rule,
+    delete_learned_rule,
+    get_learned_rules_snapshot,
+    get_pending_rule_conflicts,
+    resolve_rule_conflict,
+    save_rule_conflict_edits,
+    set_learned_rule_enabled,
+    set_learned_rule_reviewed,
+    update_learned_rule,
 )
 from src.polish.session_constraint import (
     read_session_constraint,
@@ -64,6 +69,35 @@ GUI_PROTOCOL_VERSION = 2
 COMMAND_MARKER = "CW_COMMAND:"
 GUI_PROTOCOL_ENV = "CAPSWRITER_GUI_PROTOCOL"
 _LOGGER = logging.getLogger("capswriter.gui_api.service")
+
+
+def _parse_rule_conflict_edit(value: object) -> RuleConflictEdit:
+    if not isinstance(value, dict):
+        raise ValueError("conflict rule must be an object")
+    value = cast(dict[str, object], value)
+    rule_id = value.get("id")
+    updated_at = value.get("updated_at")
+    preferred = value.get("preferred_value")
+    avoid = value.get("avoid_values")
+    keywords = value.get("keywords")
+    if (
+        type(rule_id) is not int
+        or rule_id <= 0
+        or not isinstance(updated_at, (int, float))
+        or isinstance(updated_at, bool)
+        or not isinstance(preferred, str)
+        or not isinstance(avoid, list)
+        or not isinstance(keywords, list)
+        or any(not isinstance(item, str) for item in (*avoid, *keywords))
+    ):
+        raise ValueError("invalid conflict rule fields")
+    return RuleConflictEdit(
+        id=rule_id,
+        updated_at=float(updated_at),
+        preferred_value=preferred,
+        avoid_values=tuple(cast(list[str], avoid)),
+        keywords=tuple(cast(list[str], keywords)),
+    )
 
 
 def gui_protocol_enabled() -> bool:
@@ -184,9 +218,9 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         from src.polish.llm_polish import get_finalized_history
 
         return {"items": await asyncio.to_thread(get_finalized_history)}
-    if command == "get_learned_preferences":
+    if command == "get_learned_rules":
         return await asyncio.to_thread(
-            get_learned_preferences_snapshot,
+            get_learned_rules_snapshot,
             limit=int(payload.get("limit", 500)),
             offset=int(payload.get("offset", 0)),
             status=str(payload.get("status", "all")),
@@ -196,51 +230,71 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         )
     if command == "start_personalization_learning":
         return request_manual_reflection()
-    if command == "create_learned_preference":
-        avoid_values = payload.get("avoid_values", [])
-        keywords = payload.get("keywords", [])
-        if not isinstance(avoid_values, list) or not isinstance(keywords, list):
-            raise ValueError("avoid_values and keywords must be arrays")
-        preference_id = await asyncio.to_thread(
-            create_learned_preference,
-            kind=str(payload.get("kind", "")),
-            preferred_value=str(payload.get("preferred_value", "")),
-            avoid_values=avoid_values,
-            keywords=keywords,
-            status=str(payload.get("status", "")),
-        )
-        return {"created": preference_id}
-    if command == "update_learned_preference":
-        avoid_values = payload.get("avoid_values", [])
-        keywords = payload.get("keywords", [])
-        if not isinstance(avoid_values, list) or not isinstance(keywords, list):
-            raise ValueError("avoid_values and keywords must be arrays")
-        preference_id = int(payload.get("preference_id", 0))
+    if command == "get_rule_conflicts":
+        return {"items": await asyncio.to_thread(get_pending_rule_conflicts)}
+    if command == "save_rule_conflict_edits":
+        rule_id = payload.get("rule_id")
+        old_rules = payload.get("old_rules")
+        if type(rule_id) is not int or not isinstance(old_rules, list):
+            raise ValueError("invalid conflict edit request")
+        new_rule = _parse_rule_conflict_edit(payload.get("new_rule"))
+        edits = [_parse_rule_conflict_edit(value) for value in old_rules]
+        await asyncio.to_thread(save_rule_conflict_edits, rule_id, new_rule, edits)
+        return {"saved": rule_id}
+    if command == "resolve_rule_conflict":
+        rule_id = int(payload.get("rule_id", 0))
         await asyncio.to_thread(
-            update_learned_preference,
-            preference_id=preference_id,
-            kind=str(payload.get("kind", "")),
+            resolve_rule_conflict, rule_id, str(payload.get("action", ""))
+        )
+        return {"resolved": rule_id}
+    if command == "create_learned_rule":
+        avoid_values = payload.get("avoid_values", [])
+        keywords = payload.get("keywords", [])
+        if not isinstance(avoid_values, list) or not isinstance(keywords, list):
+            raise ValueError("avoid_values and keywords must be arrays")
+        rule_id = await asyncio.to_thread(
+            create_learned_rule,
             preferred_value=str(payload.get("preferred_value", "")),
             avoid_values=avoid_values,
             keywords=keywords,
             status=str(payload.get("status", "")),
         )
-        return {"updated": preference_id}
-    if command == "delete_learned_preference":
-        preference_id = int(payload.get("preference_id", 0))
-        deleted = await asyncio.to_thread(delete_learned_preference, preference_id)
+        return {"created": rule_id}
+    if command == "update_learned_rule":
+        avoid_values = payload.get("avoid_values", [])
+        keywords = payload.get("keywords", [])
+        if not isinstance(avoid_values, list) or not isinstance(keywords, list):
+            raise ValueError("avoid_values and keywords must be arrays")
+        rule_id = int(payload.get("rule_id", 0))
+        await asyncio.to_thread(
+            update_learned_rule,
+            rule_id=rule_id,
+            preferred_value=str(payload.get("preferred_value", "")),
+            avoid_values=avoid_values,
+            keywords=keywords,
+            status=str(payload.get("status", "")),
+        )
+        return {"updated": rule_id}
+    if command == "delete_learned_rule":
+        rule_id = int(payload.get("rule_id", 0))
+        deleted = await asyncio.to_thread(delete_learned_rule, rule_id)
         if not deleted:
-            raise ValueError("learned preference does not exist")
-        return {"deleted": preference_id}
-    if command == "set_learned_preference_reviewed":
-        preference_id = int(payload.get("preference_id", 0))
+            raise ValueError("learned rule does not exist")
+        return {"deleted": rule_id}
+    if command == "set_learned_rule_reviewed":
+        rule_id = int(payload.get("rule_id", 0))
         reviewed = payload.get("reviewed")
         if not isinstance(reviewed, bool):
             raise ValueError("reviewed must be a boolean")
-        await asyncio.to_thread(
-            set_learned_preference_reviewed, preference_id, reviewed
-        )
-        return {"updated": preference_id, "user_reviewed": reviewed}
+        await asyncio.to_thread(set_learned_rule_reviewed, rule_id, reviewed)
+        return {"updated": rule_id, "user_reviewed": reviewed}
+    if command == "set_learned_rule_enabled":
+        rule_id = payload.get("rule_id")
+        enabled = payload.get("enabled")
+        if type(rule_id) is not int or not isinstance(enabled, bool):
+            raise ValueError("invalid rule enabled request")
+        status = await asyncio.to_thread(set_learned_rule_enabled, rule_id, enabled)
+        return {"updated": rule_id, "status": status}
     if command == "clear_personalization":
         return await asyncio.to_thread(clear_personalization_data)
     if command == "inspect_tsf_dll_versions":

@@ -1,8 +1,33 @@
 import json
 import sqlite3
 from pathlib import Path
+from typing import cast
 
 from src.infra import state_db
+from src.personalization.store import (
+    RuleProposal,
+    ReflectionOutcome,
+    _legacy_canonical_keys,
+    apply_reflection_outcomes,
+    get_learned_rules_snapshot,
+    lease_due_corrections,
+    record_correction,
+)
+
+
+def _create_old_rule_table(database: sqlite3.Connection) -> None:
+    database.execute(
+        "CREATE TABLE learned_preferences("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "canonical_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, "
+        "preferred_value TEXT NOT NULL, avoid_values_json TEXT NOT NULL DEFAULT '[]', "
+        "confidence REAL NOT NULL, status TEXT NOT NULL, "
+        "manual_override INTEGER NOT NULL DEFAULT 0, "
+        "user_reviewed INTEGER NOT NULL DEFAULT 0, "
+        "evidence_count INTEGER NOT NULL DEFAULT 0, "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "last_matched_at REAL, match_count INTEGER NOT NULL DEFAULT 0)"
+    )
 
 
 def test_app_state_round_trip_and_schema_initialization(monkeypatch, tmp_path: Path):
@@ -56,17 +81,7 @@ def test_schema_upgrade_protects_existing_manual_only_preferences(
         database.execute(
             "INSERT INTO schema_meta(key, value) VALUES('schema_version', '6')"
         )
-        database.execute(
-            "CREATE TABLE learned_preferences("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "canonical_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, "
-            "preferred_value TEXT NOT NULL, "
-            "avoid_values_json TEXT NOT NULL DEFAULT '[]', "
-            "confidence REAL NOT NULL, status TEXT NOT NULL, "
-            "evidence_count INTEGER NOT NULL DEFAULT 0, "
-            "created_at REAL NOT NULL, updated_at REAL NOT NULL, "
-            "last_matched_at REAL, match_count INTEGER NOT NULL DEFAULT 0)"
-        )
+        _create_old_rule_table(database)
         database.execute(
             "INSERT INTO learned_preferences("
             "canonical_key, kind, preferred_value, confidence, status, "
@@ -76,49 +91,51 @@ def test_schema_upgrade_protects_existing_manual_only_preferences(
 
     with state_db.connection() as database:
         row = database.execute(
-            "SELECT manual_override, user_reviewed FROM learned_preferences "
-            "WHERE canonical_key = 'manual'"
+            "SELECT id, manual_override, user_reviewed, status FROM learned_rules "
+            "WHERE preferred_value = 'CapsWriter'"
         ).fetchone()
         suppression_table = database.execute(
             "SELECT name FROM sqlite_master "
-            "WHERE type = 'table' AND name = 'preference_suppressions'"
+            "WHERE type = 'table' AND name = 'rule_suppressions'"
         ).fetchone()
 
     assert row["manual_override"] == 1
     assert row["user_reviewed"] == 1
+    assert row["status"] == "disabled"
     assert suppression_table is not None
 
 
 def test_review_migration_marks_existing_rows_once(monkeypatch, tmp_path: Path):
     path = tmp_path / "state.db"
     monkeypatch.setattr(state_db, "database_path", lambda: path)
-    with state_db.connection() as database:
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        database.execute("INSERT INTO schema_meta VALUES('schema_version', '7')")
+        _create_old_rule_table(database)
         database.execute(
             "INSERT INTO learned_preferences("
             "canonical_key, kind, preferred_value, confidence, status, "
             "created_at, updated_at) "
             "VALUES('existing', 'terminology', 'CapsWriter', 1, 'active', 1, 1)"
         )
-        database.execute(
-            "UPDATE schema_meta SET value = '7' WHERE key = 'schema_version'"
-        )
         database.commit()
 
-    state_db._initialized_paths.discard(path.resolve())
     with state_db.connection() as database:
         reviewed = database.execute(
-            "SELECT user_reviewed FROM learned_preferences WHERE canonical_key = 'existing'"
+            "SELECT user_reviewed FROM learned_rules WHERE preferred_value = 'CapsWriter'"
         ).fetchone()[0]
         assert reviewed == 1
         database.execute(
-            "UPDATE learned_preferences SET user_reviewed = 0 WHERE canonical_key = 'existing'"
+            "UPDATE learned_rules SET user_reviewed = 0 WHERE preferred_value = 'CapsWriter'"
         )
         database.commit()
 
     state_db._initialized_paths.discard(path.resolve())
     with state_db.connection() as database:
         reviewed = database.execute(
-            "SELECT user_reviewed FROM learned_preferences WHERE canonical_key = 'existing'"
+            "SELECT user_reviewed FROM learned_rules WHERE preferred_value = 'CapsWriter'"
         ).fetchone()[0]
         assert reviewed == 0
 
@@ -129,7 +146,17 @@ def test_schema_upgrade_splits_preference_values_saved_with_cr(
     path = tmp_path / "state.db"
     monkeypatch.setattr(state_db, "database_path", lambda: path)
 
-    with state_db.connection() as database:
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        database.execute("INSERT INTO schema_meta VALUES('schema_version', '2')")
+        _create_old_rule_table(database)
+        database.execute(
+            "CREATE TABLE preference_keywords("
+            "preference_id INTEGER, keyword TEXT, normalized_keyword TEXT, "
+            "weight REAL, PRIMARY KEY(preference_id, normalized_keyword))"
+        )
         cursor = database.execute(
             "INSERT INTO learned_preferences("
             "canonical_key, kind, preferred_value, avoid_values_json, confidence, "
@@ -144,24 +171,20 @@ def test_schema_upgrade_splits_preference_values_saved_with_cr(
             "VALUES(?, ?, ?, 1)",
             (preference_id, "DNS mask\rDNSMask", "dns mask dnsmask"),
         )
-        database.execute(
-            "UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'"
-        )
         database.commit()
 
-    state_db._initialized_paths.discard(path.resolve())
     with state_db.connection() as database:
         avoid_values = json.loads(
             database.execute(
-                "SELECT avoid_values_json FROM learned_preferences WHERE id = ?",
+                "SELECT avoid_values_json FROM learned_rules WHERE id = ?",
                 (preference_id,),
             ).fetchone()[0]
         )
         keywords = [
             row[0]
             for row in database.execute(
-                "SELECT keyword FROM preference_keywords "
-                "WHERE preference_id = ? ORDER BY normalized_keyword",
+                "SELECT keyword FROM rule_keywords "
+                "WHERE rule_id = ? ORDER BY normalized_keyword",
                 (preference_id,),
             ).fetchall()
         ]
@@ -172,3 +195,132 @@ def test_schema_upgrade_splits_preference_values_saved_with_cr(
     assert avoid_values == ["DNS mask", "DNSMask"]
     assert keywords == ["DNS mask", "DNSMask"]
     assert schema_version == str(state_db.SCHEMA_VERSION)
+
+
+def test_category_free_migration_merges_evidence_and_preserves_manual_state(
+    monkeypatch, tmp_path: Path
+):
+    path = tmp_path / "state.db"
+    monkeypatch.setattr(state_db, "database_path", lambda: path)
+    with state_db.connection() as database:
+        _create_old_rule_table(database)
+        database.execute(
+            "CREATE TABLE preference_keywords("
+            "preference_id INTEGER, keyword TEXT, normalized_keyword TEXT, "
+            "weight REAL, PRIMARY KEY(preference_id, normalized_keyword))"
+        )
+        database.execute(
+            "CREATE TABLE preference_evidence("
+            "preference_id INTEGER, correction_event_id INTEGER, event_revision INTEGER, "
+            "committed_text TEXT, corrected_text TEXT, observed_at REAL, "
+            "PRIMARY KEY(preference_id, correction_event_id, event_revision))"
+        )
+        database.execute(
+            "CREATE TABLE preference_suppressions(canonical_key TEXT PRIMARY KEY, created_at REAL)"
+        )
+        for event_id in (1, 2):
+            database.execute(
+                "INSERT INTO correction_events("
+                "id, session_id, committed_text, corrected_text, first_observed_at, "
+                "last_observed_at) VALUES(?, ?, 'Type Script', 'TypeScript', 1, 1)",
+                (event_id, f"legacy-{event_id}"),
+            )
+        for rule_id, kind, preferred, avoid, status, manual, reviewed, matches in (
+            (10, "spelling", "TypeScript", "Type Script", "candidate", 0, 1, 3),
+            (11, "style", "typescript", "TypeS cript", "candidate", 0, 0, 4),
+            (12, "style", "简短表达", "冗长表达", "candidate", 1, 1, 2),
+            (13, "terminology", "Type Script", "TypeScript", "active", 0, 1, 1),
+        ):
+            database.execute(
+                "INSERT INTO learned_preferences("
+                "id, canonical_key, kind, preferred_value, avoid_values_json, "
+                "confidence, status, manual_override, user_reviewed, evidence_count, "
+                "created_at, updated_at, match_count) "
+                "VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    rule_id,
+                    f"old-{rule_id}",
+                    kind,
+                    preferred,
+                    json.dumps([avoid], ensure_ascii=False),
+                    status,
+                    manual,
+                    reviewed,
+                    1 if rule_id in (10, 11) else 0,
+                    rule_id,
+                    rule_id,
+                    matches,
+                ),
+            )
+            database.execute(
+                "INSERT INTO preference_keywords VALUES(?, ?, ?, 1)",
+                (rule_id, avoid, avoid.lower()),
+            )
+        for rule_id, event_id in ((10, 1), (11, 2)):
+            database.execute(
+                "INSERT INTO preference_evidence VALUES(?, ?, 1, 'Type Script', "
+                "'TypeScript', 1)",
+                (rule_id, event_id),
+            )
+        database.execute(
+            "INSERT INTO preference_suppressions VALUES(?, 1)",
+            (_legacy_canonical_keys("DeletedRule")[0],),
+        )
+        database.execute(
+            "UPDATE schema_meta SET value = '8' WHERE key = 'schema_version'"
+        )
+        database.commit()
+    state_db._initialized_paths.discard(path.resolve())
+
+    snapshot = get_learned_rules_snapshot()
+    items = {
+        item["preferred_value"]: item
+        for item in cast(list[dict[str, object]], snapshot["items"])
+    }
+    assert snapshot["total"] == 3
+    assert items["TypeScript"]["id"] == 10
+    assert items["TypeScript"]["status"] == "active"
+    assert items["TypeScript"]["evidence_count"] == 2
+    assert items["TypeScript"]["match_count"] == 7
+    assert items["TypeScript"]["user_reviewed"] is False
+    assert set(cast(list[str], items["TypeScript"]["keywords"])) == {
+        "Type Script",
+        "TypeS cript",
+    }
+    assert items["简短表达"]["status"] == "disabled"
+    assert items["Type Script"]["status"] == "pending_conflict"
+    with state_db.connection() as database:
+        assert "kind" not in {
+            row["name"] for row in database.execute("PRAGMA table_info(learned_rules)")
+        }
+        assert (
+            database.execute("SELECT COUNT(*) FROM rule_suppressions").fetchone()[0]
+            == 1
+        )
+        assert (
+            database.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'learned_preferences'"
+            ).fetchone()
+            is None
+        )
+    assert record_correction(
+        session_id="suppressed-after-migration",
+        asr_text="Deleted Rule",
+        committed_text="Deleted Rule",
+        corrected_text="DeletedRule",
+        observed_at=100,
+    )
+    event = lease_due_corrections(now=101, settle_seconds=0)[0]
+    assert apply_reflection_outcomes(
+        [event],
+        [
+            ReflectionOutcome(
+                event.id,
+                event.event_revision,
+                "rule",
+                RuleProposal("DeletedRule", ("Deleted Rule",), ()),
+            )
+        ],
+        now=102,
+    ) == (1, 0, 0)
+    assert get_learned_rules_snapshot()["total"] == 3

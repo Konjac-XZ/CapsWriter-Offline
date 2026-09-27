@@ -39,10 +39,10 @@
                         Glyph="&#xE74D;" />
                 </Button>
                 <Button
-                    AutomationProperties.Name="刷新偏好"
-                    Click="ReloadPreferences_Click"
+                    AutomationProperties.Name="刷新规则"
+                    Click="ReloadRules_Click"
                     Style="{StaticResource CompactIconButtonStyle}"
-                    ToolTipService.ToolTip="刷新偏好">
+                    ToolTipService.ToolTip="刷新规则">
                     <FontIcon
                         FontFamily="{StaticResource SymbolThemeFontFamily}"
                         FontSize="16"
@@ -71,8 +71,8 @@
             </Border>
             <Border Grid.Column="2" Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                 <StackPanel Spacing="5">
-                    <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="已学习偏好" />
-                    <TextBlock x:Name="PreferenceText" Style="{StaticResource SubtitleTextBlockStyle}" Text="0" />
+                    <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="已学习规则" />
+                    <TextBlock x:Name="RuleText" Style="{StaticResource SubtitleTextBlockStyle}" Text="0" />
                 </StackPanel>
             </Border>
         </Grid>
@@ -92,24 +92,24 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
-                        <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="学习到的偏好" />
-                        <TextBlock x:Name="DisplayedPreferenceCountText" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <ProgressRing x:Name="PreferencesProgress" Width="20" Height="20" VerticalAlignment="Center" IsActive="False" />
+                        <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="学习到的规则" />
+                        <TextBlock x:Name="DisplayedRuleCountText" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <ProgressRing x:Name="RulesProgress" Width="20" Height="20" VerticalAlignment="Center" IsActive="False" />
                     </StackPanel>
                     <Button
-                        x:Name="OpenPreferenceSearchButton"
+                        x:Name="OpenRuleSearchButton"
                         Grid.Column="1"
-                        AutomationProperties.Name="搜索偏好"
-                        Click="OpenPreferenceSearch_Click"
+                        AutomationProperties.Name="搜索规则"
+                        Click="OpenRuleSearch_Click"
                         Style="{StaticResource CompactIconButtonStyle}"
-                        ToolTipService.ToolTip="搜索偏好">
+                        ToolTipService.ToolTip="搜索规则">
                         <FontIcon
                             FontFamily="{StaticResource SymbolThemeFontFamily}"
                             FontSize="16"
                             Glyph="&#xE721;" />
                     </Button>
                     <Grid
-                        x:Name="PreferenceSearchPanel"
+                        x:Name="RuleSearchPanel"
                         Grid.Column="1"
                         Grid.ColumnSpan="3"
                         ColumnSpacing="6"
@@ -119,16 +119,16 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <AutoSuggestBox
-                            x:Name="PreferenceSearchBox"
+                            x:Name="RuleSearchBox"
                             MinWidth="260"
                             HorizontalAlignment="Stretch"
-                            PlaceholderText="搜索偏好"
+                            PlaceholderText="搜索规则"
                             QueryIcon="Find"
-                            TextChanged="PreferenceSearchBox_TextChanged" />
+                            TextChanged="RuleSearchBox_TextChanged" />
                         <Button
                             Grid.Column="1"
-                            AutomationProperties.Name="关闭偏好搜索"
-                            Click="ClosePreferenceSearch_Click"
+                            AutomationProperties.Name="关闭规则搜索"
+                            Click="CloseRuleSearch_Click"
                             Style="{StaticResource CompactIconButtonStyle}"
                             ToolTipService.ToolTip="关闭搜索">
                             <FontIcon
@@ -142,17 +142,17 @@
                         <ComboBoxItem Content="已审核" Tag="reviewed" />
                         <ComboBoxItem Content="全部" Tag="all" />
                     </ComboBox>
-                    <ComboBox x:Name="PreferenceSort" Grid.Column="3" MinWidth="150" SelectionChanged="PreferenceSort_SelectionChanged">
+                    <ComboBox x:Name="RuleSort" Grid.Column="3" MinWidth="150" SelectionChanged="RuleSort_SelectionChanged">
                         <ComboBoxItem Content="更新：近到远" Tag="updated_desc" />
                         <ComboBoxItem Content="使用次数：高到低" Tag="usage_desc" />
-                        <ComboBoxItem Content="偏好内容：字典升序" Tag="preferred_asc" />
+                        <ComboBoxItem Content="规则内容：字典升序" Tag="preferred_asc" />
                     </ComboBox>
                     <Button
                         Grid.Column="4"
-                        AutomationProperties.Name="手动添加偏好"
-                        Click="AddPreference_Click"
+                        AutomationProperties.Name="手动添加规则"
+                        Click="AddRule_Click"
                         Style="{StaticResource CompactIconButtonStyle}"
-                        ToolTipService.ToolTip="手动添加偏好">
+                        ToolTipService.ToolTip="手动添加规则">
                         <FontIcon
                             FontFamily="{StaticResource SymbolThemeFontFamily}"
                             FontSize="16"
@@ -161,7 +161,7 @@
                 </Grid>
 
                 <Grid Grid.Row="1">
-                    <ListView x:Name="PreferencesList" Loaded="PreferencesList_Loaded" SelectionMode="None">
+                    <ListView x:Name="RulesList" Loaded="RulesList_Loaded" SelectionMode="None">
                         <ListView.ItemContainerStyle>
                             <Style TargetType="ListViewItem">
                                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -188,9 +188,26 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <TextBlock FontSize="16" FontWeight="SemiBold" Text="{Binding PreferredValue}" TextWrapping="Wrap" />
-                                            <Border Grid.Column="1" Padding="8,3" Background="{ThemeResource ControlFillColorSecondaryBrush}" CornerRadius="10">
-                                                <TextBlock FontSize="12" Text="{Binding StatusAndKind}" />
-                                            </Border>
+                                            <Button
+                                                Grid.Column="1"
+                                                AutomationProperties.Name="{Binding StatusToggleLabel}"
+                                                Click="ToggleRuleEnabled_Click"
+                                                Style="{StaticResource CompactIconButtonStyle}"
+                                                Tag="{Binding Id}"
+                                                ToolTipService.ToolTip="{Binding StatusToggleLabel}">
+                                                <Grid>
+                                                    <FontIcon
+                                                        FontFamily="{StaticResource SymbolThemeFontFamily}"
+                                                        FontSize="16"
+                                                        Glyph="&#xECCB;"
+                                                        Visibility="{Binding ActiveIconVisibility}" />
+                                                    <FontIcon
+                                                        FontFamily="{StaticResource SymbolThemeFontFamily}"
+                                                        FontSize="16"
+                                                        Glyph="&#xECCA;"
+                                                        Visibility="{Binding InactiveIconVisibility}" />
+                                                </Grid>
+                                            </Button>
                                             <Button
                                                 Grid.Column="2"
                                                 Margin="8,0,0,0"
@@ -215,11 +232,11 @@
                                             <Button
                                                 Grid.Column="3"
                                                 Margin="8,0,0,0"
-                                                AutomationProperties.Name="编辑偏好"
-                                                Click="EditPreference_Click"
+                                                AutomationProperties.Name="编辑规则"
+                                                Click="EditRule_Click"
                                                 Style="{StaticResource CompactIconButtonStyle}"
                                                 Tag="{Binding Id}"
-                                                ToolTipService.ToolTip="编辑偏好">
+                                                ToolTipService.ToolTip="编辑规则">
                                                 <FontIcon
                                                     FontFamily="{StaticResource SymbolThemeFontFamily}"
                                                     FontSize="16"
@@ -228,11 +245,11 @@
                                             <Button
                                                 Grid.Column="4"
                                                 Margin="8,0,0,0"
-                                                AutomationProperties.Name="删除偏好"
-                                                Click="DeletePreference_Click"
+                                                AutomationProperties.Name="删除规则"
+                                                Click="DeleteRule_Click"
                                                 Style="{StaticResource CompactIconButtonStyle}"
                                                 Tag="{Binding Id}"
-                                                ToolTipService.ToolTip="删除偏好">
+                                                ToolTipService.ToolTip="删除规则">
                                                 <FontIcon
                                                     FontFamily="{StaticResource SymbolThemeFontFamily}"
                                                     FontSize="16"
@@ -247,7 +264,7 @@
                             </DataTemplate>
                         </ListView.ItemTemplate>
                     </ListView>
-                    <TextBlock x:Name="EmptyPreferencesText" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="还没有学习到偏好" Visibility="Collapsed" />
+                    <TextBlock x:Name="EmptyRulesText" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="还没有学习到规则" Visibility="Collapsed" />
                 </Grid>
             </Grid>
         </Border>

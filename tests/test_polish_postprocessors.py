@@ -330,7 +330,7 @@ def test_polish_text_runs_postprocessors_once_after_valid_provider_result(monkey
     monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
     monkeypatch.setattr(llm_polish, "run_polish_postprocessors", run)
     monkeypatch.setattr(
-        "src.personalization.retrieval.retrieve_preference_message",
+        "src.personalization.retrieval.retrieve_rule_message",
         no_preference,
     )
 
@@ -370,7 +370,7 @@ def test_polish_text_skips_workspace_query_when_context_source_is_disabled(
     monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
     monkeypatch.setattr(llm_polish, "run_polish_postprocessors", lambda text, *_: text)
     monkeypatch.setattr(
-        "src.personalization.retrieval.retrieve_preference_message", no_preference
+        "src.personalization.retrieval.retrieve_rule_message", no_preference
     )
     monkeypatch.setattr("src.tsf_ipc.get_tsf_speech_tip_bridge", lambda: Bridge())
 
@@ -408,7 +408,7 @@ def test_polish_text_does_not_postprocess_empty_provider_results(
     postprocess = pytest.fail
     monkeypatch.setattr(llm_polish, "run_polish_postprocessors", postprocess)
     monkeypatch.setattr(
-        "src.personalization.retrieval.retrieve_preference_message",
+        "src.personalization.retrieval.retrieve_rule_message",
         no_preference,
     )
 
@@ -435,7 +435,7 @@ def test_polish_text_does_not_postprocess_provider_failure(monkeypatch):
     monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
     monkeypatch.setattr(llm_polish, "run_polish_postprocessors", pytest.fail)
     monkeypatch.setattr(
-        "src.personalization.retrieval.retrieve_preference_message",
+        "src.personalization.retrieval.retrieve_rule_message",
         no_preference,
     )
 

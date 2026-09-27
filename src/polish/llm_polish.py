@@ -1442,7 +1442,7 @@ def _build_messages(
     textbox_context_has_position: bool = False,
     lexicon_message: str | None = None,
     session_constraint: str = "",
-    learned_preference_message: str | None = None,
+    learned_rule_message: str | None = None,
     active_textbox_state: ActiveTextBoxState | None = None,
     markdown_context: MarkdownContext | None = None,
     context_rule_instructions: list[str] | None = None,
@@ -1514,11 +1514,11 @@ def _build_messages(
                 ),
             }
         )
-    if learned_preference_message:
+    if learned_rule_message:
         messages.append(
             {
                 "role": "user",
-                "content": learned_preference_message,
+                "content": learned_rule_message,
             }
         )
     if has_meaningful_textbox_text(textbox_context):
@@ -1639,19 +1639,19 @@ async def polish_text(
 
     _missing_config_warned = False
 
-    learned_preference_message: str | None = None
-    learned_preference_ids: tuple[int, ...] = ()
+    learned_rule_message: str | None = None
+    learned_rule_ids: tuple[int, ...] = ()
     try:
-        from src.personalization.retrieval import retrieve_preference_message
+        from src.personalization.retrieval import retrieve_rule_message
 
-        retrieved_preferences = await retrieve_preference_message(
+        retrieved_rules = await retrieve_rule_message(
             cfg=context.cfg,
             asr_text=text,
             textbox_context=context.textbox_context,
         )
-        if retrieved_preferences is not None:
-            learned_preference_message = retrieved_preferences.text
-            learned_preference_ids = retrieved_preferences.preference_ids
+        if retrieved_rules is not None:
+            learned_rule_message = retrieved_rules.text
+            learned_rule_ids = retrieved_rules.rule_ids
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -1659,10 +1659,10 @@ async def polish_text(
             _LOGGER,
             "WARNING",
             "personalization.retrieval.failed",
-            "个性化偏好检索失败，本次校对继续",
+            "个性化规则检索失败，本次校对继续",
             exc,
         )
-        learned_preference_message = None
+        learned_rule_message = None
 
     workspace_symbol_message: str | None = None
     try:
@@ -1743,7 +1743,7 @@ async def polish_text(
         context.textbox_context_has_position,
         context.lexicon_message,
         context.session_constraint,
-        learned_preference_message,
+        learned_rule_message,
         context.active_textbox_state,
         context.markdown_context,
         _match_context_rules(
@@ -1867,11 +1867,11 @@ async def polish_text(
         finally:
             if not bool(context.provider_options.get("reuse_client", True)):
                 await provider.close()
-        if learned_preference_ids:
+        if learned_rule_ids:
             try:
-                from src.personalization.store import record_preference_usage
+                from src.personalization.store import record_rule_usage
 
-                await asyncio.to_thread(record_preference_usage, learned_preference_ids)
+                await asyncio.to_thread(record_rule_usage, learned_rule_ids)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1879,7 +1879,7 @@ async def polish_text(
                     _LOGGER,
                     "WARNING",
                     "personalization.usage_record_failed",
-                    "个性化偏好使用次数保存失败",
+                    "个性化规则使用次数保存失败",
                     exc,
                 )
         if result.usage is not None:

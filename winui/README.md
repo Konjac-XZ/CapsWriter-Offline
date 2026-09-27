@@ -89,7 +89,7 @@ reflection evidence text, current TSF text, and audio payloads.
 The current command surface includes snapshots, the per-task temporary
 instruction, model/mode selection, ASR and LLM prompts, context switches,
 lexicon editing, recent-history clearing, provider reload, recent-recording
-retry/playback lookup, abandon-current-task, and learned-preference listing,
+retry/playback lookup, abandon-current-task, and learned-rule listing,
 editing, deletion, and clearing.
 
 ## Native GUI capabilities

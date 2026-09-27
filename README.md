@@ -106,7 +106,7 @@ IPC, and validation details.
          require_parameters: true
          data_collection: deny
    ```
-   `litellm.request_options` is forwarded to LiteLLM except for application-owned fields such as model, messages, stream, credentials, endpoint, and timeout. The provider layer streams by default and falls back to one non-streaming request when streaming is unavailable. Polishing runs in the foreground, so it disables thinking to minimize latency. Reflection runs in the background, so it should use the strongest thinking mode the selected model supports to improve the accuracy of learned preferences. Polishing still runs before regex replacement and whitespace reformatting in the live microphone pipeline.
+   `litellm.request_options` is forwarded to LiteLLM except for application-owned fields such as model, messages, stream, credentials, endpoint, and timeout. The provider layer streams by default and falls back to one non-streaming request when streaming is unavailable. Polishing runs in the foreground, so it disables thinking to minimize latency. Reflection runs in the background, so it should use the strongest thinking mode the selected model supports to improve the accuracy of learned rules. Polishing still runs before regex replacement and whitespace reformatting in the live microphone pipeline.
    Correction-based personalization is opt-in. When the following section is
    present, trusted TSF post-commit edits are retained in the local SQLite state
    database, summarized with the configured polish LLM while the client is idle,
@@ -133,15 +133,15 @@ IPC, and validation details.
        enabled: true
        fuzzy_enabled: true
        pinyin_enabled: true
-       max_preferences: 5
+       max_rules: 5
        max_prompt_chars: 1600
    ```
    Clearing recent-output history does not erase queued corrections or learned
-   preferences. Each settled reflection batch sends the committed and
+   rules. Each settled reflection batch sends the committed and
    user-corrected text to the same LiteLLM provider/model used for polishing. Remove or
    disable the section if durable correction records and background requests are
    not desired.
-   Preference reflection only learns from the direct committed-to-corrected edit;
+   Rule reflection only learns from the direct committed-to-corrected edit;
    an empty tracked range ends the committed session without recording a deletion.
    Unanchored replacements must remain textually continuous with the last accepted
    version; unrelated content ends the old session instead of updating history.
@@ -149,11 +149,16 @@ IPC, and validation details.
    considers separator variants, length-aware local string similarity, and Chinese
    homophones of terminology triggers containing at least four Han characters. These
    local candidate checks do not add a model request; the existing polish request still
-   decides whether a retrieved preference is relevant. Set `fuzzy_enabled` or
+   decides whether a retrieved rule is relevant. Set `fuzzy_enabled` or
    `pinyin_enabled` to `false` to disable either fallback. Tracking also expires
-   after two minutes. Exact terminology, spelling, and casing replacements can activate
-   from one direct edit, while punctuation, formatting, style, and avoidance rules
-   require repeated evidence. Model-generated numeric confidence is not used.
+   after two minutes. Every valid rule activates from its first correction when it has
+   a valid trigger. Keywords supply triggers; avoided text is the fallback. Pure
+   punctuation edits are discarded. Direct reversals wait in the Reflection page for
+   **Use new**, **Keep old**, or **Later**; the older rule remains active until resolved.
+   Manually disabled rules stay disabled. Existing `max_preferences` values are read as
+   `max_rules` during migration, but new configuration should use `max_rules`.
+   Existing learned entries, evidence, usage, and deletion suppressions migrate on the
+   next launch. Model-generated numeric confidence is not used.
    LLM polish also runs two post-processors by default. `smart_quotes.enabled=true` conservatively turns abused straight quotes into Chinese quotes while protecting Markdown code, inline code, URLs, paths, HTML, math, frontmatter, and structured text. `duplicate_sentence_end_punctuation.enabled=true` removes trailing sentence-ending punctuation from the polished result when the captured insertion point is already immediately followed by `。`, `！`, `？`, `…`, or a supported width variant.
    When `textbox_context.enabled=true`, the registered TSF Speech TIP is the preferred context source. It reads a bounded window around the insertion point in a read-only edit session and returns text, caret, selection, and the actual host process without changing the document. If no foreground TIP responds, capture falls back to Windows UI Automation in this order: focused element → `TextPattern` → `ValuePattern` → `LegacyIAccessible`. `textbox_context.max_tokens` limits the attached textbox context with a lightweight token estimate; the default is 600. `tsf_speech_tip_context_timeout_ms` controls the initial TIP/context wait independently from composition ACK timing.
    Press the client hotkey configured by `toggle_textbox_context_shortcut` in `config.toml` (default: `f16`) to quickly toggle `textbox_context.enabled`; set it to an empty string to disable the toggle hotkey.

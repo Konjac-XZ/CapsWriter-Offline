@@ -1,8 +1,8 @@
 namespace CapsWriter.Diagnostics;
 
-public static class LearnedPreferenceRefreshPolicy
+public static class LearnedRuleRefreshPolicy
 {
-    public static bool CanChangePreferences(string? outcome) =>
+    public static bool CanChangeRules(string? outcome) =>
         string.Equals(outcome, "success", StringComparison.Ordinal)
         || string.Equals(outcome, "partial_failure", StringComparison.Ordinal);
 

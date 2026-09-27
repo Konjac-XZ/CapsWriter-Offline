@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import sqlite3
 import threading
@@ -17,7 +18,7 @@ from src.infra.runtime_logging import application_data_directory
 
 STATE_DIRECTORY_NAME = "State"
 DATABASE_FILE_NAME = "capswriter.db"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 _schema_lock = threading.Lock()
 _initialized_paths: set[Path] = set()
 
@@ -105,10 +106,9 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
                     lease_until,
                     last_observed_at
                 );
-            CREATE TABLE IF NOT EXISTS learned_preferences (
+            CREATE TABLE IF NOT EXISTS learned_rules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 canonical_key TEXT NOT NULL UNIQUE,
-                kind TEXT NOT NULL,
                 preferred_value TEXT NOT NULL,
                 avoid_values_json TEXT NOT NULL DEFAULT '[]',
                 confidence REAL NOT NULL,
@@ -121,37 +121,37 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
                 last_matched_at REAL,
                 match_count INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS learned_preferences_status
-                ON learned_preferences(status);
-            CREATE TABLE IF NOT EXISTS preference_suppressions (
+            CREATE INDEX IF NOT EXISTS learned_rules_status
+                ON learned_rules(status);
+            CREATE TABLE IF NOT EXISTS rule_suppressions (
                 canonical_key TEXT PRIMARY KEY,
                 created_at REAL NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS preference_keywords (
-                preference_id INTEGER NOT NULL,
+            CREATE TABLE IF NOT EXISTS rule_keywords (
+                rule_id INTEGER NOT NULL,
                 keyword TEXT NOT NULL,
                 normalized_keyword TEXT NOT NULL,
                 weight REAL NOT NULL DEFAULT 1,
-                PRIMARY KEY(preference_id, normalized_keyword),
-                FOREIGN KEY(preference_id)
-                    REFERENCES learned_preferences(id) ON DELETE CASCADE
+                PRIMARY KEY(rule_id, normalized_keyword),
+                FOREIGN KEY(rule_id)
+                    REFERENCES learned_rules(id) ON DELETE CASCADE
             );
-            CREATE INDEX IF NOT EXISTS preference_keywords_normalized
-                ON preference_keywords(normalized_keyword);
-            CREATE TABLE IF NOT EXISTS preference_evidence (
-                preference_id INTEGER NOT NULL,
+            CREATE INDEX IF NOT EXISTS rule_keywords_normalized
+                ON rule_keywords(normalized_keyword);
+            CREATE TABLE IF NOT EXISTS rule_evidence (
+                rule_id INTEGER NOT NULL,
                 correction_event_id INTEGER NOT NULL,
                 event_revision INTEGER NOT NULL,
                 committed_text TEXT NOT NULL,
                 corrected_text TEXT NOT NULL,
                 observed_at REAL NOT NULL,
                 PRIMARY KEY(
-                    preference_id,
+                    rule_id,
                     correction_event_id,
                     event_revision
                 ),
-                FOREIGN KEY(preference_id)
-                    REFERENCES learned_preferences(id) ON DELETE CASCADE,
+                FOREIGN KEY(rule_id)
+                    REFERENCES learned_rules(id) ON DELETE CASCADE,
                 FOREIGN KEY(correction_event_id)
                     REFERENCES correction_events(id) ON DELETE CASCADE
             );
@@ -206,13 +206,13 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
         )
         _ensure_column(
             database,
-            "learned_preferences",
+            "learned_rules",
             "manual_override",
             "INTEGER NOT NULL DEFAULT 0",
         )
         _ensure_column(
             database,
-            "learned_preferences",
+            "learned_rules",
             "user_reviewed",
             "INTEGER NOT NULL DEFAULT 0",
         )
@@ -223,15 +223,16 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             int(schema_version_row["value"]) if schema_version_row is not None else 0
         )
         if previous_schema_version < 3:
-            _split_preference_line_break_values(database)
+            _split_rule_line_break_values(database)
         if previous_schema_version < 7:
             # Existing rows without evidence were created manually.
             database.execute(
-                "UPDATE learned_preferences SET manual_override = 1 "
-                "WHERE evidence_count = 0"
+                "UPDATE learned_rules SET manual_override = 1 WHERE evidence_count = 0"
             )
         if previous_schema_version < 8:
-            database.execute("UPDATE learned_preferences SET user_reviewed = 1")
+            database.execute("UPDATE learned_rules SET user_reviewed = 1")
+        if previous_schema_version < 9:
+            _migrate_category_free_rules(database, previous_schema_version)
         database.execute(
             "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -241,12 +242,238 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
         _initialized_paths.add(resolved)
 
 
-def _split_preference_line_break_values(database: sqlite3.Connection) -> None:
-    """Repair list values saved as one item by the WinUI CR line separator."""
-    preference_rows = database.execute(
-        "SELECT id, avoid_values_json FROM learned_preferences"
+def _migrate_category_free_rules(
+    database: sqlite3.Connection, previous_schema_version: int
+) -> None:
+    """Copy the old category based tables into the rule schema in one transaction."""
+    if (
+        database.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'learned_preferences'"
+        ).fetchone()
+        is None
+    ):
+        return
+    database.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS preference_keywords (
+            preference_id INTEGER NOT NULL,
+            keyword TEXT NOT NULL,
+            normalized_keyword TEXT NOT NULL,
+            weight REAL NOT NULL DEFAULT 1,
+            PRIMARY KEY(preference_id, normalized_keyword)
+        );
+        CREATE TABLE IF NOT EXISTS preference_evidence (
+            preference_id INTEGER NOT NULL,
+            correction_event_id INTEGER NOT NULL,
+            event_revision INTEGER NOT NULL,
+            committed_text TEXT NOT NULL,
+            corrected_text TEXT NOT NULL,
+            observed_at REAL NOT NULL,
+            PRIMARY KEY(preference_id, correction_event_id, event_revision)
+        );
+        CREATE TABLE IF NOT EXISTS preference_suppressions (
+            canonical_key TEXT PRIMARY KEY,
+            created_at REAL NOT NULL
+        );
+        """
+    )
+    database.execute("BEGIN IMMEDIATE")
+    old_columns = {
+        str(row["name"])
+        for row in database.execute("PRAGMA table_info(learned_preferences)")
+    }
+    old_rows = database.execute(
+        "SELECT * FROM learned_preferences ORDER BY id"
     ).fetchall()
-    for row in preference_rows:
+    groups: dict[str, list[sqlite3.Row]] = {}
+    for row in old_rows:
+        groups.setdefault(_rule_key(str(row["preferred_value"])), []).append(row)
+    for key, members in groups.items():
+        survivor = members[0]
+        survivor_id = int(survivor["id"])
+        avoid: list[str] = []
+        seen: set[str] = set()
+        for member in members:
+            try:
+                values = json.loads(str(member["avoid_values_json"]))
+            except (TypeError, json.JSONDecodeError):
+                values = []
+            for value in values if isinstance(values, list) else []:
+                if not isinstance(value, str):
+                    continue
+                for part in _split_text_value(value):
+                    normalized = _normalize_rule_keyword(part)
+                    if normalized and normalized not in seen:
+                        seen.add(normalized)
+                        avoid.append(part)
+        evidence: list[sqlite3.Row] = []
+        keywords: dict[str, tuple[str, float]] = {}
+        for member in members:
+            member_id = int(member["id"])
+            evidence.extend(
+                database.execute(
+                    "SELECT * FROM preference_evidence WHERE preference_id = ?",
+                    (member_id,),
+                ).fetchall()
+            )
+            for keyword_row in database.execute(
+                "SELECT keyword, weight FROM preference_keywords "
+                "WHERE preference_id = ?",
+                (member_id,),
+            ):
+                for value in _split_text_value(str(keyword_row["keyword"])):
+                    normalized = _normalize_rule_keyword(value)
+                    if _valid_rule_trigger(value):
+                        old = keywords.get(normalized)
+                        weight = float(keyword_row["weight"])
+                        if old is None or weight > old[1]:
+                            keywords[normalized] = (value, weight)
+        if not keywords:
+            for value in avoid:
+                if _valid_rule_trigger(value):
+                    keywords[_normalize_rule_keyword(value)] = (value, 1.0)
+        evidence_keys = {
+            (int(item["correction_event_id"]), int(item["event_revision"]))
+            for item in evidence
+        }
+        manual = any(
+            bool(member["manual_override"])
+            if "manual_override" in old_columns and previous_schema_version >= 7
+            else int(member["evidence_count"]) == 0
+            for member in members
+        )
+        reviewed = all(
+            bool(member["user_reviewed"])
+            if "user_reviewed" in old_columns and previous_schema_version >= 8
+            else True
+            for member in members
+        )
+        disabled = any(
+            (
+                bool(member["manual_override"])
+                if "manual_override" in old_columns and previous_schema_version >= 7
+                else int(member["evidence_count"]) == 0
+            )
+            and str(member["status"]) != "active"
+            for member in members
+        )
+        status = "disabled" if disabled or not keywords else "active"
+        database.execute(
+            "INSERT INTO learned_rules("
+            "id, canonical_key, preferred_value, avoid_values_json, confidence, "
+            "status, manual_override, user_reviewed, evidence_count, "
+            "created_at, updated_at, last_matched_at, match_count) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                survivor_id,
+                key,
+                str(survivor["preferred_value"]),
+                json.dumps(avoid, ensure_ascii=False),
+                float(survivor["confidence"]),
+                status,
+                int(manual),
+                int(reviewed),
+                len(evidence_keys),
+                min(float(item["created_at"]) for item in members),
+                max(float(item["updated_at"]) for item in members),
+                max(
+                    (
+                        float(item["last_matched_at"])
+                        for item in members
+                        if item["last_matched_at"] is not None
+                    ),
+                    default=None,
+                ),
+                sum(int(item["match_count"]) for item in members),
+            ),
+        )
+        database.executemany(
+            "INSERT INTO rule_keywords(rule_id, keyword, normalized_keyword, weight) "
+            "VALUES(?, ?, ?, ?)",
+            [
+                (survivor_id, value, normalized, weight)
+                for normalized, (value, weight) in keywords.items()
+            ],
+        )
+        database.executemany(
+            "INSERT OR IGNORE INTO rule_evidence("
+            "rule_id, correction_event_id, event_revision, committed_text, "
+            "corrected_text, observed_at) VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    survivor_id,
+                    int(item["correction_event_id"]),
+                    int(item["event_revision"]),
+                    str(item["committed_text"]),
+                    str(item["corrected_text"]),
+                    float(item["observed_at"]),
+                )
+                for item in evidence
+            ],
+        )
+    database.execute(
+        "INSERT OR IGNORE INTO rule_suppressions(canonical_key, created_at) "
+        "SELECT canonical_key, created_at FROM preference_suppressions"
+    )
+    active = database.execute(
+        "SELECT id, preferred_value, avoid_values_json FROM learned_rules "
+        "WHERE status = 'active' ORDER BY created_at, id"
+    ).fetchall()
+    seen_rules: list[tuple[str, set[str]]] = []
+    for row in active:
+        preferred = _normalize_rule_keyword(str(row["preferred_value"]))
+        avoided_set = {
+            _normalize_rule_keyword(str(value))
+            for value in json.loads(str(row["avoid_values_json"]))
+        }
+        if any(
+            previous in avoided_set or preferred in previous_avoid
+            for previous, previous_avoid in seen_rules
+        ):
+            database.execute(
+                "UPDATE learned_rules SET status = 'pending_conflict' WHERE id = ?",
+                (int(row["id"]),),
+            )
+        else:
+            seen_rules.append((preferred, avoided_set))
+    for name in (
+        "preference_evidence",
+        "preference_keywords",
+        "preference_suppressions",
+        "learned_preferences",
+    ):
+        database.execute(f"DROP TABLE {name}")
+
+
+def _rule_key(value: str) -> str:
+    payload = json.dumps(
+        {"preferred": _normalize_rule_keyword(value)},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _valid_rule_trigger(value: str) -> bool:
+    normalized = _normalize_rule_keyword(value)
+    if not normalized or len(normalized) > 80:
+        return False
+    if all(
+        character.isspace() or unicodedata.category(character).startswith("P")
+        for character in normalized
+    ):
+        return False
+    return len(normalized) >= 2 or normalized in {"r", "c"}
+
+
+def _split_rule_line_break_values(database: sqlite3.Connection) -> None:
+    """Repair list values saved as one item by the WinUI CR line separator."""
+    rule_rows = database.execute(
+        "SELECT id, avoid_values_json FROM learned_rules"
+    ).fetchall()
+    for row in rule_rows:
         try:
             values = json.loads(str(row["avoid_values_json"]))
         except (json.JSONDecodeError, TypeError):
@@ -256,13 +483,12 @@ def _split_preference_line_break_values(database: sqlite3.Connection) -> None:
         repaired = _split_string_values(values)
         if repaired != values:
             database.execute(
-                "UPDATE learned_preferences SET avoid_values_json = ? WHERE id = ?",
+                "UPDATE learned_rules SET avoid_values_json = ? WHERE id = ?",
                 (json.dumps(repaired, ensure_ascii=False), int(row["id"])),
             )
 
     keyword_rows = database.execute(
-        "SELECT preference_id, keyword, normalized_keyword, weight "
-        "FROM preference_keywords"
+        "SELECT rule_id, keyword, normalized_keyword, weight FROM rule_keywords"
     ).fetchall()
     for row in keyword_rows:
         keyword = str(row["keyword"])
@@ -270,25 +496,24 @@ def _split_preference_line_break_values(database: sqlite3.Connection) -> None:
         if repaired == [keyword]:
             continue
         database.execute(
-            "DELETE FROM preference_keywords "
-            "WHERE preference_id = ? AND normalized_keyword = ?",
-            (int(row["preference_id"]), str(row["normalized_keyword"])),
+            "DELETE FROM rule_keywords WHERE rule_id = ? AND normalized_keyword = ?",
+            (int(row["rule_id"]), str(row["normalized_keyword"])),
         )
         database.executemany(
-            "INSERT INTO preference_keywords("
-            "preference_id, keyword, normalized_keyword, weight) "
+            "INSERT INTO rule_keywords("
+            "rule_id, keyword, normalized_keyword, weight) "
             "VALUES(?, ?, ?, ?) "
-            "ON CONFLICT(preference_id, normalized_keyword) DO UPDATE SET "
+            "ON CONFLICT(rule_id, normalized_keyword) DO UPDATE SET "
             "keyword = excluded.keyword, weight = MAX(weight, excluded.weight)",
             [
                 (
-                    int(row["preference_id"]),
+                    int(row["rule_id"]),
                     value,
-                    _normalize_preference_keyword(value),
+                    _normalize_rule_keyword(value),
                     float(row["weight"]),
                 )
                 for value in repaired
-                if _normalize_preference_keyword(value)
+                if _normalize_rule_keyword(value)
             ],
         )
 
@@ -309,8 +534,26 @@ def _split_text_value(value: str) -> list[str]:
     return [part.strip() for part in re.split(r"[\r\n]+", value) if part.strip()]
 
 
-def _normalize_preference_keyword(value: str) -> str:
+def _normalize_rule_keyword(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).casefold()
+    normalized = normalized.translate(
+        str.maketrans(
+            {
+                "‘": "'",
+                "’": "'",
+                "‛": "'",
+                "“": '"',
+                "”": '"',
+                "„": '"',
+                "‐": "-",
+                "‑": "-",
+                "‒": "-",
+                "–": "-",
+                "—": "-",
+                "―": "-",
+            }
+        )
+    )
     return re.sub(r"\s+", " ", normalized).strip()
 
 

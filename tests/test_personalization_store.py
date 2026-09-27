@@ -6,22 +6,26 @@ import pytest
 
 from src.infra import state_db
 from src.personalization.store import (
-    PreferenceProposal,
+    RuleConflictEdit,
+    RuleProposal,
     ReflectionOutcome,
-    _canonical_key,
     apply_reflection_outcomes,
     clear_personalization_data,
-    create_learned_preference,
-    delete_learned_preference,
-    get_learned_preferences_snapshot,
+    create_learned_rule,
+    delete_learned_rule,
+    get_learned_rules_snapshot,
+    get_pending_rule_conflicts,
     get_reflection_store_snapshot,
     lease_due_corrections,
     mark_correction_failure,
     record_correction,
-    record_preference_usage,
-    search_preferences,
-    set_learned_preference_reviewed,
-    update_learned_preference,
+    record_rule_usage,
+    resolve_rule_conflict,
+    save_rule_conflict_edits,
+    search_rules,
+    set_learned_rule_enabled,
+    set_learned_rule_reviewed,
+    update_learned_rule,
 )
 
 
@@ -30,18 +34,15 @@ def isolate_state_database(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(state_db, "database_path", lambda: tmp_path / "state.db")
 
 
-def _proposal(*, kind: str = "terminology") -> PreferenceProposal:
-    return PreferenceProposal(
-        kind=kind,
+def _proposal() -> RuleProposal:
+    return RuleProposal(
         preferred_value="TypeScript",
         avoid_values=("Type Script",),
         keywords=("TypeScript", "Type Script", "前端"),
     )
 
 
-def _reflect_preference(
-    session_id: str, proposal: PreferenceProposal, observed_at: float
-) -> int:
+def _reflect_rule(session_id: str, proposal: RuleProposal, observed_at: float) -> int:
     assert record_correction(
         session_id=session_id,
         asr_text="Type Script",
@@ -52,7 +53,7 @@ def _reflect_preference(
     event = lease_due_corrections(now=observed_at + 1, settle_seconds=0)[0]
     assert apply_reflection_outcomes(
         [event],
-        [ReflectionOutcome(event.id, event.event_revision, "preference", proposal)],
+        [ReflectionOutcome(event.id, event.event_revision, "rule", proposal)],
         now=observed_at + 2,
     )[:2] == (1, 0)
     return event.id
@@ -97,9 +98,9 @@ def test_due_count_uses_same_settle_cutoff_as_worker():
     assert settled_counts["due"] == 1
 
 
-def test_learned_preferences_snapshot_returns_displayable_details():
+def test_learned_rules_snapshot_returns_displayable_details():
     record_correction(
-        session_id="session-preference-list",
+        session_id="session-rule-list",
         asr_text="private raw text",
         committed_text="Type Script",
         corrected_text="TypeScript",
@@ -109,12 +110,12 @@ def test_learned_preferences_snapshot_returns_displayable_details():
     outcome = ReflectionOutcome(
         event_id=events[0].id,
         event_revision=events[0].event_revision,
-        classification="preference",
+        classification="rule",
         proposal=_proposal(),
     )
     apply_reflection_outcomes(events, [outcome], now=25)
 
-    snapshot = get_learned_preferences_snapshot()
+    snapshot = get_learned_rules_snapshot()
 
     assert snapshot["total"] == 1
     item = cast(list[dict[str, object]], snapshot["items"])[0]
@@ -123,11 +124,15 @@ def test_learned_preferences_snapshot_returns_displayable_details():
     assert item["status"] == "active"
     assert item["user_reviewed"] is False
     assert item["evidence_count"] == 1
-    assert item["keywords"] == ["Type Script"]
+    assert set(cast(list[str], item["keywords"])) == {
+        "Type Script",
+        "TypeScript",
+        "前端",
+    }
     assert "private raw text" not in repr(snapshot)
 
 
-def test_reflection_stores_multiple_preferences_from_one_correction():
+def test_reflection_stores_multiple_rules_from_one_correction():
     assert record_correction(
         session_id="session-multiple",
         asr_text="Type Script",
@@ -137,15 +142,15 @@ def test_reflection_stores_multiple_preferences_from_one_correction():
     )
     event = lease_due_corrections(now=20, settle_seconds=0)[0]
     outcomes = [
-        ReflectionOutcome(event.id, event.event_revision, "preference", proposal)
+        ReflectionOutcome(event.id, event.event_revision, "rule", proposal)
         for proposal in (
             _proposal(),
-            PreferenceProposal("style", "简短表达", (), ("技术文档",)),
+            RuleProposal("简短表达", (), ("技术文档",)),
         )
     ]
 
     assert apply_reflection_outcomes([event], outcomes, now=25) == (1, 0, 2)
-    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    items = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
     assert {item["preferred_value"] for item in items} == {
         "TypeScript",
         "简短表达",
@@ -153,10 +158,9 @@ def test_reflection_stores_multiple_preferences_from_one_correction():
     assert all(item["evidence_count"] == 1 for item in items)
 
 
-def test_learned_preferences_snapshot_pages_filters_and_sorts():
+def test_learned_rules_snapshot_pages_filters_and_sorts():
     ids = [
-        create_learned_preference(
-            kind="terminology",
+        create_learned_rule(
             preferred_value=value,
             avoid_values=(),
             keywords=(value,),
@@ -164,36 +168,36 @@ def test_learned_preferences_snapshot_pages_filters_and_sorts():
         )
         for value, status in (
             ("Zulu", "active"),
-            ("alpha", "candidate"),
+            ("alpha", "disabled"),
             ("Bravo", "active"),
         )
     ]
     with state_db.connection() as database:
         database.execute(
-            "UPDATE learned_preferences SET match_count = ?, updated_at = ? WHERE id = ?",
+            "UPDATE learned_rules SET match_count = ?, updated_at = ? WHERE id = ?",
             (2, 20, ids[0]),
         )
         database.execute(
-            "UPDATE learned_preferences SET match_count = ?, updated_at = ? WHERE id = ?",
+            "UPDATE learned_rules SET match_count = ?, updated_at = ? WHERE id = ?",
             (9, 10, ids[1]),
         )
         database.execute(
-            "UPDATE learned_preferences SET match_count = ?, updated_at = ? WHERE id = ?",
+            "UPDATE learned_rules SET match_count = ?, updated_at = ? WHERE id = ?",
             (5, 30, ids[2]),
         )
         database.commit()
 
-    first_page = get_learned_preferences_snapshot(limit=2, sort="usage_desc")
-    second_page = get_learned_preferences_snapshot(
+    first_page = get_learned_rules_snapshot(limit=2, sort="usage_desc")
+    second_page = get_learned_rules_snapshot(
         limit=2,
         offset=2,
         sort="usage_desc",
     )
-    active_by_name = get_learned_preferences_snapshot(
+    active_by_name = get_learned_rules_snapshot(
         status="active",
         sort="preferred_asc",
     )
-    by_update = get_learned_preferences_snapshot(sort="updated_desc")
+    by_update = get_learned_rules_snapshot(sort="updated_desc")
 
     assert first_page["total"] == 3
     assert first_page["filtered_total"] == 3
@@ -220,19 +224,16 @@ def test_learned_preferences_snapshot_pages_filters_and_sorts():
 @pytest.mark.parametrize(
     "field,value", [("status", "unknown"), ("review", "unknown"), ("sort", "unknown")]
 )
-def test_learned_preferences_snapshot_rejects_unknown_query_options(field, value):
-    with pytest.raises(ValueError, match=f"unsupported preference {field}"):
-        get_learned_preferences_snapshot(**{field: value})
+def test_learned_rules_snapshot_rejects_unknown_query_options(field, value):
+    with pytest.raises(ValueError, match=f"unsupported rule {field}"):
+        get_learned_rules_snapshot(**{field: value})
 
 
 def test_review_status_filters_and_preserves_matching_and_edits():
-    _reflect_preference("review-auto", _proposal(), 10)
-    automatic = cast(
-        list[dict[str, object]], get_learned_preferences_snapshot()["items"]
-    )[0]
+    _reflect_rule("review-auto", _proposal(), 10)
+    automatic = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
     automatic_id = int(cast(int, automatic["id"]))
-    manual_id = create_learned_preference(
-        kind="terminology",
+    manual_id = create_learned_rule(
         preferred_value="CapsWriter",
         avoid_values=("Caps Writer",),
         keywords=("Caps Writer",),
@@ -240,38 +241,37 @@ def test_review_status_filters_and_preserves_matching_and_edits():
     )
 
     assert automatic["user_reviewed"] is False
-    assert get_learned_preferences_snapshot(review="unreviewed")["filtered_total"] == 1
-    assert get_learned_preferences_snapshot(review="reviewed")["filtered_total"] == 1
-    assert search_preferences("Type Script")[0].id == automatic_id
+    assert get_learned_rules_snapshot(review="unreviewed")["filtered_total"] == 1
+    assert get_learned_rules_snapshot(review="reviewed")["filtered_total"] == 1
+    assert search_rules("Type Script")[0].id == automatic_id
 
-    set_learned_preference_reviewed(automatic_id, True)
-    assert get_learned_preferences_snapshot(review="reviewed")["filtered_total"] == 2
-    second_reviewed_page = get_learned_preferences_snapshot(
+    set_learned_rule_reviewed(automatic_id, True)
+    assert get_learned_rules_snapshot(review="reviewed")["filtered_total"] == 2
+    second_reviewed_page = get_learned_rules_snapshot(
         review="reviewed", limit=1, offset=1
     )
     assert len(cast(list[dict[str, object]], second_reviewed_page["items"])) == 1
-    _reflect_preference("review-auto-again", _proposal(), 20)
+    _reflect_rule("review-auto-again", _proposal(), 20)
     automatic_after = cast(
         list[dict[str, object]],
-        get_learned_preferences_snapshot(query="TypeScript")["items"],
+        get_learned_rules_snapshot(query="TypeScript")["items"],
     )[0]
     assert automatic_after["user_reviewed"] is True
 
-    set_learned_preference_reviewed(manual_id, False)
-    update_learned_preference(
-        preference_id=manual_id,
-        kind="terminology",
+    set_learned_rule_reviewed(manual_id, False)
+    update_learned_rule(
+        rule_id=manual_id,
         preferred_value="CapsWriter",
         avoid_values=("Caps Writer",),
         keywords=("Caps Writer",),
         status="active",
     )
-    assert get_learned_preferences_snapshot(review="unreviewed")["filtered_total"] == 1
-    assert search_preferences("Caps Writer")[0].id == manual_id
+    assert get_learned_rules_snapshot(review="unreviewed")["filtered_total"] == 1
+    assert search_rules("Caps Writer")[0].id == manual_id
     with pytest.raises(ValueError, match="does not exist"):
-        set_learned_preference_reviewed(999999, True)
-    with pytest.raises(ValueError, match="boolean"):
-        set_learned_preference_reviewed(manual_id, cast(bool, 1))
+        set_learned_rule_reviewed(999999, True)
+    with pytest.raises(ValueError, match="invalid rule review"):
+        set_learned_rule_reviewed(manual_id, cast(bool, 1))
 
 
 @pytest.mark.parametrize(
@@ -279,27 +279,23 @@ def test_review_status_filters_and_preserves_matching_and_edits():
     [
         (
             _proposal(),
-            PreferenceProposal(
-                "terminology", "TypeScript", ("Type Script", "Type Scripted"), ()
-            ),
+            RuleProposal("TypeScript", ("Type Script", "Type Scripted"), ()),
         ),
         (
-            PreferenceProposal("style", "简短表达", (), ("技术文档",)),
-            PreferenceProposal("style", "简短表达", (), ("技术文档", "开发文档")),
+            RuleProposal("简短表达", (), ("技术文档",)),
+            RuleProposal("简短表达", (), ("技术文档", "开发文档")),
         ),
     ],
 )
 def test_reflection_new_terms_reset_reviewed_flag(initial, incoming):
-    _reflect_preference("initial", initial, 10)
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
-    preference_id = int(cast(int, item["id"]))
-    set_learned_preference_reviewed(preference_id, True)
+    _reflect_rule("initial", initial, 10)
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
+    rule_id = int(cast(int, item["id"]))
+    set_learned_rule_reviewed(rule_id, True)
 
-    _reflect_preference("repeat", incoming, 20)
+    _reflect_rule("repeat", incoming, 20)
 
-    updated = cast(
-        list[dict[str, object]], get_learned_preferences_snapshot()["items"]
-    )[0]
+    updated = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
     assert updated["user_reviewed"] is False
 
 
@@ -311,104 +307,84 @@ def test_reflection_new_terms_reset_reviewed_flag(initial, incoming):
     ],
 )
 def test_manual_new_terms_reset_reviewed_flag(avoid_values, keywords):
-    preference_id = create_learned_preference(
-        kind="terminology",
+    rule_id = create_learned_rule(
         preferred_value="CapsWriter",
         avoid_values=("Caps Writer",),
         keywords=("Caps Writer",),
         status="active",
     )
 
-    update_learned_preference(
-        preference_id=preference_id,
-        kind="terminology",
+    update_learned_rule(
+        rule_id=rule_id,
         preferred_value="CapsWriter",
         avoid_values=avoid_values,
         keywords=keywords,
         status="active",
     )
 
-    updated = cast(
-        list[dict[str, object]], get_learned_preferences_snapshot()["items"]
-    )[0]
+    updated = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
     assert updated["user_reviewed"] is False
 
 
-def test_reflection_merges_new_kind_into_original_preference():
-    _reflect_preference("first-kind", _proposal(kind="terminology"), 10)
-    original = cast(
-        list[dict[str, object]], get_learned_preferences_snapshot()["items"]
-    )[0]
+def test_reflection_merges_new_kind_into_original_rule():
+    _reflect_rule("first-kind", _proposal(), 10)
+    original = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
     original_id = int(cast(int, original["id"]))
-    incoming = PreferenceProposal(
-        kind="spelling",
+    incoming = RuleProposal(
         preferred_value="TypeScript",
         avoid_values=("TypeS cript",),
         keywords=("TypeS cript",),
     )
-    with state_db.connection() as database:
-        database.execute(
-            "INSERT INTO preference_suppressions(canonical_key, created_at) "
-            "VALUES(?, ?)",
-            (_canonical_key(incoming), 15),
-        )
-        database.commit()
+    _reflect_rule("second-kind", incoming, 20)
+    _reflect_rule("third-kind", _proposal(), 30)
 
-    _reflect_preference("second-kind", incoming, 20)
-    _reflect_preference("third-kind", _proposal(kind="casing"), 30)
-
-    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    items = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
     assert len(items) == 1
     assert items[0]["id"] == original_id
-    assert items[0]["kind"] == "terminology"
     assert items[0]["avoid_values"] == ["Type Script", "TypeS cript"]
     assert items[0]["evidence_count"] == 3
     assert items[0]["user_reviewed"] is False
-    assert search_preferences("TypeS cript")[0].id == original_id
+    assert search_rules("TypeS cript")[0].id == original_id
 
 
 def test_reflection_does_not_duplicate_manually_managed_original_kind():
-    original_id = create_learned_preference(
-        kind="terminology",
+    original_id = create_learned_rule(
         preferred_value="TypeScript",
         avoid_values=("Type Script",),
         keywords=("Type Script",),
         status="active",
     )
 
-    _reflect_preference("manual-original", _proposal(kind="spelling"), 10)
+    _reflect_rule("manual-original", _proposal(), 10)
 
-    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    items = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
     assert len(items) == 1
     assert items[0]["id"] == original_id
-    assert items[0]["kind"] == "terminology"
     assert items[0]["evidence_count"] == 0
 
 
-def test_learned_preferences_snapshot_searches_visible_preference_fields():
-    create_learned_preference(
-        kind="terminology",
+def test_learned_rules_snapshot_searches_visible_rule_fields():
+    create_learned_rule(
         preferred_value="TypeScript",
         avoid_values=("Type Script",),
         keywords=("前端项目",),
         status="active",
     )
-    create_learned_preference(
-        kind="style",
+    create_learned_rule(
         preferred_value="使用简短句子",
         avoid_values=("冗长表达",),
         keywords=("行政报告",),
-        status="candidate",
+        status="disabled",
     )
 
-    by_preferred = get_learned_preferences_snapshot(query="typescript")
-    by_avoid = get_learned_preferences_snapshot(query="冗长")
-    by_keyword = get_learned_preferences_snapshot(query="行政报告")
-    active_keyword = get_learned_preferences_snapshot(
+    by_preferred = get_learned_rules_snapshot(query="typescript")
+    by_avoid = get_learned_rules_snapshot(query="冗长")
+    by_keyword = get_learned_rules_snapshot(query="行政报告")
+    active_keyword = get_learned_rules_snapshot(
         query="行政报告",
         status="active",
     )
-    literal_wildcard = get_learned_preferences_snapshot(query="%")
+    literal_wildcard = get_learned_rules_snapshot(query="%")
 
     assert by_preferred["filtered_total"] == 1
     assert by_avoid["filtered_total"] == 1
@@ -417,25 +393,23 @@ def test_learned_preferences_snapshot_searches_visible_preference_fields():
     assert literal_wildcard["filtered_total"] == 0
 
 
-def test_manual_preference_can_be_created_and_retrieved():
-    preference_id = create_learned_preference(
-        kind="terminology",
+def test_manual_rule_can_be_created_and_retrieved():
+    rule_id = create_learned_rule(
         preferred_value="CapsWriter",
         avoid_values=("Caps Writer",),
         keywords=("Caps Writer",),
         status="active",
     )
 
-    snapshot = get_learned_preferences_snapshot()
+    snapshot = get_learned_rules_snapshot()
     item = cast(list[dict[str, object]], snapshot["items"])[0]
-    assert item["id"] == preference_id
+    assert item["id"] == rule_id
     assert item["preferred_value"] == "CapsWriter"
     assert item["evidence_count"] == 0
     assert item["keywords"] == ["Caps Writer"]
 
     with pytest.raises(ValueError, match="already uses this value"):
-        create_learned_preference(
-            kind="terminology",
+        create_learned_rule(
             preferred_value="CapsWriter",
             avoid_values=("Caps Writer",),
             keywords=(),
@@ -443,113 +417,103 @@ def test_manual_preference_can_be_created_and_retrieved():
         )
 
 
-def test_manual_formatting_preference_preserves_explicit_retrieval_triggers():
-    preference_id = create_learned_preference(
-        kind="formatting",
+def test_manual_formatting_rule_preserves_explicit_retrieval_triggers():
+    rule_id = create_learned_rule(
         preferred_value="使用全角空格包裹反引号代码块",
         avoid_values=("`data`", "`src`"),
         keywords=("JSON 文件", "子目录", "目录"),
         status="active",
     )
 
-    update_learned_preference(
-        preference_id=preference_id,
-        kind="formatting",
+    update_learned_rule(
+        rule_id=rule_id,
         preferred_value="使用全角空格包裹反引号代码块",
         avoid_values=("`data`", "`src`"),
         keywords=("JSON 文件", "子目录", "目录"),
         status="active",
     )
 
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
     assert item["avoid_values"] == ["`data`", "`src`"]
     assert item["keywords"] == ["JSON 文件", "子目录", "目录"]
-    assert search_preferences("JSON 文件")
-    assert search_preferences("`data`") == []
+    assert search_rules("JSON 文件")
+    assert search_rules("`data`") == []
 
 
-def test_manual_exact_preference_uses_avoid_values_when_keywords_are_empty():
-    create_learned_preference(
-        kind="terminology",
+def test_manual_exact_rule_uses_avoid_values_when_keywords_are_empty():
+    create_learned_rule(
         preferred_value="dnsmasq",
         avoid_values=("DNS mask", "DNSMask"),
         keywords=(),
         status="active",
     )
 
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
     assert item["keywords"] == ["DNS mask", "DNSMask"]
 
 
-def test_exact_preference_retrieval_accepts_separator_and_typo_variants():
-    create_learned_preference(
-        kind="terminology",
+def test_exact_rule_retrieval_accepts_separator_and_typo_variants():
+    create_learned_rule(
         preferred_value="TypeScript",
         avoid_values=("Type Script",),
         keywords=(),
         status="active",
     )
 
-    separator_match = search_preferences(
-        "项目使用 Type-Script 编写", fuzzy_enabled=False
-    )
-    typo_match = search_preferences("项目使用 Type Scrip 编写")
+    separator_match = search_rules("项目使用 Type-Script 编写", fuzzy_enabled=False)
+    typo_match = search_rules("项目使用 Type Scrip 编写")
 
     assert [item.preferred_value for item in separator_match] == ["TypeScript"]
     assert [item.preferred_value for item in typo_match] == ["TypeScript"]
-    assert search_preferences("项目使用 Type Scrip 编写", fuzzy_enabled=False) == []
+    assert search_rules("项目使用 Type Scrip 编写", fuzzy_enabled=False) == []
 
 
 def test_short_ascii_trigger_remains_boundary_exact():
-    create_learned_preference(
-        kind="casing",
+    create_learned_rule(
         preferred_value="C",
         avoid_values=("c",),
         keywords=(),
         status="active",
     )
 
-    assert search_preferences("请运行 cat 命令") == []
-    assert search_preferences("请使用 c 编写")
+    assert search_rules("请运行 cat 命令") == []
+    assert search_rules("请使用 c 编写")
 
 
 def test_long_chinese_terminology_can_match_homophone_asr_variant():
-    create_learned_preference(
-        kind="terminology",
+    create_learned_rule(
         preferred_value="贝叶斯网络",
         avoid_values=("倍业思网络",),
         keywords=(),
         status="active",
     )
 
-    matches = search_preferences("这里使用背夜思网络进行推断")
+    matches = search_rules("这里使用背夜思网络进行推断")
 
     assert [item.preferred_value for item in matches] == ["贝叶斯网络"]
-    assert search_preferences("这里使用背夜思网络进行推断", pinyin_enabled=False) == []
+    assert search_rules("这里使用背夜思网络进行推断", pinyin_enabled=False) == []
 
 
-def test_broad_preference_does_not_fuzzy_match_short_chinese_trigger():
-    create_learned_preference(
-        kind="formatting",
+def test_broad_rule_does_not_fuzzy_match_short_chinese_trigger():
+    create_learned_rule(
         preferred_value="使用技术文档格式",
         avoid_values=(),
         keywords=("技术文挡",),
         status="active",
     )
 
-    assert search_preferences("请整理这份技术文档") == []
+    assert search_rules("请整理这份技术文档", pinyin_enabled=False) == []
 
 
-def test_manual_preference_splits_embedded_line_breaks():
-    create_learned_preference(
-        kind="formatting",
+def test_manual_rule_splits_embedded_line_breaks():
+    create_learned_rule(
         preferred_value="使用上下文格式",
         avoid_values=("旧格式一\r旧格式二\n旧格式三",),
         keywords=("上下文一\r\n上下文二",),
         status="active",
     )
 
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
     assert item["avoid_values"] == ["旧格式一", "旧格式二", "旧格式三"]
     assert item["keywords"] == ["上下文一", "上下文二"]
 
@@ -613,9 +577,9 @@ def test_reverting_to_committed_text_acknowledges_latest_revision():
     assert tuple(row) == (2, 2)
 
 
-def test_reverting_learned_correction_retracts_its_preference():
-    event_id = _reflect_preference("session-reverted", _proposal(), 10)
-    assert search_preferences("Type Script")
+def test_reverting_learned_correction_retracts_its_rule():
+    event_id = _reflect_rule("session-reverted", _proposal(), 10)
+    assert search_rules("Type Script")
 
     assert record_correction(
         session_id="session-reverted",
@@ -625,17 +589,11 @@ def test_reverting_learned_correction_retracts_its_preference():
         observed_at=20,
     )
 
-    assert search_preferences("Type Script") == []
+    assert search_rules("Type Script") == []
     assert lease_due_corrections(now=21, settle_seconds=0) == []
     with state_db.connection() as database:
-        assert (
-            database.execute("SELECT COUNT(*) FROM preference_evidence").fetchone()[0]
-            == 0
-        )
-        assert (
-            database.execute("SELECT COUNT(*) FROM learned_preferences").fetchone()[0]
-            == 0
-        )
+        assert database.execute("SELECT COUNT(*) FROM rule_evidence").fetchone()[0] == 0
+        assert database.execute("SELECT COUNT(*) FROM learned_rules").fetchone()[0] == 0
         row = database.execute(
             "SELECT event_revision, processed_revision FROM correction_events WHERE id = ?",
             (event_id,),
@@ -643,10 +601,10 @@ def test_reverting_learned_correction_retracts_its_preference():
     assert tuple(row) == (2, 2)
 
 
-def test_revising_one_of_two_corrections_reduces_preference_evidence():
-    _reflect_preference("session-first", _proposal(kind="style"), 10)
-    _reflect_preference("session-second", _proposal(kind="style"), 20)
-    assert search_preferences("Type Script")
+def test_revising_one_of_two_corrections_reduces_rule_evidence():
+    _reflect_rule("session-first", _proposal(), 10)
+    _reflect_rule("session-second", _proposal(), 20)
+    assert search_rules("Type Script")
 
     assert record_correction(
         session_id="session-first",
@@ -658,22 +616,21 @@ def test_revising_one_of_two_corrections_reduces_preference_evidence():
 
     with state_db.connection() as database:
         row = database.execute(
-            "SELECT evidence_count, status FROM learned_preferences"
+            "SELECT evidence_count, status FROM learned_rules"
         ).fetchone()
-    assert tuple(row) == (1, "candidate")
-    assert search_preferences("Type Script") == []
+    assert tuple(row) == (1, "active")
+    assert search_rules("Type Script")
 
 
 def test_reverting_winning_correction_restores_still_supported_rule():
-    _reflect_preference("session-original", _proposal(), 10)
-    opposite = PreferenceProposal(
-        kind="terminology",
+    _reflect_rule("session-original", _proposal(), 10)
+    opposite = RuleProposal(
         preferred_value="Type Script",
         avoid_values=("TypeScript",),
         keywords=("TypeScript",),
     )
-    _reflect_preference("session-opposite-1", opposite, 20)
-    _reflect_preference("session-opposite-2", opposite, 30)
+    _reflect_rule("session-opposite-1", opposite, 20)
+    _reflect_rule("session-opposite-2", opposite, 30)
 
     for session_id in ("session-opposite-1", "session-opposite-2"):
         assert record_correction(
@@ -686,12 +643,12 @@ def test_reverting_winning_correction_restores_still_supported_rule():
 
     with state_db.connection() as database:
         rows = database.execute(
-            "SELECT preferred_value, status FROM learned_preferences"
+            "SELECT preferred_value, status FROM learned_rules"
         ).fetchall()
     assert [tuple(row) for row in rows] == [("TypeScript", "active")]
 
 
-def test_reflection_upsert_activates_and_retrieves_scoped_preference():
+def test_reflection_upsert_activates_and_retrieves_scoped_rule():
     record_correction(
         session_id="session-1",
         asr_text="Type Script",
@@ -703,12 +660,12 @@ def test_reflection_upsert_activates_and_retrieves_scoped_preference():
     outcome = ReflectionOutcome(
         event_id=events[0].id,
         event_revision=events[0].event_revision,
-        classification="preference",
+        classification="rule",
         proposal=_proposal(),
     )
 
     assert apply_reflection_outcomes(events, [outcome], now=25) == (1, 0, 1)
-    matches = search_preferences("我们用 Type Script 开发前端")
+    matches = search_rules("我们用 Type Script 开发前端")
 
     assert len(matches) == 1
     assert matches[0].preferred_value == "TypeScript"
@@ -717,20 +674,20 @@ def test_reflection_upsert_activates_and_retrieves_scoped_preference():
         row = database.execute(
             "SELECT processed_revision, event_revision FROM correction_events"
         ).fetchone()
-        preference = database.execute(
-            "SELECT status, evidence_count, match_count FROM learned_preferences"
+        rule = database.execute(
+            "SELECT status, evidence_count, match_count FROM learned_rules"
         ).fetchone()
     assert tuple(row) == (1, 1)
-    assert tuple(preference) == ("active", 1, 0)
-    record_preference_usage([matches[0].id, matches[0].id], now=30)
+    assert tuple(rule) == ("active", 1, 0)
+    record_rule_usage([matches[0].id, matches[0].id], now=30)
     with state_db.connection() as database:
         usage = database.execute(
-            "SELECT match_count, last_matched_at FROM learned_preferences"
+            "SELECT match_count, last_matched_at FROM learned_rules"
         ).fetchone()
     assert tuple(usage) == (1, 30.0)
 
 
-def test_broad_style_preference_requires_two_distinct_evidence_events():
+def test_broad_style_rule_activates_from_first_evidence_event():
     for index in (1, 2):
         record_correction(
             session_id=f"session-{index}",
@@ -744,8 +701,7 @@ def test_broad_style_preference_requires_two_distinct_evidence_events():
         settle_seconds=0,
         batch_size=2,
     )
-    style = PreferenceProposal(
-        kind="style",
+    style = RuleProposal(
         preferred_value="使用简洁表达",
         avoid_values=(),
         keywords=("表达", "说明"),
@@ -757,13 +713,13 @@ def test_broad_style_preference_requires_two_distinct_evidence_events():
             ReflectionOutcome(
                 first.id,
                 first.event_revision,
-                "preference",
+                "rule",
                 style,
             )
         ],
         now=11,
     )
-    assert search_preferences("请说明这个表达") == []
+    assert len(search_rules("请说明这个表达")) == 1
 
     apply_reflection_outcomes(
         [second],
@@ -771,32 +727,30 @@ def test_broad_style_preference_requires_two_distinct_evidence_events():
             ReflectionOutcome(
                 second.id,
                 second.event_revision,
-                "preference",
+                "rule",
                 style,
             )
         ],
         now=13,
     )
-    assert len(search_preferences("请说明这个表达")) == 1
+    assert len(search_rules("请说明这个表达")) == 1
 
 
-def test_conflicting_preference_stays_candidate_until_repeated_then_supersedes():
+def test_conflicting_rule_waits_for_explicit_resolution():
     proposals = (
-        PreferenceProposal(
-            "terminology",
+        RuleProposal(
             "TypeScript",
             ("TSF",),
             ("TypeScript", "TSF"),
         ),
-        PreferenceProposal(
-            "terminology",
+        RuleProposal(
             "TSF",
             ("TypeScript",),
             ("TypeScript", "TSF"),
         ),
     )
 
-    def reflect(session: str, proposal: PreferenceProposal, observed_at: float) -> None:
+    def reflect(session: str, proposal: RuleProposal, observed_at: float) -> None:
         record_correction(
             session_id=session,
             asr_text="术语",
@@ -815,7 +769,7 @@ def test_conflicting_preference_stays_candidate_until_repeated_then_supersedes()
                 ReflectionOutcome(
                     event.id,
                     event.event_revision,
-                    "preference",
+                    "rule",
                     proposal,
                 )
             ],
@@ -824,22 +778,356 @@ def test_conflicting_preference_stays_candidate_until_repeated_then_supersedes()
 
     reflect("session-1", proposals[0], 1)
     reflect("session-2", proposals[1], 10)
-    assert [item.preferred_value for item in search_preferences("TypeScript TSF")] == [
+    assert [item.preferred_value for item in search_rules("TypeScript TSF")] == [
         "TypeScript"
     ]
 
     reflect("session-3", proposals[1], 20)
-    assert [item.preferred_value for item in search_preferences("TypeScript TSF")] == [
-        "TSF"
+    assert [item.preferred_value for item in search_rules("TypeScript TSF")] == [
+        "TypeScript"
     ]
+    pending = cast(
+        list[dict[str, object]],
+        get_learned_rules_snapshot(status="pending_conflict")["items"],
+    )
+    assert len(pending) == 1
+    resolve_rule_conflict(int(cast(int, pending[0]["id"])), "use_new")
+    assert [item.preferred_value for item in search_rules("TypeScript TSF")] == ["TSF"]
     with state_db.connection() as database:
         statuses = {
             row["preferred_value"]: row["status"]
             for row in database.execute(
-                "SELECT preferred_value, status FROM learned_preferences"
+                "SELECT preferred_value, status FROM learned_rules"
             )
         }
     assert statuses == {"TypeScript": "superseded", "TSF": "active"}
+
+
+def test_conflict_later_and_keep_old_leave_original_active():
+    _reflect_rule("original", _proposal(), 10)
+    opposite = RuleProposal("Type Script", ("TypeScript",), ("TypeScript",))
+    _reflect_rule("reversal", opposite, 20)
+    conflicts = get_pending_rule_conflicts()
+    assert len(conflicts) == 1
+    old_rules = cast(list[dict[str, object]], conflicts[0]["old_rules"])
+    new_rule = cast(dict[str, object], conflicts[0]["new_rule"])
+    assert old_rules[0]["preferred_value"] == "TypeScript"
+    new_id = int(cast(int, new_rule["id"]))
+    resolve_rule_conflict(new_id, "later")
+    assert len(get_pending_rule_conflicts()) == 1
+    resolve_rule_conflict(new_id, "keep_old")
+    assert get_pending_rule_conflicts() == []
+    assert [item.preferred_value for item in search_rules("Type Script")] == [
+        "TypeScript"
+    ]
+    _reflect_rule("reversal-again", opposite, 30)
+    assert get_pending_rule_conflicts() == []
+
+
+def test_rule_enabled_toggle_preserves_content_and_evidence():
+    _reflect_rule("toggle", _proposal(), 10)
+    before = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
+    rule_id = int(cast(int, before["id"]))
+    assert set_learned_rule_enabled(rule_id, False) == "disabled"
+    assert search_rules("Type Script") == []
+    assert set_learned_rule_enabled(rule_id, True) == "active"
+    after = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
+    for key in (
+        "id",
+        "preferred_value",
+        "avoid_values",
+        "keywords",
+        "evidence_count",
+        "match_count",
+    ):
+        assert after[key] == before[key]
+    assert after["status"] == "active"
+    with state_db.connection() as database:
+        manual_override = database.execute(
+            "SELECT manual_override FROM learned_rules WHERE id = ?", (rule_id,)
+        ).fetchone()[0]
+    assert manual_override == 1
+
+
+def test_reenabling_superseded_rule_routes_to_conflict_resolution():
+    _reflect_rule("original", _proposal(), 10)
+    _reflect_rule(
+        "reversal", RuleProposal("Type Script", ("TypeScript",), ("TypeScript",)), 20
+    )
+    pending = cast(dict[str, object], get_pending_rule_conflicts()[0]["new_rule"])
+    new_id = int(cast(int, pending["id"]))
+    resolve_rule_conflict(new_id, "use_new")
+    items = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
+    old = next(item for item in items if item["preferred_value"] == "TypeScript")
+    old_id = int(cast(int, old["id"]))
+    assert old["status"] == "superseded"
+    assert set_learned_rule_enabled(old_id, True) == "pending_conflict"
+    conflicts = get_pending_rule_conflicts()
+    assert len(conflicts) == 1
+    assert cast(dict[str, object], conflicts[0]["new_rule"])["id"] == old_id
+    assert cast(list[dict[str, object]], conflicts[0]["old_rules"])[0]["id"] == new_id
+    resolve_rule_conflict(old_id, "use_new")
+    statuses = {
+        item["preferred_value"]: item["status"]
+        for item in cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
+    }
+    assert statuses == {"TypeScript": "active", "Type Script": "superseded"}
+
+
+def test_enabling_disabled_rule_with_reversal_requires_conflict_resolution():
+    old_id = create_learned_rule(
+        preferred_value="Old",
+        avoid_values=["New"],
+        keywords=["Old"],
+        status="disabled",
+    )
+    create_learned_rule(
+        preferred_value="New",
+        avoid_values=["Old"],
+        keywords=["New"],
+        status="active",
+    )
+    assert set_learned_rule_enabled(old_id, True) == "pending_conflict"
+    pending = cast(dict[str, object], get_pending_rule_conflicts()[0]["new_rule"])
+    assert pending["id"] == old_id
+
+
+def test_editing_superseded_rule_keeps_it_off():
+    _reflect_rule("original", _proposal(), 10)
+    _reflect_rule(
+        "reversal", RuleProposal("Type Script", ("TypeScript",), ("TypeScript",)), 20
+    )
+    pending = cast(dict[str, object], get_pending_rule_conflicts()[0]["new_rule"])
+    new_id = int(cast(int, pending["id"]))
+    resolve_rule_conflict(new_id, "use_new")
+    old = next(
+        item
+        for item in cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
+        if item["preferred_value"] == "TypeScript"
+    )
+    update_learned_rule(
+        rule_id=int(cast(int, old["id"])),
+        preferred_value="TypeScript",
+        avoid_values=["Type Script"],
+        keywords=["edited trigger"],
+        status="superseded",
+    )
+    updated = next(
+        item
+        for item in cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
+        if item["preferred_value"] == "TypeScript"
+    )
+    assert updated["status"] == "superseded"
+    assert updated["keywords"] == ["edited trigger"]
+    with pytest.raises(ValueError, match="status changed"):
+        update_learned_rule(
+            rule_id=new_id,
+            preferred_value="Type Script",
+            avoid_values=["TypeScript"],
+            keywords=["TypeScript"],
+            status="superseded",
+        )
+
+
+def _conflict_edit(rule: dict[str, object], **changes: object) -> RuleConflictEdit:
+    return RuleConflictEdit(
+        id=int(cast(int, rule["id"])),
+        updated_at=float(cast(float, changes.get("updated_at", rule["updated_at"]))),
+        preferred_value=cast(
+            str, changes.get("preferred_value", rule["preferred_value"])
+        ),
+        avoid_values=tuple(
+            cast(list[str], changes.get("avoid_values", rule["avoid_values"]))
+        ),
+        keywords=tuple(cast(list[str], changes.get("keywords", rule["keywords"]))),
+    )
+
+
+def test_conflict_edits_save_both_sides_and_preserve_evidence():
+    _reflect_rule("original", _proposal(), 10)
+    _reflect_rule(
+        "reversal", RuleProposal("Type Script", ("TypeScript",), ("TypeScript",)), 20
+    )
+    conflict = get_pending_rule_conflicts()[0]
+    new = cast(dict[str, object], conflict["new_rule"])
+    old = cast(list[dict[str, object]], conflict["old_rules"])[0]
+    new_id = int(cast(int, new["id"]))
+    old_id = int(cast(int, old["id"]))
+    save_rule_conflict_edits(
+        new_id,
+        _conflict_edit(
+            new,
+            preferred_value="Type Script edited",
+            avoid_values=["Type Script typo"],
+            keywords=["Type Script typo"],
+        ),
+        [
+            _conflict_edit(
+                old,
+                preferred_value="TypeScript edited",
+                avoid_values=["TypeScript typo"],
+                keywords=["TypeScript typo"],
+            )
+        ],
+    )
+    assert get_pending_rule_conflicts() == []
+    with state_db.connection() as database:
+        rows = database.execute(
+            "SELECT id, status, evidence_count, manual_override, user_reviewed "
+            "FROM learned_rules ORDER BY id"
+        ).fetchall()
+        assert {int(row["id"]) for row in rows} == {old_id, new_id}
+        assert all(
+            row["status"] == "active"
+            and row["evidence_count"] == 1
+            and row["manual_override"] == 1
+            and row["user_reviewed"] == 1
+            for row in rows
+        )
+    assert "TypeScript edited" in [
+        rule.preferred_value for rule in search_rules("TypeScript typo")
+    ]
+    assert "Type Script edited" in [
+        rule.preferred_value for rule in search_rules("Type Script typo")
+    ]
+
+
+def test_conflict_edits_reject_unresolved_and_stale_changes_atomically():
+    _reflect_rule("original", _proposal(), 10)
+    _reflect_rule(
+        "reversal", RuleProposal("Type Script", ("TypeScript",), ("TypeScript",)), 20
+    )
+    conflict = get_pending_rule_conflicts()[0]
+    new = cast(dict[str, object], conflict["new_rule"])
+    old = cast(list[dict[str, object]], conflict["old_rules"])[0]
+    new_id = int(cast(int, new["id"]))
+    with pytest.raises(ValueError, match="still conflict"):
+        save_rule_conflict_edits(
+            new_id,
+            _conflict_edit(new, keywords=["new trigger"]),
+            [_conflict_edit(old, keywords=["old trigger"])],
+        )
+    assert len(get_pending_rule_conflicts()) == 1
+    with pytest.raises(ValueError, match="reload"):
+        save_rule_conflict_edits(
+            new_id,
+            _conflict_edit(new, updated_at=0),
+            [_conflict_edit(old)],
+        )
+    assert get_pending_rule_conflicts()[0] == conflict
+
+
+def test_conflict_edit_leaves_unchanged_old_rule_learning_enabled():
+    _reflect_rule("original", _proposal(), 10)
+    _reflect_rule(
+        "reversal", RuleProposal("Type Script", ("TypeScript",), ("TypeScript",)), 20
+    )
+    conflict = get_pending_rule_conflicts()[0]
+    new = cast(dict[str, object], conflict["new_rule"])
+    old = cast(list[dict[str, object]], conflict["old_rules"])[0]
+    save_rule_conflict_edits(
+        int(cast(int, new["id"])),
+        _conflict_edit(
+            new,
+            preferred_value="Type Script revised",
+            avoid_values=["TypeScript typo"],
+        ),
+        [_conflict_edit(old)],
+    )
+    with state_db.connection() as database:
+        row = database.execute(
+            "SELECT manual_override, updated_at FROM learned_rules WHERE id = ?",
+            (int(cast(int, old["id"])),),
+        ).fetchone()
+    assert row is not None
+    assert row["manual_override"] == 0
+    assert row["updated_at"] == old["updated_at"]
+
+
+def test_conflict_edits_include_every_opposing_rule():
+    create_learned_rule(
+        preferred_value="Alpha",
+        avoid_values=["Beta"],
+        keywords=["Alpha"],
+        status="active",
+    )
+    create_learned_rule(
+        preferred_value="Gamma",
+        avoid_values=["Beta"],
+        keywords=["Gamma"],
+        status="active",
+    )
+    pending_id = create_learned_rule(
+        preferred_value="Beta",
+        avoid_values=["Alpha"],
+        keywords=["Beta"],
+        status="active",
+    )
+    conflict = get_pending_rule_conflicts()[0]
+    new = cast(dict[str, object], conflict["new_rule"])
+    old = cast(list[dict[str, object]], conflict["old_rules"])
+    assert len(old) == 2
+    with pytest.raises(ValueError, match="reload"):
+        save_rule_conflict_edits(
+            pending_id,
+            _conflict_edit(new, avoid_values=["Beta typo"]),
+            [_conflict_edit(old[0], avoid_values=["Alpha typo"])],
+        )
+    save_rule_conflict_edits(
+        pending_id,
+        _conflict_edit(new, avoid_values=["Beta typo"]),
+        [
+            _conflict_edit(rule, avoid_values=[f"{rule['preferred_value']} typo"])
+            for rule in old
+        ],
+    )
+    assert get_pending_rule_conflicts() == []
+    assert (
+        len(cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])) == 3
+    )
+
+
+def test_pending_conflict_activates_when_old_evidence_is_retracted():
+    _reflect_rule("original", _proposal(), 10)
+    opposite = RuleProposal("Type Script", ("TypeScript",), ("TypeScript",))
+    _reflect_rule("reversal", opposite, 20)
+    assert get_pending_rule_conflicts()
+    assert record_correction(
+        session_id="original",
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="Type Script",
+        observed_at=30,
+    )
+    assert get_pending_rule_conflicts() == []
+    assert [item.preferred_value for item in search_rules("TypeScript")] == [
+        "Type Script"
+    ]
+
+
+def test_rule_requires_valid_trigger_even_when_avoidance_is_empty():
+    assert record_correction(
+        session_id="no-trigger",
+        asr_text="旧词",
+        committed_text="旧词",
+        corrected_text="新词",
+        observed_at=10,
+    )
+    event = lease_due_corrections(now=11, settle_seconds=0)[0]
+    result = apply_reflection_outcomes(
+        [event],
+        [
+            ReflectionOutcome(
+                event.id,
+                event.event_revision,
+                "rule",
+                RuleProposal("新词", (), ("!",)),
+            )
+        ],
+        now=12,
+    )
+    assert result == (1, 0, 0)
+    assert get_learned_rules_snapshot()["total"] == 0
 
 
 def test_changed_event_revision_cannot_acknowledge_or_store_stale_result():
@@ -861,16 +1149,13 @@ def test_changed_event_revision_cannot_acknowledge_or_store_stale_result():
     outcome = ReflectionOutcome(
         events[0].id,
         events[0].event_revision,
-        "preference",
+        "rule",
         _proposal(),
     )
 
     assert apply_reflection_outcomes(events, [outcome], now=22) == (0, 1, 0)
     with state_db.connection() as database:
-        assert (
-            database.execute("SELECT COUNT(*) FROM learned_preferences").fetchone()[0]
-            == 0
-        )
+        assert database.execute("SELECT COUNT(*) FROM learned_rules").fetchone()[0] == 0
         row = database.execute(
             "SELECT event_revision, processed_revision FROM correction_events"
         ).fetchone()
@@ -981,7 +1266,7 @@ def test_empty_and_unrelated_tracked_text_do_not_enter_reflection_queue():
     assert [tuple(row) for row in rows] == [("focus-moved", 1, 1)]
 
 
-def test_preference_crud_and_full_personalization_clear():
+def test_rule_crud_and_full_personalization_clear():
     record_correction(
         session_id="session-crud",
         asr_text="Type Script",
@@ -996,34 +1281,33 @@ def test_preference_crud_and_full_personalization_clear():
             ReflectionOutcome(
                 event.id,
                 event.event_revision,
-                "preference",
+                "rule",
                 _proposal(),
             )
         ],
         now=3,
     )
-    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
-    preference_id = int(cast(int, items[0]["id"]))
+    items = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
+    rule_id = int(cast(int, items[0]["id"]))
 
-    update_learned_preference(
-        preference_id=preference_id,
-        kind="terminology",
+    update_learned_rule(
+        rule_id=rule_id,
         preferred_value="TypeScript SDK",
         avoid_values=("Type Script SDK",),
         keywords=("Type Script SDK",),
-        status="candidate",
+        status="disabled",
     )
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
     assert item["preferred_value"] == "TypeScript SDK"
-    assert item["status"] == "candidate"
+    assert item["status"] == "disabled"
     assert item["keywords"] == ["Type Script SDK"]
 
-    assert delete_learned_preference(preference_id)
-    assert not delete_learned_preference(preference_id)
-    assert get_learned_preferences_snapshot()["total"] == 0
+    assert delete_learned_rule(rule_id)
+    assert not delete_learned_rule(rule_id)
+    assert get_learned_rules_snapshot()["total"] == 0
 
     counts = clear_personalization_data()
-    assert counts == {"corrections": 1, "preferences": 0, "reflection_runs": 0}
+    assert counts == {"corrections": 1, "rules": 0, "reflection_runs": 0}
     corrections = cast(
         dict[str, int], get_reflection_store_snapshot(now=10)["corrections"]
     )
@@ -1031,33 +1315,31 @@ def test_preference_crud_and_full_personalization_clear():
 
 
 def test_manual_edit_remains_authoritative_after_later_reflection():
-    _reflect_preference("session-before-edit", _proposal(), 10)
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
-    preference_id = int(cast(int, item["id"]))
-    update_learned_preference(
-        preference_id=preference_id,
-        kind="terminology",
+    _reflect_rule("session-before-edit", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
+    rule_id = int(cast(int, item["id"]))
+    update_learned_rule(
+        rule_id=rule_id,
         preferred_value="TypeScript",
         avoid_values=("TS",),
         keywords=("manual context",),
-        status="candidate",
+        status="disabled",
     )
 
-    _reflect_preference("session-after-edit", _proposal(), 20)
+    _reflect_rule("session-after-edit", _proposal(), 20)
 
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
-    assert item["status"] == "candidate"
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
+    assert item["status"] == "disabled"
     assert item["avoid_values"] == ["TS"]
     assert item["keywords"] == ["manual context"]
     assert item["evidence_count"] == 1
 
 
 def test_reverting_evidence_preserves_manually_edited_rule():
-    _reflect_preference("session-manual", _proposal(), 10)
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
-    update_learned_preference(
-        preference_id=int(cast(int, item["id"])),
-        kind="terminology",
+    _reflect_rule("session-manual", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
+    update_learned_rule(
+        rule_id=int(cast(int, item["id"])),
         preferred_value="TypeScript",
         avoid_values=("TS",),
         keywords=("manual context",),
@@ -1072,84 +1354,80 @@ def test_reverting_evidence_preserves_manually_edited_rule():
         observed_at=20,
     )
 
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
     assert item["status"] == "active"
     assert item["avoid_values"] == ["TS"]
     assert item["evidence_count"] == 0
 
 
 def test_manual_active_rule_wins_over_conflicting_automatic_reflection():
-    _reflect_preference("session-original", _proposal(), 10)
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
-    update_learned_preference(
-        preference_id=int(cast(int, item["id"])),
-        kind="terminology",
+    _reflect_rule("session-original", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
+    update_learned_rule(
+        rule_id=int(cast(int, item["id"])),
         preferred_value="TypeScript",
         avoid_values=("Type Script",),
         keywords=("Type Script",),
         status="active",
     )
-    opposite = PreferenceProposal(
-        kind="terminology",
+    opposite = RuleProposal(
         preferred_value="Type Script",
         avoid_values=("TypeScript",),
         keywords=("TypeScript",),
     )
 
-    _reflect_preference("session-opposite-1", opposite, 20)
-    _reflect_preference("session-opposite-2", opposite, 30)
+    _reflect_rule("session-opposite-1", opposite, 20)
+    _reflect_rule("session-opposite-2", opposite, 30)
 
     with state_db.connection() as database:
         statuses = {
             str(row["preferred_value"]): str(row["status"])
             for row in database.execute(
-                "SELECT preferred_value, status FROM learned_preferences"
+                "SELECT preferred_value, status FROM learned_rules"
             )
         }
-    assert statuses == {"TypeScript": "active", "Type Script": "candidate"}
+    assert statuses == {"TypeScript": "active", "Type Script": "pending_conflict"}
 
 
 def test_manual_rename_suppresses_old_rule_from_future_reflection():
-    _reflect_preference("session-before-rename", _proposal(), 10)
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
-    update_learned_preference(
-        preference_id=int(cast(int, item["id"])),
-        kind="terminology",
+    _reflect_rule("session-before-rename", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
+    update_learned_rule(
+        rule_id=int(cast(int, item["id"])),
         preferred_value="TypeScript SDK",
         avoid_values=("Type Script SDK",),
         keywords=("Type Script SDK",),
         status="active",
     )
 
-    _reflect_preference("session-after-rename", _proposal(), 20)
+    _reflect_rule("session-after-rename", _proposal(), 20)
 
-    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    items = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
     assert len(items) == 1
     assert items[0]["preferred_value"] == "TypeScript SDK"
     assert items[0]["status"] == "active"
 
 
 def test_manual_delete_suppresses_relearning_until_explicitly_recreated():
-    _reflect_preference("session-before-delete", _proposal(), 10)
-    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
-    assert delete_learned_preference(int(cast(int, item["id"])))
+    _reflect_rule("session-before-delete", _proposal(), 10)
+    item = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])[0]
+    assert delete_learned_rule(int(cast(int, item["id"])))
 
-    _reflect_preference("session-after-delete", _proposal(), 20)
-    assert get_learned_preferences_snapshot()["total"] == 0
+    _reflect_rule("session-after-delete", _proposal(), 20)
+    assert get_learned_rules_snapshot()["total"] == 0
 
-    preference_id = create_learned_preference(
-        kind="terminology",
+    rule_id = create_learned_rule(
         preferred_value="TypeScript",
         avoid_values=("Type Script",),
         keywords=("Type Script",),
         status="active",
     )
-    _reflect_preference("session-after-recreate", _proposal(), 30)
-    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    _reflect_rule("session-after-recreate", _proposal(), 30)
+    items = cast(list[dict[str, object]], get_learned_rules_snapshot()["items"])
     assert len(items) == 1
-    assert items[0]["id"] == preference_id
+    assert items[0]["id"] == rule_id
     assert items[0]["evidence_count"] == 0
 
     clear_personalization_data()
-    _reflect_preference("session-after-clear", _proposal(), 40)
-    assert get_learned_preferences_snapshot()["total"] == 1
+    _reflect_rule("session-after-clear", _proposal(), 40)
+    assert get_learned_rules_snapshot()["total"] == 1

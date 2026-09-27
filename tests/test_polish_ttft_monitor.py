@@ -161,7 +161,7 @@ def test_live_warning_fires_before_first_text(monkeypatch) -> None:
     monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(ttft_monitor, "_active_monitor", None)
     monkeypatch.setattr(
-        "src.personalization.retrieval.retrieve_preference_message",
+        "src.personalization.retrieval.retrieve_rule_message",
         no_preferences,
     )
     monkeypatch.setattr(

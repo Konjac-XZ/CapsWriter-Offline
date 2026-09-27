@@ -265,20 +265,20 @@ def test_log_level_commands_return_confirmed_runtime_value(monkeypatch):
     }
 
 
-def test_get_learned_preferences_is_loaded_on_demand(monkeypatch):
+def test_get_learned_rules_is_loaded_on_demand(monkeypatch):
     expected = {
         "total": 1,
         "items": [{"preferred_value": "TypeScript", "status": "active"}],
     }
     monkeypatch.setattr(
         service,
-        "get_learned_preferences_snapshot",
+        "get_learned_rules_snapshot",
         lambda **kwargs: expected | kwargs,
     )
 
     result = asyncio.run(
         service._dispatch_command(
-            "get_learned_preferences",
+            "get_learned_rules",
             {
                 "limit": 30,
                 "offset": 60,
@@ -318,37 +318,34 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
     calls = []
     monkeypatch.setattr(
         service,
-        "create_learned_preference",
+        "create_learned_rule",
         lambda **kwargs: calls.append(("create", kwargs)) or 9,
     )
     monkeypatch.setattr(
         service,
-        "update_learned_preference",
+        "update_learned_rule",
         lambda **kwargs: calls.append(("update", kwargs)),
     )
     monkeypatch.setattr(
         service,
-        "delete_learned_preference",
-        lambda preference_id: calls.append(("delete", preference_id)) or True,
+        "delete_learned_rule",
+        lambda rule_id: calls.append(("delete", rule_id)) or True,
     )
     monkeypatch.setattr(
         service,
-        "set_learned_preference_reviewed",
-        lambda preference_id, reviewed: calls.append(
-            ("review", preference_id, reviewed)
-        ),
+        "set_learned_rule_reviewed",
+        lambda rule_id, reviewed: calls.append(("review", rule_id, reviewed)),
     )
     monkeypatch.setattr(
         service,
         "clear_personalization_data",
-        lambda: {"corrections": 3, "preferences": 2, "reflection_runs": 1},
+        lambda: {"corrections": 3, "rules": 2, "reflection_runs": 1},
     )
 
     created = asyncio.run(
         service._dispatch_command(
-            "create_learned_preference",
+            "create_learned_rule",
             {
-                "kind": "terminology",
                 "preferred_value": "CapsWriter",
                 "avoid_values": ["Caps Writer"],
                 "keywords": ["Caps Writer"],
@@ -358,10 +355,9 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
     )
     updated = asyncio.run(
         service._dispatch_command(
-            "update_learned_preference",
+            "update_learned_rule",
             {
-                "preference_id": 7,
-                "kind": "terminology",
+                "rule_id": 7,
                 "preferred_value": "TypeScript",
                 "avoid_values": ["Type Script"],
                 "keywords": ["Type Script"],
@@ -370,12 +366,12 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
         )
     )
     deleted = asyncio.run(
-        service._dispatch_command("delete_learned_preference", {"preference_id": 7})
+        service._dispatch_command("delete_learned_rule", {"rule_id": 7})
     )
     reviewed = asyncio.run(
         service._dispatch_command(
-            "set_learned_preference_reviewed",
-            {"preference_id": 7, "reviewed": True},
+            "set_learned_rule_reviewed",
+            {"rule_id": 7, "reviewed": True},
         )
     )
     cleared = asyncio.run(service._dispatch_command("clear_personalization", {}))
@@ -390,13 +386,96 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
     assert calls[2] == ("delete", 7)
     assert reviewed == {"updated": 7, "user_reviewed": True}
     assert calls[3] == ("review", 7, True)
-    assert cleared == {"corrections": 3, "preferences": 2, "reflection_runs": 1}
+    assert cleared == {"corrections": 3, "rules": 2, "reflection_runs": 1}
 
     with pytest.raises(ValueError, match="boolean"):
         asyncio.run(
             service._dispatch_command(
-                "set_learned_preference_reviewed",
-                {"preference_id": 7, "reviewed": "true"},
+                "set_learned_rule_reviewed",
+                {"rule_id": 7, "reviewed": "true"},
+            )
+        )
+
+
+def test_rule_conflict_commands_are_dispatched(monkeypatch):
+    calls: list[tuple[int, str]] = []
+    saved: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        service,
+        "get_pending_rule_conflicts",
+        lambda: [{"new_rule": {"id": 4}, "old_rules": [{"id": 2}]}],
+    )
+    monkeypatch.setattr(
+        service,
+        "resolve_rule_conflict",
+        lambda rule_id, action: calls.append((rule_id, action)),
+    )
+    monkeypatch.setattr(
+        service,
+        "save_rule_conflict_edits",
+        lambda *args: saved.append(args),
+    )
+    result = asyncio.run(service._dispatch_command("get_rule_conflicts", {}))
+    resolved = asyncio.run(
+        service._dispatch_command(
+            "resolve_rule_conflict", {"rule_id": 4, "action": "use_new"}
+        )
+    )
+    assert result == {"items": [{"new_rule": {"id": 4}, "old_rules": [{"id": 2}]}]}
+    assert resolved == {"resolved": 4}
+    assert calls == [(4, "use_new")]
+    edit = {
+        "id": 4,
+        "updated_at": 123.5,
+        "preferred_value": "new",
+        "avoid_values": ["old"],
+        "keywords": ["trigger"],
+    }
+    result = asyncio.run(
+        service._dispatch_command(
+            "save_rule_conflict_edits",
+            {"rule_id": 4, "new_rule": edit, "old_rules": [{**edit, "id": 2}]},
+        )
+    )
+    assert result == {"saved": 4}
+    assert saved[0][0] == 4
+    assert saved[0][1] == service.RuleConflictEdit(
+        4, 123.5, "new", ("old",), ("trigger",)
+    )
+    assert saved[0][2] == [
+        service.RuleConflictEdit(2, 123.5, "new", ("old",), ("trigger",))
+    ]
+    with pytest.raises(ValueError, match="invalid conflict rule fields"):
+        asyncio.run(
+            service._dispatch_command(
+                "save_rule_conflict_edits",
+                {
+                    "rule_id": 4,
+                    "new_rule": {**edit, "keywords": "trigger"},
+                    "old_rules": [],
+                },
+            )
+        )
+
+
+def test_rule_enabled_command_returns_conflict_status(monkeypatch):
+    calls: list[tuple[int, bool]] = []
+    monkeypatch.setattr(
+        service,
+        "set_learned_rule_enabled",
+        lambda rule_id, enabled: calls.append((rule_id, enabled)) or "pending_conflict",
+    )
+    result = asyncio.run(
+        service._dispatch_command(
+            "set_learned_rule_enabled", {"rule_id": 7, "enabled": True}
+        )
+    )
+    assert result == {"updated": 7, "status": "pending_conflict"}
+    assert calls == [(7, True)]
+    with pytest.raises(ValueError, match="invalid rule enabled request"):
+        asyncio.run(
+            service._dispatch_command(
+                "set_learned_rule_enabled", {"rule_id": 7, "enabled": "true"}
             )
         )
 
