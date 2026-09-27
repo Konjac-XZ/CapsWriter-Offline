@@ -484,6 +484,10 @@ async def _process_reflection_event(
     response_hash: str | None = None
     termination_reason: str | None = None
     try:
+        qwen_flash = model.rsplit("/", 1)[-1].casefold() in {
+            "qwen3.6-flash",
+            "qwen3.8-flash",
+        }
         request = PolishCompletionRequest(
             model=context.model,
             messages=_build_reflection_messages(events, settings.max_input_chars),
@@ -491,8 +495,9 @@ async def _process_reflection_event(
             response_format=(
                 {"type": "json_object"} if settings.response_format_enabled else None
             ),
-            reasoning_effort=settings.reasoning_effort,
-            thinking=settings.thinking,
+            reasoning_effort=None if qwen_flash else settings.reasoning_effort,
+            thinking=None if qwen_flash else settings.thinking,
+            extra_body={"enable_thinking": True} if qwen_flash else None,
         )
         result = await provider.complete(request)
         response_status_code = result.status_code
@@ -509,19 +514,28 @@ async def _process_reflection_event(
                 events,
                 outcomes,
             )
-            proposal = outcomes[0].proposal
-            if stored_preferences > 0 and proposal is not None:
-                log_event(
-                    _LOGGER,
-                    "INFO",
-                    "personalization.reflection.preference_learned",
-                    f"个性化反思学习到新偏好：{proposal.preferred_value}",
-                    correction_event_id=event.id,
-                    preference_kind=proposal.kind,
-                    preferred_value=proposal.preferred_value,
-                    avoid_value_count=len(proposal.avoid_values),
-                    keyword_count=len(proposal.keywords),
-                )
+            if stored_preferences > 0:
+                if len(outcomes) == 1 and (proposal := outcomes[0].proposal):
+                    log_event(
+                        _LOGGER,
+                        "INFO",
+                        "personalization.reflection.preference_learned",
+                        f"个性化反思学习到新偏好：{proposal.preferred_value}",
+                        correction_event_id=event.id,
+                        preference_kind=proposal.kind,
+                        preferred_value=proposal.preferred_value,
+                        avoid_value_count=len(proposal.avoid_values),
+                        keyword_count=len(proposal.keywords),
+                    )
+                else:
+                    log_event(
+                        _LOGGER,
+                        "INFO",
+                        "personalization.reflection.preferences_learned",
+                        f"个性化反思学习到 {stored_preferences} 条偏好",
+                        correction_event_id=event.id,
+                        stored_preference_count=stored_preferences,
+                    )
             await asyncio.to_thread(
                 record_reflection_run,
                 started_at=started_at,
@@ -666,7 +680,7 @@ def _build_reflection_messages(
         "你是一个 LLM 驱动的语音输入法的个性化偏好分析器。你的任务是分析用户在系统自动"
         "润色之后进行的人工修改，判断这些修改是否体现了可以在未来复用的个性化偏好。\n\n"
         "你不是文本润色器，也不是内容总结器。你只负责判断用户的修改属于哪一类，并在证据"
-        "充分时抽取一个安全、明确、可复用的 preference。\n\n"
+        "充分时抽取安全、明确、可复用的 preference。一次修改可以体现多条独立偏好。\n\n"
         "每个事件包含：\n"
         "- asr_text：润色前的原始 ASR 识别结果\n"
         "- committed_text：系统实际提交到文本框中的润色结果\n"
@@ -689,8 +703,9 @@ def _build_reflection_messages(
         "直接差异只用于定位编辑位置，不代表最终偏好规则必须等于最小字符差异。"
         "最终 preference 必须能够脱离完整原句，作为安全、明确、可复用的规则独立成立。\n\n"
         "# 分类\n\n"
-        "对于每个事件，必须且只能返回以下四种 classification 之一：preference、"
-        "content_revision、discard、ambiguous。\n\n"
+        "对于每个事件，选择以下四种 classification 之一：preference、"
+        "content_revision、discard、ambiguous。同一事件若有多条独立 preference，"
+        "可返回多项 preference 结果。\n\n"
         "## preference\n\n"
         "只有当用户的局部修改明确体现了可以在未来复用的偏好时，才能返回 preference。\n\n"
         "允许学习的偏好类型包括：terminology、spelling、casing、formatting、style、avoidance。\n\n"
@@ -790,7 +805,10 @@ def _build_reflection_messages(
         " previous_failure 当作用户偏好证据。\n\n"
         "# 输出格式\n\n"
         "只返回一个 JSON 对象，不要使用 Markdown，也不要输出 JSON 之外的解释文字。\n\n"
-        "顶层对象必须包含 results 数组，并且对每个输入事件恰好返回一项。\n\n"
+        "顶层对象必须包含 results 数组。每个输入事件至少返回一项；若有多条独立偏好，"
+        "为同一事件返回多项 preference 结果，每项只包含一条偏好。"
+        "没有偏好时只返回一项 content_revision、discard 或 ambiguous 结果。"
+        "同一事件不得混用不同 classification。\n\n"
         "每项格式："
         '{"event_id":整数,"event_revision":整数,'
         '"classification":"preference|content_revision|discard|ambiguous",'
@@ -881,16 +899,15 @@ def parse_reflection_response(
         raise ValueError("reflection response must contain a results array")
     expected = {(event.id, event.event_revision) for event in events}
     outcomes: list[ReflectionOutcome] = []
-    seen: set[tuple[int, int]] = set()
+    classifications: dict[tuple[int, int], str] = {}
     for raw in raw_results:
         if not isinstance(raw, Mapping):
             raise ValueError("reflection result must be an object")
         event_id = _required_int(raw.get("event_id"), "event_id")
         event_revision = _required_int(raw.get("event_revision"), "event_revision")
         key = (event_id, event_revision)
-        if key not in expected or key in seen:
+        if key not in expected:
             raise ValueError("reflection result references an unexpected event")
-        seen.add(key)
         classification = str(raw.get("classification", "")).strip().lower()
         if classification not in _CLASSIFICATIONS:
             raise ValueError("unsupported reflection classification")
@@ -902,6 +919,14 @@ def parse_reflection_response(
         ):
             classification = "discard"
             raw_preference = None
+        previous = classifications.get(key)
+        if previous is not None and (
+            previous != "preference" or classification != previous
+        ):
+            raise ValueError(
+                "reflection event has conflicting or duplicate classifications"
+            )
+        classifications[key] = classification
         proposal = (
             _parse_preference(raw_preference)
             if classification == "preference"
@@ -917,7 +942,7 @@ def parse_reflection_response(
                 proposal=proposal,
             )
         )
-    if seen != expected:
+    if classifications.keys() != expected:
         raise ValueError("reflection response omitted events")
     return outcomes
 

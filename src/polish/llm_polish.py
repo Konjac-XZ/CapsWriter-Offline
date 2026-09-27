@@ -47,7 +47,16 @@ from src.polish.providers import (
     get_polish_provider,
     provider_name_from_model,
 )
-from src.polish.providers.base import PolishCompletionRequest, PolishStreamCallback
+from src.polish.providers.base import (
+    PolishCompletionRequest,
+    PolishStreamCallback,
+    invoke_callback,
+)
+from src.polish.ttft_monitor import (
+    PolishTtftKey,
+    TtftMonitorSettings,
+    get_ttft_monitor,
+)
 
 
 _LOGGER = logging.getLogger("capswriter.polish.llm")
@@ -1548,6 +1557,8 @@ def _foreground_reasoning_options(
     model: str,
 ) -> tuple[str | None, dict[str, object] | None]:
     model_name = model.rsplit("/", 1)[-1].casefold()
+    if model_name in {"qwen3.6-flash", "qwen3.8-flash"}:
+        return None, {"enable_thinking": False}
     if model_name in {
         "mimo-v2.5",
         "mimo-v2.5-pro",
@@ -1570,6 +1581,7 @@ def _foreground_reasoning_options(
 async def polish_text(
     text: str,
     *,
+    task_id: str | None = None,
     on_delta: PolishStreamCallback | None = None,
     on_text: PolishStreamCallback | None = None,
     on_request_context: Callable[[PolishRequestContext], None] | None = None,
@@ -1779,10 +1791,64 @@ async def polish_text(
         extra_body=extra_body,
     )
 
+    monitor_settings = TtftMonitorSettings.from_config(_cfg())
+    ttft_monitor = (
+        get_ttft_monitor(monitor_settings) if monitor_settings.enabled else None
+    )
+    ttft_key = PolishTtftKey(
+        provider=context.provider_name,
+        model=context.model,
+        endpoint=(context.base_url or "").rstrip("/"),
+    )
+    request_started_at: float | None = None
+    first_text_at: float | None = None
+    hard_warning_sent = False
+    hard_warning_timer: asyncio.TimerHandle | None = None
+
+    def warn_hard_limit() -> None:
+        nonlocal hard_warning_sent
+        if (
+            ttft_monitor is None
+            or hard_warning_sent
+            or first_text_at is not None
+            or request_started_at is None
+        ):
+            return
+        hard_warning_sent = True
+        ttft_monitor.hard_limit_reached(
+            ttft_key,
+            elapsed_ms=(time.monotonic() - request_started_at) * 1000,
+            task_id=task_id,
+        )
+
+    async def monitored_on_text(revised_text: str) -> None:
+        nonlocal first_text_at
+        if (
+            ttft_monitor is not None
+            and first_text_at is None
+            and request_started_at is not None
+            and revised_text.strip()
+        ):
+            observed_at = time.monotonic()
+            if hard_warning_timer is not None:
+                hard_warning_timer.cancel()
+            ttft_ms = (observed_at - request_started_at) * 1000
+            if ttft_ms >= monitor_settings.hard_limit_ms:
+                warn_hard_limit()
+            first_text_at = observed_at
+            ttft_monitor.record(ttft_key, ttft_ms, task_id=task_id)
+        await invoke_callback(on_text, revised_text)
+
     try:
         _t_http = time.monotonic()
         if on_request_ready is not None:
             on_request_ready()
+        if ttft_monitor is not None:
+            request_started_at = time.monotonic()
+            hard_warning_timer = asyncio.get_running_loop().call_later(
+                monitor_settings.hard_limit_ms / 1000,
+                warn_hard_limit,
+            )
         provider = await get_polish_provider(
             PolishProviderConfig(
                 name=context.provider_name,
@@ -1796,7 +1862,7 @@ async def polish_text(
             result = await provider.complete(
                 request,
                 on_delta=on_delta,
-                on_text=on_text,
+                on_text=monitored_on_text if ttft_monitor is not None else on_text,
             )
         finally:
             if not bool(context.provider_options.get("reuse_client", True)):
@@ -1863,3 +1929,6 @@ async def polish_text(
         return text
     except Exception:
         return text
+    finally:
+        if hard_warning_timer is not None:
+            hard_warning_timer.cancel()

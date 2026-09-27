@@ -72,6 +72,26 @@ IPC, and validation details.
    litellm:
      request_options: {}
    ```
+   Foreground polishing warns as soon as no useful streamed text has arrived
+   after 5 seconds. It also warns when at least 40% of the latest 12 TTFT
+   samples (at most 30 minutes old, with at least 8 samples) take 4 seconds or
+   longer. The warning clears at 20% or less. These defaults apply when the
+   following optional section is absent from `config/polish/polish.yaml`:
+   ```yaml
+   ttft_monitor:
+     enabled: true
+     hard_limit_ms: 5000
+     slow_threshold_ms: 4000
+     window_size: 12
+     window_seconds: 1800
+     min_samples: 8
+     warning_fraction: 0.4
+     recovery_fraction: 0.2
+   ```
+   Requests with no streamed text have no TTFT sample, including non-streaming
+   fallbacks; they can still trigger the live 5-second warning. Diagnostic logs
+   retain every breach, while GUI warnings for repeated breaches of the same
+   model and endpoint are limited to once per 10 minutes.
    When these workload-specific overrides are absent, LiteLLM reads the standard environment variables and default endpoint for the model's provider. To use OpenRouter, set `OPENROUTER_API_KEY` and prefix the complete OpenRouter model slug with `openrouter/`:
    ```env
    OPENROUTER_API_KEY=your_openrouter_key_here
@@ -86,7 +106,7 @@ IPC, and validation details.
          require_parameters: true
          data_collection: deny
    ```
-   `litellm.request_options` is forwarded to LiteLLM except for application-owned fields such as model, messages, stream, credentials, endpoint, and timeout. The provider layer streams by default and falls back to one non-streaming request when streaming is unavailable. Foreground polishing disables reasoning when the selected model exposes that capability; MiMo uses its native `thinking.type: disabled` request field. Polishing still runs before regex replacement and whitespace reformatting in the live microphone pipeline.
+   `litellm.request_options` is forwarded to LiteLLM except for application-owned fields such as model, messages, stream, credentials, endpoint, and timeout. The provider layer streams by default and falls back to one non-streaming request when streaming is unavailable. Polishing runs in the foreground, so it disables thinking to minimize latency. Reflection runs in the background, so it should use the strongest thinking mode the selected model supports to improve the accuracy of learned preferences. Polishing still runs before regex replacement and whitespace reformatting in the live microphone pipeline.
    Correction-based personalization is opt-in. When the following section is
    present, trusted TSF post-commit edits are retained in the local SQLite state
    database, summarized with the configured polish LLM while the client is idle,

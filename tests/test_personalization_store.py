@@ -127,6 +127,32 @@ def test_learned_preferences_snapshot_returns_displayable_details():
     assert "private raw text" not in repr(snapshot)
 
 
+def test_reflection_stores_multiple_preferences_from_one_correction():
+    assert record_correction(
+        session_id="session-multiple",
+        asr_text="Type Script",
+        committed_text="Type Script",
+        corrected_text="TypeScript",
+        observed_at=10,
+    )
+    event = lease_due_corrections(now=20, settle_seconds=0)[0]
+    outcomes = [
+        ReflectionOutcome(event.id, event.event_revision, "preference", proposal)
+        for proposal in (
+            _proposal(),
+            PreferenceProposal("style", "简短表达", (), ("技术文档",)),
+        )
+    ]
+
+    assert apply_reflection_outcomes([event], outcomes, now=25) == (1, 0, 2)
+    items = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])
+    assert {item["preferred_value"] for item in items} == {
+        "TypeScript",
+        "简短表达",
+    }
+    assert all(item["evidence_count"] == 1 for item in items)
+
+
 def test_learned_preferences_snapshot_pages_filters_and_sorts():
     ids = [
         create_learned_preference(
@@ -246,6 +272,66 @@ def test_review_status_filters_and_preserves_matching_and_edits():
         set_learned_preference_reviewed(999999, True)
     with pytest.raises(ValueError, match="boolean"):
         set_learned_preference_reviewed(manual_id, cast(bool, 1))
+
+
+@pytest.mark.parametrize(
+    ("initial", "incoming"),
+    [
+        (
+            _proposal(),
+            PreferenceProposal(
+                "terminology", "TypeScript", ("Type Script", "Type Scripted"), ()
+            ),
+        ),
+        (
+            PreferenceProposal("style", "简短表达", (), ("技术文档",)),
+            PreferenceProposal("style", "简短表达", (), ("技术文档", "开发文档")),
+        ),
+    ],
+)
+def test_reflection_new_terms_reset_reviewed_flag(initial, incoming):
+    _reflect_preference("initial", initial, 10)
+    item = cast(list[dict[str, object]], get_learned_preferences_snapshot()["items"])[0]
+    preference_id = int(cast(int, item["id"]))
+    set_learned_preference_reviewed(preference_id, True)
+
+    _reflect_preference("repeat", incoming, 20)
+
+    updated = cast(
+        list[dict[str, object]], get_learned_preferences_snapshot()["items"]
+    )[0]
+    assert updated["user_reviewed"] is False
+
+
+@pytest.mark.parametrize(
+    ("avoid_values", "keywords"),
+    [
+        (("Caps Writer", "Caps  Writer app"), ("Caps Writer",)),
+        (("Caps Writer",), ("Caps Writer", "语音输入法")),
+    ],
+)
+def test_manual_new_terms_reset_reviewed_flag(avoid_values, keywords):
+    preference_id = create_learned_preference(
+        kind="terminology",
+        preferred_value="CapsWriter",
+        avoid_values=("Caps Writer",),
+        keywords=("Caps Writer",),
+        status="active",
+    )
+
+    update_learned_preference(
+        preference_id=preference_id,
+        kind="terminology",
+        preferred_value="CapsWriter",
+        avoid_values=avoid_values,
+        keywords=keywords,
+        status="active",
+    )
+
+    updated = cast(
+        list[dict[str, object]], get_learned_preferences_snapshot()["items"]
+    )[0]
+    assert updated["user_reviewed"] is False
 
 
 def test_reflection_merges_new_kind_into_original_preference():

@@ -205,7 +205,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
 
         async def on_polished_text(revised_text: str) -> None:
             nonlocal first_polished_revision, polish_first_text_at
-            if polish_first_text_at is None:
+            if polish_first_text_at is None and revised_text.strip():
                 polish_first_text_at = time.monotonic()
             revision_stream.submit(revised_text)
             if first_polished_revision:
@@ -231,6 +231,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         polish_task = asyncio.create_task(
             polish_text(
                 text,
+                task_id=event.task_id,
                 on_text=on_polished_text,
                 on_request_context=capture_polish_context,
                 on_symbol_retrieval_start=lambda: _emit_status_overlay(
@@ -363,7 +364,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         ),
         "polish_ttft_ms": _elapsed_ms(
             polish_request_started,
-            polish_first_text_at or polish_request_completed,
+            polish_first_text_at,
         ),
     }
 

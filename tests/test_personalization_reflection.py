@@ -88,6 +88,40 @@ def test_parse_reflection_response_requires_exact_event_coverage():
         parse_reflection_response(_response(999, event.event_revision), [event])
 
 
+def test_parse_reflection_response_accepts_multiple_preferences_for_one_event():
+    event = _event()
+    payload = json.loads(_response(event.id, event.event_revision))
+    second = json.loads(json.dumps(payload["results"][0]))
+    second["preference"]["preferred_value"] = "TS"
+    second["preference"]["avoid_values"] = ["T S"]
+    payload["results"].append(second)
+
+    outcomes = parse_reflection_response(json.dumps(payload), [event])
+
+    assert [
+        outcome.proposal.preferred_value for outcome in outcomes if outcome.proposal
+    ] == [
+        "TypeScript",
+        "TS",
+    ]
+
+
+def test_parse_reflection_response_rejects_mixed_results_for_one_event():
+    event = _event()
+    payload = json.loads(_response(event.id, event.event_revision))
+    payload["results"].append(
+        {
+            "event_id": event.id,
+            "event_revision": event.event_revision,
+            "classification": "discard",
+            "preference": None,
+        }
+    )
+
+    with pytest.raises(ValueError, match="conflicting or duplicate"):
+        parse_reflection_response(json.dumps(payload), [event])
+
+
 def test_parse_reflection_response_accepts_complete_singleton_object():
     event = _event()
     singleton = json.loads(_response(event.id, event.event_revision))["results"][0]
@@ -729,7 +763,17 @@ def test_cancelling_concurrent_batch_releases_every_event(monkeypatch):
     assert released_event_ids == {event.id for event in events}
 
 
-def test_process_batch_omits_response_format_when_disabled(monkeypatch):
+@pytest.mark.parametrize(
+    ("model", "expected_extra_body"),
+    [
+        ("openai/test-model", None),
+        ("openai/qwen3.6-flash", {"enable_thinking": True}),
+        ("openai/qwen3.8-flash", {"enable_thinking": True}),
+    ],
+)
+def test_process_batch_builds_reflection_request_by_model(
+    monkeypatch, model, expected_extra_body
+):
     record_correction(
         session_id="session-1",
         asr_text="Type Script",
@@ -755,7 +799,7 @@ def test_process_batch_omits_response_format_when_disabled(monkeypatch):
         provider_name="openai_compatible",
         api_key="test-key",
         base_url="https://example.test",
-        model="openai/test-model",
+        model=model,
         timeout_s=5.0,
         provider_options={"reuse_client": True},
     )
@@ -765,13 +809,20 @@ def test_process_batch_omits_response_format_when_disabled(monkeypatch):
     asyncio.run(
         _process_reflection_batch(
             events,
-            ReflectionSettings(settle_seconds=0, retry_base_seconds=1),
+            ReflectionSettings(
+                settle_seconds=0,
+                retry_base_seconds=1,
+                thinking={"type": "enabled"},
+            ),
         )
     )
 
     assert len(requests) == 1
     assert requests[0].response_format is None
-    assert requests[0].extra_body is None
+    assert requests[0].extra_body == expected_extra_body
+    assert requests[0].thinking == (
+        {"type": "enabled"} if expected_extra_body is None else None
+    )
 
 
 def test_process_batch_keeps_invalid_response_retryable(monkeypatch, caplog):

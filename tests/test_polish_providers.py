@@ -342,6 +342,46 @@ def test_gateway_foreground_reasoning_is_disabled() -> None:
         )
 
 
+@pytest.mark.parametrize("model", ["openai/qwen3.6-flash", "openai/qwen3.8-flash"])
+def test_qwen_flash_disables_thinking_with_native_option(model: str) -> None:
+    from src.polish.llm_polish import _foreground_reasoning_options
+
+    reasoning_effort, extra_body = _foreground_reasoning_options(model)
+
+    assert reasoning_effort is None
+    assert extra_body == {"enable_thinking": False}
+    request_kwargs = LiteLLMPolishProvider(_config())._build_kwargs(
+        PolishCompletionRequest(
+            model=model,
+            messages=[{"role": "user", "content": "原文"}],
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+        ),
+        stream=False,
+    )
+    assert request_kwargs["extra_body"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in request_kwargs
+    assert "thinking" not in request_kwargs
+
+
+@pytest.mark.parametrize("model", ["openai/qwen3.6-flash", "openai/qwen3.8-flash"])
+def test_qwen_flash_reflection_uses_native_thinking_option(model: str) -> None:
+    provider = LiteLLMPolishProvider(_config())
+    request_kwargs = provider._build_kwargs(
+        PolishCompletionRequest(
+            model=model,
+            messages=[{"role": "user", "content": "correction"}],
+            thinking={"type": "enabled"},
+            extra_body={"enable_thinking": True},
+        ),
+        stream=True,
+    )
+
+    assert request_kwargs["extra_body"] == {"enable_thinking": True}
+    assert "thinking" not in request_kwargs
+    assert "reasoning_effort" not in request_kwargs
+
+
 def test_litellm_model_name_requires_provider_prefix() -> None:
     from src.polish.llm_polish import _is_litellm_model_name
 

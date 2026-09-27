@@ -36,6 +36,7 @@ _RESERVED_REQUEST_OPTIONS = {
     "stream",
     "timeout",
 }
+_QWEN_FLASH_MODELS = frozenset({"qwen3.6-flash", "qwen3.8-flash"})
 
 
 def _value(value: Any, name: str, default: Any = None) -> Any:
@@ -242,8 +243,14 @@ class LiteLLMPolishProvider:
         )
         if request.extra_body is not None:
             extra_body.update(request.extra_body)
-        if request.thinking is not None:
-            if request.model.rsplit("/", 1)[-1].casefold() in {
+        model_name = request.model.rsplit("/", 1)[-1].casefold()
+        if model_name in _QWEN_FLASH_MODELS:
+            kwargs.pop("reasoning_effort", None)
+            kwargs.pop("thinking", None)
+            extra_body.pop("thinking", None)
+            extra_body.setdefault("enable_thinking", False)
+        elif request.thinking is not None:
+            if model_name in {
                 "mimo-v2.5",
                 "mimo-v2.5-pro",
                 "mimo-v2.6-flash",

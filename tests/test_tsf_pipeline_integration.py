@@ -420,6 +420,40 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
     ]
 
 
+def test_polish_without_streamed_text_has_no_ttft(monkeypatch):
+    now = time.time()
+    bridge = FakeBridge()
+
+    async def fake_polish(_text, **kwargs):
+        kwargs["on_request_ready"]()
+        return "润色完成"
+
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(
+        pipeline, "record_input_characters", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        pipeline, "record_finalized_text", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(pipeline.Config, "save_audio", False)
+    monkeypatch.setattr(pipeline.Config, "save_markdown", False)
+    monkeypatch.setattr("src.keyboard.play_music.play_completion_sound", lambda: None)
+
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="ASR 原文",
+        ),
+        bridge,
+    )
+
+    assert Cosmic.last_request_metrics["polish_elapsed_ms"] is not None
+    assert Cosmic.last_request_metrics["polish_ttft_ms"] is None
+
+
 def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
     now = time.time()
     overlay_events = []

@@ -487,9 +487,18 @@ def apply_reflection_outcomes(
     """Atomically store valid outcomes and acknowledge unchanged event revisions."""
     current_time = time.time() if now is None else float(now)
     event_by_key = {(event.id, event.event_revision): event for event in events}
-    outcome_by_key = {
-        (outcome.event_id, outcome.event_revision): outcome for outcome in outcomes
-    }
+    outcome_by_key: dict[tuple[int, int], list[ReflectionOutcome]] = {}
+    for outcome in outcomes:
+        key = (outcome.event_id, outcome.event_revision)
+        matching = outcome_by_key.setdefault(key, [])
+        if matching and (
+            outcome.classification != "preference"
+            or any(previous.classification != "preference" for previous in matching)
+        ):
+            raise ValueError(
+                "reflection event has conflicting or duplicate classifications"
+            )
+        matching.append(outcome)
     if set(outcome_by_key) != set(event_by_key):
         raise ValueError("reflection response does not cover the leased event batch")
 
@@ -507,9 +516,10 @@ def apply_reflection_outcomes(
                 stale += 1
                 continue
 
-            outcome = outcome_by_key[key]
-            if outcome.proposal is not None:
-                if _upsert_preference(database, event, outcome.proposal, current_time):
+            for outcome in outcome_by_key[key]:
+                if outcome.proposal is not None and _upsert_preference(
+                    database, event, outcome.proposal, current_time
+                ):
                     stored_preferences += 1
             database.execute(
                 "UPDATE correction_events SET processed_revision = ?, "
@@ -559,6 +569,7 @@ def _upsert_preference(
     ).fetchone()
     if existing is not None and bool(existing["manual_override"]):
         return None
+    old_avoid_values: list[str] = []
     if existing is None:
         cursor = database.execute(
             "INSERT INTO learned_preferences("
@@ -652,6 +663,20 @@ def _upsert_preference(
     )
 
     keyword_values = _preference_trigger_values(proposal, stored_avoid_values)
+    old_keywords = {
+        str(row["normalized_keyword"])
+        for row in database.execute(
+            "SELECT normalized_keyword FROM preference_keywords WHERE preference_id = ?",
+            (preference_id,),
+        )
+    }
+    added_avoid = existing is not None and len(stored_avoid_values) > len(
+        _dedupe_values(value for value in old_avoid_values if isinstance(value, str))
+    )
+    added_keyword = existing is not None and any(
+        _valid_keyword(keyword) and normalize_match_text(keyword) not in old_keywords
+        for keyword in keyword_values
+    )
     database.executemany(
         "INSERT INTO preference_keywords("
         "preference_id, keyword, normalized_keyword, weight) VALUES(?, ?, ?, 1) "
@@ -663,6 +688,11 @@ def _upsert_preference(
             if _valid_keyword(keyword)
         ],
     )
+    if added_avoid or added_keyword:
+        database.execute(
+            "UPDATE learned_preferences SET user_reviewed = 0 WHERE id = ?",
+            (preference_id,),
+        )
     return preference_id
 
 
@@ -1377,11 +1407,29 @@ def update_learned_preference(
     with state_db.connection() as database:
         database.execute("BEGIN IMMEDIATE")
         row = database.execute(
-            "SELECT canonical_key FROM learned_preferences WHERE id = ?", (safe_id,)
+            "SELECT canonical_key, avoid_values_json FROM learned_preferences WHERE id = ?",
+            (safe_id,),
         ).fetchone()
         if row is None:
             database.rollback()
             raise ValueError("learned preference does not exist")
+        old_avoid = json.loads(str(row["avoid_values_json"]))
+        old_avoid_normalized = {
+            normalize_match_text(value) for value in old_avoid if isinstance(value, str)
+        }
+        old_keywords = {
+            str(keyword_row["normalized_keyword"])
+            for keyword_row in database.execute(
+                "SELECT normalized_keyword FROM preference_keywords WHERE preference_id = ?",
+                (safe_id,),
+            )
+        }
+        added_terms = any(
+            normalize_match_text(value) not in old_avoid_normalized
+            for value in safe_avoid
+        ) or any(
+            normalize_match_text(value) not in old_keywords for value in trigger_values
+        )
         duplicate = database.execute(
             "SELECT id FROM learned_preferences WHERE canonical_key = ? AND id <> ?",
             (canonical_key, safe_id),
@@ -1392,7 +1440,8 @@ def update_learned_preference(
         database.execute(
             "UPDATE learned_preferences SET canonical_key = ?, kind = ?, "
             "preferred_value = ?, avoid_values_json = ?, status = ?, "
-            "manual_override = 1, updated_at = ? "
+            "manual_override = 1, user_reviewed = CASE WHEN ? THEN 0 ELSE user_reviewed END, "
+            "updated_at = ? "
             "WHERE id = ?",
             (
                 canonical_key,
@@ -1400,6 +1449,7 @@ def update_learned_preference(
                 safe_preferred,
                 json.dumps(safe_avoid, ensure_ascii=False),
                 safe_status,
+                int(added_terms),
                 now,
                 safe_id,
             ),

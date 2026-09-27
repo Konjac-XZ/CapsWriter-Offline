@@ -253,6 +253,8 @@
                 SelectionChanged="PolishModelComboBox_SelectionChanged"
                 Width="180">
                 <ComboBoxItem Content="DeepSeek Flash" Tag="openai/deepseek-flash" />
+                <ComboBoxItem Content="Qwen 3.8 Flash" Tag="openai/qwen3.8-flash" />
+                <ComboBoxItem Content="Qwen 3.6 Flash" Tag="openai/qwen3.6-flash" />
                 <ComboBoxItem Content="Seed 2.0 Lite" Tag="openai/doubao-seed-2-0-lite-260428" />
                 <ComboBoxItem Content="MiMo V2.6 Pro" Tag="openai/mimo-v2.6-pro" />
                 <ComboBoxItem Content="MiMo V2.6 Flash" Tag="openai/mimo-v2.6-flash" />
