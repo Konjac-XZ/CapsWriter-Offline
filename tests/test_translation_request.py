@@ -1,10 +1,13 @@
 import asyncio
 
+import pytest
+
 from src.polish import llm_polish
 from src.polish.providers.base import PolishCompletionResult
 
 
-def test_translation_request_uses_only_prompt_and_asr(monkeypatch):
+@pytest.mark.parametrize("polish_enabled", [True, False])
+def test_translation_request_uses_only_prompt_and_source(monkeypatch, polish_enabled):
     requests = []
     streamed = []
 
@@ -25,7 +28,7 @@ def test_translation_request_uses_only_prompt_and_asr(monkeypatch):
         llm_polish,
         "_cfg",
         lambda: {
-            "enabled": True,
+            "enabled": polish_enabled,
             "model": "openai/example",
             "translation_prompt": "Translate the transcript.",
             "litellm": {"reuse_client": True},
@@ -39,7 +42,7 @@ def test_translation_request_uses_only_prompt_and_asr(monkeypatch):
     assert streamed == ["Hello"]
     assert requests[0].messages == [
         {"role": "system", "content": "Translate the transcript."},
-        {"role": "user", "content": "ASR 原文：\n你好"},
+        {"role": "user", "content": "你好"},
     ]
     assert requests[0].source_text is None
 

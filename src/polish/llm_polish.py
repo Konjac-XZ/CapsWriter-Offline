@@ -64,7 +64,7 @@ from src.transcribe.context_capture import AsrContextCapturePolicy
 _LOGGER = logging.getLogger("capswriter.polish.llm")
 
 DEFAULT_TRANSLATION_PROMPT = (
-    "Translate the ASR transcript into the other language. If it is predominantly "
+    "Translate the polished transcript into the other language. If it is predominantly "
     "Chinese, translate into English. If it is predominantly English, translate "
     "into Simplified Chinese. For other languages or uncertain direction, translate "
     "into English. Preserve every meaning, negation, degree, and technical term. "
@@ -1619,12 +1619,12 @@ async def translate_text(
     *,
     on_text: PolishStreamCallback | None = None,
 ) -> str:
-    """Translate one ASR result without polishing context or postprocessors."""
+    """Translate a polished result without adding polishing context or postprocessors."""
     cfg = _cfg()
     prompt = get_translation_prompt_text().strip()
     model = get_polish_model_name()
-    if not is_llm_polish_enabled() or not prompt or not _is_litellm_model_name(model):
-        raise RuntimeError("translation LLM is disabled or not configured")
+    if not prompt or not _is_litellm_model_name(model):
+        raise RuntimeError("translation LLM is not configured")
 
     raw_options = cfg.get("litellm", {})
     options = dict(raw_options) if isinstance(raw_options, Mapping) else {}

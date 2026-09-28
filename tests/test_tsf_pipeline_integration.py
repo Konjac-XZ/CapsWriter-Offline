@@ -221,32 +221,58 @@ def test_final_commit_gates_history_stats_and_completion_sound(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_translation_commits_or_falls_back_without_history_or_cleanup(
+def test_translation_follows_polish_and_records_only_polished_fallback(
     monkeypatch, failure: bool
 ):
     now = time.time()
     bridge = FakeBridge()
     bridge.owned = "task"
     history = []
+    stages = []
+    overlay_events = []
     monkeypatch.setattr(
         pipeline, "record_finalized_text", lambda *args, **kwargs: history.append(args)
     )
     monkeypatch.setattr(
         pipeline, "record_input_characters", lambda *_args, **_kwargs: None
     )
+    monkeypatch.setattr(pipeline, "regex_replace", lambda text: text)
+    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
     monkeypatch.setattr(
-        pipeline, "regex_replace", lambda _text: pytest.fail("cleanup ran")
+        pipeline,
+        "_emit_status_overlay",
+        lambda action, state=None: overlay_events.append((action, state)),
     )
     monkeypatch.setattr(pipeline.Config, "save_audio", False)
     monkeypatch.setattr(pipeline.Config, "save_markdown", False)
     monkeypatch.setattr("src.keyboard.play_music.play_completion_sound", lambda: None)
 
-    async def translate(_text, *, on_text):
-        await on_text(" Hello  ")
+    async def polish(_text, **kwargs):
+        stages.append("polish")
+        kwargs["on_request_context"](
+            type(
+                "RequestContext",
+                (),
+                {
+                    "textbox_context": None,
+                    "history": [],
+                    "strip_trailing_sentence_punctuation": True,
+                },
+            )()
+        )
+        kwargs["on_request_ready"]()
+        await kwargs["on_text"]("润色标题？！")
+        return "润色标题？！"
+
+    async def translate(source, *, on_text):
+        stages.append(("translate", source))
+        await on_text("English！")
         if failure:
             raise RuntimeError("provider failed")
-        return " Hello  "
+        return " English！ "
 
+    monkeypatch.setattr(pipeline, "polish_text", polish)
     monkeypatch.setattr(pipeline, "translate_text", translate)
     _run_one(
         monkeypatch,
@@ -258,10 +284,53 @@ def test_translation_commits_or_falls_back_without_history_or_cleanup(
         ),
         bridge,
     )
-    assert bridge.commits == [("task", "你好" if failure else "Hello")]
-    assert history == []
+    assert stages == ["polish", ("translate", "润色标题")]
+    assert bridge.commits == [("task", "润色标题" if failure else "English")]
+    assert history == ([("润色标题", None)] if failure else [])
     assert bridge.revisions[0][2] is CompositionStyle.TRANSCRIPTION
-    assert any(style is CompositionStyle.POLISHING for _, _, style in bridge.revisions)
+    assert ("task", "润色标题", CompositionStyle.POLISHING) in bridge.revisions
+    assert ("task", "English！", CompositionStyle.POLISHING) in bridge.revisions
+    assert Cosmic.last_request_metrics["polish_elapsed_ms"] is not None
+    assert Cosmic.last_request_metrics["translation_elapsed_ms"] is not None
+    assert overlay_events == [
+        ("show", "polishing"),
+        ("show", "translating"),
+        ("hide", None),
+    ]
+
+
+def test_translation_uses_cleaned_asr_when_polishing_is_disabled(monkeypatch):
+    now = time.time()
+    bridge = FakeBridge()
+    source = []
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: False)
+    monkeypatch.setattr(pipeline, "regex_replace", lambda _text: "cleaned source")
+    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(pipeline.Config, "save_audio", False)
+    monkeypatch.setattr(pipeline.Config, "save_markdown", False)
+    monkeypatch.setattr(
+        pipeline, "record_input_characters", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr("src.keyboard.play_music.play_completion_sound", lambda: None)
+
+    async def translate(text, *, on_text):
+        source.append(text)
+        await on_text("translated")
+        return "translated"
+
+    monkeypatch.setattr(pipeline, "translate_text", translate)
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="raw source",
+            recording_mode=RecordingMode.TRANSLATE,
+        ),
+        bridge,
+    )
+    assert source == ["cleaned source"]
+    assert bridge.commits == [("task", "translated")]
 
 
 def test_final_output_constraint_removes_only_sentence_end_punctuation():
@@ -618,6 +687,41 @@ def test_abandon_during_polish_cancels_revision_stream_and_composition(monkeypat
     assert Cosmic.active_polish_task is None
     assert Cosmic.abandon_requested is False
     assert "task-polish-cancel" not in Cosmic.abandoned_task_ids
+
+
+def test_abandon_during_translation_cancels_composition(monkeypatch):
+    now = time.time()
+    bridge = FakeBridge()
+
+    async def fake_polish(_text, **_kwargs):
+        return "polished source"
+
+    async def fake_translate(_text, *, on_text):
+        await on_text("partial translation")
+        Cosmic.abandon_requested = True
+        Cosmic.abandoned_task_ids.add("task-translation-cancel")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(pipeline, "translate_text", fake_translate)
+
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task-translation-cancel",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="raw source",
+            recording_mode=RecordingMode.TRANSLATE,
+        ),
+        bridge,
+    )
+
+    assert bridge.cancels == ["task-translation-cancel"]
+    assert bridge.commits == []
+    assert Cosmic.active_polish_task is None
+    assert Cosmic.abandon_requested is False
+    assert "task-translation-cancel" not in Cosmic.abandoned_task_ids
 
 
 def test_unconfirmed_rollback_suppresses_final_paste_and_history(monkeypatch):

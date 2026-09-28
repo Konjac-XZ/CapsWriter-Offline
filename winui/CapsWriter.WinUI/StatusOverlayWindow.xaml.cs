@@ -43,6 +43,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private readonly SolidColorBrush _clippingBackground = new(ClippingBackground);
     private readonly SolidColorBrush _retrievingBackground = new(Windows.UI.Color.FromArgb(235, 0, 120, 212));
     private readonly SolidColorBrush _polishingBackground = new(Windows.UI.Color.FromArgb(235, 24, 121, 78));
+    private readonly SolidColorBrush _translatingBackground = new(Windows.UI.Color.FromArgb(235, 105, 80, 154));
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly Stopwatch _elapsed = new();
@@ -315,7 +316,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             "transcribing" => new(Windows.UI.Color.FromArgb(235, 166, 111, 0)),
             "retrieving" => _retrievingBackground,
             "polishing" => _polishingBackground,
-            "translating" => _polishingBackground,
+            "translating" => _translatingBackground,
             _ => _listeningBackground,
         };
         StatusPane.Background = stateBackground;
@@ -333,10 +334,10 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         UpdateElapsed();
         MoveToCursorDisplay();
         AppWindow.Show(false);
-        ShowOtherDisplayOverlays();
+        ShowOtherDisplayOverlays(stateBackground);
     }
 
-    private void ShowOtherDisplayOverlays()
+    private void ShowOtherDisplayOverlays(SolidColorBrush stateBackground)
     {
         GetCursorPos(out Point cursor);
         IntPtr cursorMonitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
@@ -360,7 +361,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             {
                 _otherDisplayOverlays.Add(new StatusOverlayWindow(_client, subscribeToStatus: false));
             }
-            _otherDisplayOverlays[i].ShowWorkingIndicator(otherDisplays[i]);
+            _otherDisplayOverlays[i].ShowWorkingIndicator(otherDisplays[i], stateBackground);
         }
         for (int i = otherDisplays.Count; i < _otherDisplayOverlays.Count; i++)
         {
@@ -368,9 +369,10 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
     }
 
-    private void ShowWorkingIndicator(Rect bounds)
+    private void ShowWorkingIndicator(Rect bounds, SolidColorBrush stateBackground)
     {
         StateText.Text = "CapsWriter 工作中";
+        StatusPane.Background = stateBackground;
         StateText.HorizontalAlignment = HorizontalAlignment.Center;
         StateText.TextAlignment = TextAlignment.Center;
         LevelFill.Visibility = Visibility.Collapsed;

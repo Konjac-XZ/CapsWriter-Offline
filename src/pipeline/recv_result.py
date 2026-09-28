@@ -168,7 +168,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     )
     polish_started = time.monotonic()
     translation_requested = event.recording_mode is RecordingMode.TRANSLATE
-    polish_requested = not translation_requested and should_polish_text(text)
+    polish_requested = should_polish_text(text)
     polish_succeeded = False
     translation_succeeded = False
     polish_textbox_context: str | None = None
@@ -180,69 +180,18 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     translation_request_started: float | None = None
     translation_first_text_at: float | None = None
     translation_request_completed: float | None = None
-    if translation_requested:
-        from src.audio.send_audio import _cancel_warmup_before_request
 
-        await _cancel_warmup_before_request(
-            event.polish_warmup_task, stage="translation"
-        )
+    async def apply_working_text(revised_text: str) -> None:
+        # Ownership can change while a preceding revision waits for its ACK,
+        # for example when a host processor defers to final paste.
+        if not tsf_bridge.owns_task(event.task_id):
+            return
         await tsf_bridge.begin_or_revise(
-            event.task_id, text, CompositionStyle.TRANSCRIPTION
+            event.task_id,
+            revised_text,
+            CompositionStyle.POLISHING,
         )
 
-        async def apply_translated_text(revised_text: str) -> None:
-            if tsf_bridge.owns_task(event.task_id):
-                await tsf_bridge.begin_or_revise(
-                    event.task_id, revised_text, CompositionStyle.POLISHING
-                )
-
-        translation_stream = LatestTextRevisionCoalescer(
-            apply_translated_text, label=event.task_id
-        )
-
-        async def on_translated_text(revised_text: str) -> None:
-            nonlocal translation_first_text_at
-            if translation_first_text_at is None and revised_text.strip():
-                translation_first_text_at = time.monotonic()
-            translation_stream.submit(revised_text)
-            await asyncio.sleep(0)
-
-        translation_request_started = time.monotonic()
-        _emit_status_overlay("show", "translating")
-        translation_task = asyncio.create_task(
-            translate_text(text, on_text=on_translated_text),
-            name=f"translate:{event.task_id}",
-        )
-        Cosmic.active_polish_task = translation_task
-        try:
-            text = (await translation_task).strip()
-            if not text:
-                raise ValueError("translation returned empty text")
-            await translation_stream.flush()
-            translation_succeeded = True
-        except asyncio.CancelledError:
-            await translation_stream.cancel()
-            if Cosmic.abandon_requested or event.task_id in Cosmic.abandoned_task_ids:
-                await _cancel_composition(tsf_bridge, event.task_id)
-                Cosmic.abandoned_task_ids.discard(event.task_id)
-                Cosmic.abandon_requested = False
-                return
-            raise
-        except Exception as exc:
-            log_exception(
-                logger,
-                "WARNING",
-                "translation.request_failed",
-                "翻译失败，改用原始识别结果",
-                exc,
-                task_id=event.task_id,
-            )
-            text = raw_asr
-        finally:
-            translation_request_completed = time.monotonic()
-            await translation_stream.close(flush=False)
-            if Cosmic.active_polish_task is translation_task:
-                Cosmic.active_polish_task = None
     if polish_requested:
         from src.audio.send_audio import _cancel_warmup_before_request
 
@@ -256,19 +205,8 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             CompositionStyle.TRANSCRIPTION,
         )
 
-        async def apply_polished_text(revised_text: str) -> None:
-            # Ownership can change while a preceding revision waits for its
-            # ACK, for example when a host processor defers to final paste.
-            if not tsf_bridge.owns_task(event.task_id):
-                return
-            await tsf_bridge.begin_or_revise(
-                event.task_id,
-                revised_text,
-                CompositionStyle.POLISHING,
-            )
-
         revision_stream = LatestTextRevisionCoalescer(
-            apply_polished_text,
+            apply_working_text,
             label=event.task_id,
         )
         first_polished_revision = True
@@ -341,13 +279,12 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             await revision_stream.close(flush=False)
             if Cosmic.active_polish_task is polish_task:
                 Cosmic.active_polish_task = None
-    polish_elapsed = time.monotonic() - polish_started
-    if not translation_requested:
-        text = pangu.spacing_text(regex_replace(text))
-        text = _apply_final_output_constraints(
-            text,
-            strip_trailing_sentence_punctuation=strip_trailing_sentence_punctuation,
-        )
+    text = pangu.spacing_text(regex_replace(text))
+    text = _apply_final_output_constraints(
+        text,
+        strip_trailing_sentence_punctuation=strip_trailing_sentence_punctuation,
+    )
+    polish_elapsed = time.monotonic() - polish_started if polish_requested else 0.0
     if strip_trailing_sentence_punctuation and not text:
         await _cancel_composition(tsf_bridge, event.task_id)
         log_event(
@@ -359,6 +296,74 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             constraint="strip_trailing_sentence_punctuation",
         )
         return
+    if translation_requested:
+        if not polish_requested:
+            from src.audio.send_audio import _cancel_warmup_before_request
+
+            await _cancel_warmup_before_request(
+                event.polish_warmup_task, stage="translation"
+            )
+            await tsf_bridge.begin_or_revise(
+                event.task_id, text, CompositionStyle.TRANSCRIPTION
+            )
+        elif tsf_bridge.owns_task(event.task_id):
+            # Show the complete postprocessed source until translation replaces it.
+            await tsf_bridge.begin_or_revise(
+                event.task_id, text, CompositionStyle.POLISHING
+            )
+
+        polished_source = text
+        translation_stream = LatestTextRevisionCoalescer(
+            apply_working_text, label=event.task_id
+        )
+
+        async def on_translated_text(revised_text: str) -> None:
+            nonlocal translation_first_text_at
+            if translation_first_text_at is None and revised_text.strip():
+                translation_first_text_at = time.monotonic()
+            translation_stream.submit(revised_text)
+            await asyncio.sleep(0)
+
+        translation_request_started = time.monotonic()
+        _emit_status_overlay("show", "translating")
+        translation_task = asyncio.create_task(
+            translate_text(polished_source, on_text=on_translated_text),
+            name=f"translate:{event.task_id}",
+        )
+        Cosmic.active_polish_task = translation_task
+        try:
+            translated_text = _apply_final_output_constraints(
+                (await translation_task).strip(),
+                strip_trailing_sentence_punctuation=strip_trailing_sentence_punctuation,
+            )
+            if not translated_text:
+                raise ValueError("translation returned empty text")
+            await translation_stream.flush()
+            text = translated_text
+            translation_succeeded = True
+        except asyncio.CancelledError:
+            await translation_stream.cancel()
+            if Cosmic.abandon_requested or event.task_id in Cosmic.abandoned_task_ids:
+                await _cancel_composition(tsf_bridge, event.task_id)
+                Cosmic.abandoned_task_ids.discard(event.task_id)
+                Cosmic.abandon_requested = False
+                return
+            raise
+        except Exception as exc:
+            log_exception(
+                logger,
+                "WARNING",
+                "translation.request_failed",
+                "翻译失败，改用润色结果",
+                exc,
+                task_id=event.task_id,
+            )
+            text = polished_source
+        finally:
+            translation_request_completed = time.monotonic()
+            await translation_stream.close(flush=False)
+            if Cosmic.active_polish_task is translation_task:
+                Cosmic.active_polish_task = None
     # Keep the final, post-processing result available even when delivery to
     # the foreground application cannot be confirmed.
     Cosmic.last_request_final_text = text
@@ -392,20 +397,27 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         else event.timing.submitted_at or event.timing.started_at
     )
     asr_elapsed = max(0.0, event.timing.completed_at - asr_started_at)
-    total_elapsed = asr_elapsed + polish_elapsed
+    translation_elapsed_seconds = (
+        translation_request_completed - translation_request_started
+        if translation_request_started is not None
+        and translation_request_completed is not None
+        else 0.0
+    )
+    total_elapsed = asr_elapsed + polish_elapsed + translation_elapsed_seconds
     log_event(
         logger,
         "INFO",
         "transcription.total_elapsed",
-        f"总耗时：{total_elapsed:.2f}s = {asr_elapsed:.2f}s + {polish_elapsed:.2f}s",
+        f"总耗时：{total_elapsed:.2f}s = {asr_elapsed:.2f}s + "
+        f"{polish_elapsed:.2f}s + {translation_elapsed_seconds:.2f}s",
         task_id=event.task_id,
         total_elapsed_ms=round(total_elapsed * 1000, 1),
         asr_elapsed_ms=round(asr_elapsed * 1000, 1),
-        polish_elapsed_ms=(
-            round(polish_elapsed * 1000, 1) if not translation_requested else None
-        ),
+        polish_elapsed_ms=round(polish_elapsed * 1000, 1) if polish_requested else None,
         translation_elapsed_ms=(
-            round(polish_elapsed * 1000, 1) if translation_requested else None
+            round(translation_elapsed_seconds * 1000, 1)
+            if translation_requested
+            else None
         ),
     )
     delivery = await _deliver_final(tsf_bridge, event.task_id, text)
@@ -474,7 +486,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     tracked_session_id = getattr(
         tsf_bridge, "take_committed_session_id", lambda _task_id: None
     )(event.task_id)
-    if not translation_requested:
+    if not translation_succeeded:
         record_finalized_text(
             text,
             tracked_session_id,
