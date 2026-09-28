@@ -78,6 +78,7 @@ def test_resolved_model_layers_provider_model_and_mode_settings(tmp_path):
     )
     manager = ProviderManager(config_dir, state_path=tmp_path / "state.yaml")
 
+    assert [ref.model_id for ref in manager.iter_model_refs()] == ["flash"]
     resolved = manager.resolve_model()
 
     assert resolved.ref == ModelRef("qwen", "flash")

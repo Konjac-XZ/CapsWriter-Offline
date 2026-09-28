@@ -98,16 +98,22 @@
                         <Setter Target="EditorRow1.Height" Value="Auto" />
                         <Setter Target="EditorRow2.Height" Value="Auto" />
                         <Setter Target="EditorRow3.Height" Value="Auto" />
+                        <Setter Target="EditorRow4.Height" Value="Auto" />
                         <Setter Target="AsrPromptCard.(Grid.Row)" Value="0" />
                         <Setter Target="AsrPromptCard.(Grid.Column)" Value="0" />
-                        <Setter Target="LlmPromptCard.(Grid.Row)" Value="1" />
+                        <Setter Target="LlmPromptCard.(Grid.Row)" Value="2" />
                         <Setter Target="LlmPromptCard.(Grid.Column)" Value="0" />
-                        <Setter Target="LexiconCard.(Grid.Row)" Value="2" />
+                        <Setter Target="LexiconCard.(Grid.Row)" Value="1" />
                         <Setter Target="LexiconCard.(Grid.Column)" Value="0" />
+                        <Setter Target="TranslationPromptCard.(Grid.Row)" Value="3" />
+                        <Setter Target="TranslationPromptCard.(Grid.Column)" Value="0" />
                         <Setter Target="AsrPromptEditor.IsExpanded" Value="False" />
                         <Setter Target="LlmPromptEditor.IsExpanded" Value="False" />
                         <Setter Target="LexiconEditor.IsExpanded" Value="False" />
+                        <Setter Target="TranslationPromptEditor.IsExpanded" Value="False" />
                         <Setter Target="AsrPromptBox.MinHeight" Value="150" />
+                        <Setter Target="LlmPromptBox.Height" Value="Auto" />
+                        <Setter Target="TranslationPromptBox.Height" Value="Auto" />
                     </VisualState.Setters>
                 </VisualState>
                 <VisualState x:Name="ExpandedEditorLayout">
@@ -116,23 +122,29 @@
                     </VisualState.StateTriggers>
                     <VisualState.Setters>
                         <Setter Target="EditorGrid.ColumnSpacing" Value="12" />
-                        <Setter Target="EditorGrid.RowSpacing" Value="0" />
+                        <Setter Target="EditorGrid.RowSpacing" Value="12" />
                         <Setter Target="EditorColumn1.Width" Value="*" />
                         <Setter Target="EditorColumn2.Width" Value="*" />
-                        <Setter Target="EditorColumn3.Width" Value="*" />
+                        <Setter Target="EditorColumn3.Width" Value="0" />
                         <Setter Target="EditorRow1.Height" Value="Auto" />
-                        <Setter Target="EditorRow2.Height" Value="0" />
+                        <Setter Target="EditorRow2.Height" Value="Auto" />
                         <Setter Target="EditorRow3.Height" Value="0" />
+                        <Setter Target="EditorRow4.Height" Value="0" />
                         <Setter Target="AsrPromptCard.(Grid.Row)" Value="0" />
                         <Setter Target="AsrPromptCard.(Grid.Column)" Value="0" />
-                        <Setter Target="LlmPromptCard.(Grid.Row)" Value="0" />
-                        <Setter Target="LlmPromptCard.(Grid.Column)" Value="1" />
+                        <Setter Target="LlmPromptCard.(Grid.Row)" Value="1" />
+                        <Setter Target="LlmPromptCard.(Grid.Column)" Value="0" />
                         <Setter Target="LexiconCard.(Grid.Row)" Value="0" />
-                        <Setter Target="LexiconCard.(Grid.Column)" Value="2" />
+                        <Setter Target="LexiconCard.(Grid.Column)" Value="1" />
+                        <Setter Target="TranslationPromptCard.(Grid.Row)" Value="1" />
+                        <Setter Target="TranslationPromptCard.(Grid.Column)" Value="1" />
                         <Setter Target="AsrPromptEditor.IsExpanded" Value="True" />
                         <Setter Target="LlmPromptEditor.IsExpanded" Value="True" />
                         <Setter Target="LexiconEditor.IsExpanded" Value="True" />
+                        <Setter Target="TranslationPromptEditor.IsExpanded" Value="True" />
                         <Setter Target="AsrPromptBox.MinHeight" Value="220" />
+                        <Setter Target="LlmPromptBox.Height" Value="520" />
+                        <Setter Target="TranslationPromptBox.Height" Value="520" />
                     </VisualState.Setters>
                 </VisualState>
             </VisualStateGroup>
@@ -235,6 +247,7 @@
                     <RowDefinition x:Name="EditorRow1" Height="Auto" />
                     <RowDefinition x:Name="EditorRow2" Height="Auto" />
                     <RowDefinition x:Name="EditorRow3" Height="Auto" />
+                    <RowDefinition x:Name="EditorRow4" Height="Auto" />
                 </Grid.RowDefinitions>
 
                 <Border x:Name="AsrPromptCard" VerticalAlignment="Top" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
@@ -248,10 +261,10 @@
                     </Expander>
                 </Border>
 
-                <Border x:Name="LlmPromptCard" Grid.Row="1" VerticalAlignment="Top" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <Border x:Name="LlmPromptCard" Grid.Row="2" VerticalAlignment="Top" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                     <Expander x:Name="LlmPromptEditor" HorizontalAlignment="Stretch" VerticalAlignment="Top" HorizontalContentAlignment="Stretch" IsExpanded="False">
                         <Expander.Header>
-                            <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="LLM 润色 Prompt" />
+                            <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="LLM Polishing Prompt" />
                         </Expander.Header>
                         <Grid Margin="18,8,18,18">
                             <TextBox x:Name="LlmPromptBox" AcceptsReturn="True" MinHeight="220" MaxHeight="520" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="LlmPromptBox_TextChanged" TextWrapping="Wrap" />
@@ -259,13 +272,23 @@
                     </Expander>
                 </Border>
 
-                <Border x:Name="LexiconCard" Grid.Row="2" VerticalAlignment="Top" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <Border x:Name="LexiconCard" Grid.Row="1" VerticalAlignment="Top" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                     <Expander x:Name="LexiconEditor" HorizontalAlignment="Stretch" VerticalAlignment="Top" HorizontalContentAlignment="Stretch" IsExpanded="False">
                         <Expander.Header>
-                            <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="用户词库" />
+                            <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="User Dictionary" />
                         </Expander.Header>
                         <Grid Margin="18,8,18,18">
                             <TextBox x:Name="LexiconBox" AcceptsReturn="True" MinHeight="220" MaxHeight="520" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="LexiconBox_TextChanged" TextWrapping="NoWrap" />
+                        </Grid>
+                    </Expander>
+                </Border>
+                <Border x:Name="TranslationPromptCard" Grid.Row="3" VerticalAlignment="Top" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                    <Expander x:Name="TranslationPromptEditor" HorizontalAlignment="Stretch" VerticalAlignment="Top" HorizontalContentAlignment="Stretch" IsExpanded="False">
+                        <Expander.Header>
+                            <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="LLM Translation Prompt" />
+                        </Expander.Header>
+                        <Grid Margin="18,8,18,18">
+                            <TextBox x:Name="TranslationPromptBox" AcceptsReturn="True" MinHeight="220" MaxHeight="520" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="TranslationPromptBox_TextChanged" TextWrapping="Wrap" />
                         </Grid>
                     </Expander>
                 </Border>

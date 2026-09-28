@@ -471,6 +471,9 @@ public sealed class ConfigurationState
     [JsonPropertyName("llm_prompt")]
     public string LlmPrompt { get; init; } = string.Empty;
 
+    [JsonPropertyName("translation_prompt")]
+    public string TranslationPrompt { get; init; } = string.Empty;
+
     [JsonPropertyName("llm_model")]
     public string LlmModel { get; init; } = string.Empty;
 

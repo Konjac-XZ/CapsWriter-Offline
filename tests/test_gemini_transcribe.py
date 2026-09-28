@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,9 @@ def _mock_client(monkeypatch, handler):
     return client
 
 
-def test_existing_hidden_gemini_catalog_gets_visible_transcribe_model(tmp_path) -> None:
+def test_custom_gemini_catalog_keeps_its_declared_models_and_visibility(
+    tmp_path,
+) -> None:
     config_dir = tmp_path / "providers"
     config_dir.mkdir()
     (config_dir / "gemini.yaml").write_text(
@@ -89,16 +92,79 @@ def test_existing_hidden_gemini_catalog_gets_visible_transcribe_model(tmp_path) 
     )
     manager = ProviderManager(config_dir, state_path=tmp_path / "state.yaml")
 
-    assert [item["ref"].model_id for item in manager.list_models()] == [
-        "default",
-        "gemini-3.5-transcribe",
-    ]
-    resolved = manager.resolve_model(ModelRef("gemini", "gemini-3.5-transcribe"))
+    assert manager.providers["gemini"].hidden is True
+    assert manager.list_models() == []
+    assert [
+        item["ref"].model_id for item in manager.list_models(include_hidden=True)
+    ] == ["default"]
+
+
+def test_local_gemini_transcribe_model_uses_its_configured_settings(
+    tmp_path,
+) -> None:
+    resolved = _model(tmp_path)
+
     assert resolved.upstream_model == "gemini-3.5-transcribe"
     assert resolved.settings["base_url"] == "https://generativelanguage.googleapis.com"
+    assert resolved.settings["interactions_timeout_seconds"] == 300
+    assert resolved.settings["transcription_mode"] == "smart"
+    assert resolved.settings["custom_vocabulary_limit"] == 100
+    assert resolved.settings["api_surface"] == "interactions"
     assert GeminiProvider().resolve_execution_plan(resolved).targets[0].profile_id == (
         "gemini_transcribe"
     )
+
+
+def test_gemini_api_surface_routes_a_different_model_name(
+    monkeypatch, tmp_path
+) -> None:
+    original = _model(tmp_path)
+    renamed = replace(
+        original,
+        upstream_model="future-transcribe",
+        settings={**original.settings, "model": "future-transcribe"},
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/upload/v1beta/files":
+            return httpx.Response(
+                200, headers={"x-goog-upload-url": "https://gemini.test/upload/session"}
+            )
+        if request.url.path == "/upload/session":
+            return httpx.Response(
+                200,
+                json={"file": {"uri": "gs://audio/file", "name": "files/abc"}},
+            )
+        if request.url.path == "/v1beta/interactions":
+            return httpx.Response(
+                200, json={"status": "completed", "output_text": "Renamed model"}
+            )
+        if request.url.path == "/v1beta/files/abc":
+            return httpx.Response(204)
+        raise AssertionError(request.url)
+
+    client = _mock_client(monkeypatch, handler)
+    try:
+        result = _run_provider(renamed)
+    finally:
+        asyncio.run(client.aclose())
+
+    assert GeminiProvider().resolve_execution_plan(renamed).targets[0].profile_id == (
+        "gemini_transcribe"
+    )
+    assert result.outcome is TranscriptionOutcome.SUCCESS
+    assert result.text == "Renamed model"
+    assert any(request.url.path == "/v1beta/interactions" for request in requests)
+
+
+def test_gemini_rejects_unknown_api_surface(tmp_path) -> None:
+    original = _model(tmp_path)
+    invalid = replace(original, settings={**original.settings, "api_surface": "other"})
+
+    with pytest.raises(ValueError, match="Unsupported Gemini API surface"):
+        GeminiProvider().resolve_execution_plan(invalid)
 
 
 def test_google_api_key_fallback_with_empty_gemini_setting(monkeypatch) -> None:

@@ -762,6 +762,7 @@ def test_cancelling_concurrent_batch_releases_every_event(monkeypatch):
         ("openai/test-model", None),
         ("openai/qwen3.6-flash", {"enable_thinking": True}),
         ("openai/qwen3.8-flash", {"enable_thinking": True}),
+        ("openai/future-flash", {"enable_thinking": True}),
     ],
 )
 def test_process_batch_builds_reflection_request_by_model(
@@ -794,7 +795,21 @@ def test_process_batch_builds_reflection_request_by_model(
         base_url="https://example.test",
         model=model,
         timeout_s=5.0,
-        provider_options={"reuse_client": True},
+        provider_options={
+            "reuse_client": True,
+            "model_profiles": (
+                {
+                    model: {
+                        "reflection": {
+                            "thinking": None,
+                            "extra_body": expected_extra_body,
+                        }
+                    }
+                }
+                if expected_extra_body is not None
+                else {}
+            ),
+        },
     )
     monkeypatch.setattr(reflection, "_prepare_background_context", lambda: context)
     monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)

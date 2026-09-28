@@ -21,8 +21,10 @@ public sealed partial class MainWindow : Window
     private const uint ModNoRepeat = 0x4000;
     private const uint VkF14 = 0x7D;
     private const uint VkF15 = 0x7E;
+    private const uint VkF16 = 0x7F;
     private const int F14HotkeyId = 1;
     private const int F15HotkeyId = 2;
+    private const int F16HotkeyId = 3;
     private NotifyIconService? _notifyIcon;
     private bool _allowClose;
     private IntPtr _windowHandle;
@@ -31,7 +33,9 @@ public sealed partial class MainWindow : Window
     private DispatcherQueueTimer? _functionKeyPoller;
     private bool _f14WasDown;
     private bool _f15WasDown;
+    private bool _f16WasDown;
     private long _lastFunctionKeyToggleTimestamp;
+    private long _lastF16ToggleTimestamp;
 
     public MainWindow()
     {
@@ -213,6 +217,7 @@ public sealed partial class MainWindow : Window
         }
         RegisterGlobalHotkey(F14HotkeyId, VkF14, "F14");
         RegisterGlobalHotkey(F15HotkeyId, VkF15, "F15");
+        RegisterGlobalHotkey(F16HotkeyId, VkF16, "F16");
     }
 
     private void StartFunctionKeyPoller()
@@ -228,6 +233,7 @@ public sealed partial class MainWindow : Window
     {
         bool f14Down = IsKeyDown(VkF14);
         bool f15Down = IsKeyDown(VkF15);
+        bool f16Down = IsKeyDown(VkF16);
         if (f14Down && !_f14WasDown)
         {
             ToggleFunctionKey(F14HotkeyId, "F14", fromPoll: true);
@@ -236,18 +242,33 @@ public sealed partial class MainWindow : Window
         {
             ToggleFunctionKey(F15HotkeyId, "F15", fromPoll: true);
         }
+        if (f16Down && !_f16WasDown)
+        {
+            ToggleFunctionKey(F16HotkeyId, "F16", fromPoll: true);
+        }
         _f14WasDown = f14Down;
         _f15WasDown = f15Down;
+        _f16WasDown = f16Down;
     }
 
     private void ToggleFunctionKey(int id, string name, bool fromPoll)
     {
         long now = Environment.TickCount64;
-        if (now - _lastFunctionKeyToggleTimestamp < 200)
+        long previous = id == F16HotkeyId
+            ? _lastF16ToggleTimestamp
+            : _lastFunctionKeyToggleTimestamp;
+        if (now - previous < 200)
         {
             return;
         }
-        _lastFunctionKeyToggleTimestamp = now;
+        if (id == F16HotkeyId)
+        {
+            _lastF16ToggleTimestamp = now;
+        }
+        else
+        {
+            _lastFunctionKeyToggleTimestamp = now;
+        }
         WinUiDiagnostics.Log(
             DiagnosticLevel.Debug,
             fromPoll ? "keyboard.function_key_polled" : "keyboard.global_hotkey_received",
@@ -272,6 +293,10 @@ public sealed partial class MainWindow : Window
         else if (id == F15HotkeyId)
         {
             _ = ((App)Application.Current).ServiceClient.ToggleRecordingAsync("f15");
+        }
+        else if (id == F16HotkeyId)
+        {
+            _ = ((App)Application.Current).ServiceClient.ToggleRecordingAsync("f16");
         }
     }
 
@@ -307,6 +332,11 @@ public sealed partial class MainWindow : Window
                 ToggleFunctionKey(F15HotkeyId, "F15", fromPoll: false);
                 return IntPtr.Zero;
             }
+            if (wParam == (IntPtr)F16HotkeyId)
+            {
+                ToggleFunctionKey(F16HotkeyId, "F16", fromPoll: false);
+                return IntPtr.Zero;
+            }
         }
         return CallWindowProc(_originalWindowProcedure, window, message, wParam, lParam);
     }
@@ -321,6 +351,7 @@ public sealed partial class MainWindow : Window
         }
         UnregisterHotKey(_windowHandle, F14HotkeyId);
         UnregisterHotKey(_windowHandle, F15HotkeyId);
+        UnregisterHotKey(_windowHandle, F16HotkeyId);
     }
 
     private static bool IsKeyDown(uint virtualKey) =>

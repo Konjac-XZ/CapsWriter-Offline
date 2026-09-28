@@ -22,6 +22,7 @@ from src.polish.providers.base import (
     invoke_callback,
     merge_polish_usage,
 )
+from src.polish.model_profiles import thinking_location
 from src.polish.stream_completion import HighConfidenceStreamGuard, close_async_stream
 
 
@@ -36,7 +37,6 @@ _RESERVED_REQUEST_OPTIONS = {
     "stream",
     "timeout",
 }
-_QWEN_FLASH_MODELS = frozenset({"qwen3.6-flash", "qwen3.8-flash"})
 
 
 def _value(value: Any, name: str, default: Any = None) -> Any:
@@ -243,24 +243,15 @@ class LiteLLMPolishProvider:
         )
         if request.extra_body is not None:
             extra_body.update(request.extra_body)
-        model_name = request.model.rsplit("/", 1)[-1].casefold()
-        if model_name in _QWEN_FLASH_MODELS:
+        location = thinking_location(self._config.options, request.model)
+        if location == "omit":
             kwargs.pop("reasoning_effort", None)
             kwargs.pop("thinking", None)
             extra_body.pop("thinking", None)
-            extra_body.setdefault("enable_thinking", False)
+        elif request.thinking is not None and location == "extra_body":
+            extra_body["thinking"] = dict(request.thinking)
         elif request.thinking is not None:
-            if model_name in {
-                "mimo-v2.5",
-                "mimo-v2.5-pro",
-                "mimo-v2.6-flash",
-                "mimo-v2.6-pro",
-                "deepseek-flash",
-                "doubao-seed-2-0-lite-260428",
-            }:
-                extra_body["thinking"] = dict(request.thinking)
-            else:
-                kwargs["thinking"] = dict(request.thinking)
+            kwargs["thinking"] = dict(request.thinking)
         if extra_body:
             kwargs["extra_body"] = extra_body
         if stream:

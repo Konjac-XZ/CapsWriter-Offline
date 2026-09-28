@@ -108,7 +108,12 @@ class PolishTtftMonitor:
         }
         message = f"润色首字等待已达 {self.settings.hard_limit_ms / 1000:g} 秒"
         event_id = log_event(
-            _LOGGER, "WARNING", "polish.ttft_hard_limit_reached", message, **fields
+            _LOGGER,
+            "WARNING",
+            "polish.ttft_hard_limit_reached",
+            message,
+            forward_to_gui=False,
+            **fields,
         )
         if (
             state.last_gui_hard_warning_at is None
@@ -168,7 +173,9 @@ class PolishTtftMonitor:
             "slow_threshold_ms": self.settings.slow_threshold_ms,
             "window_seconds": self.settings.window_seconds,
         }
-        event_id = log_event(_LOGGER, level, event, message, **fields)
+        event_id = log_event(
+            _LOGGER, level, event, message, forward_to_gui=False, **fields
+        )
         gui_log_event(level, event, message, event_id, **fields)
 
 

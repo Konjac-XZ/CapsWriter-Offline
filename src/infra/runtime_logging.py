@@ -998,7 +998,9 @@ class StructuredSessionHandler(logging.Handler):
                 listener = self._record_listener
                 write_to_file = record.levelno >= self.file_level
                 forward_to_gui = (
-                    listener is not None and record.levelno >= self.gui_level
+                    listener is not None
+                    and record.levelno >= self.gui_level
+                    and getattr(record, "diagnostic_forward_to_gui", True)
                 )
                 if not write_to_file and not forward_to_gui:
                     return
@@ -1077,6 +1079,8 @@ def log_event(
     level: int | str,
     event: str,
     message: str,
+    *,
+    forward_to_gui: bool = True,
     **fields: object,
 ) -> str:
     """Emit one structured event and return its correlation event ID."""
@@ -1088,6 +1092,7 @@ def log_event(
             "diagnostic_event": event,
             "diagnostic_event_id": event_id,
             "diagnostic_fields": fields,
+            "diagnostic_forward_to_gui": forward_to_gui,
         },
     )
     return event_id

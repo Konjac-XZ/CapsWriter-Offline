@@ -11,6 +11,7 @@ from src.polish.providers.base import (
     PolishProviderConfig,
     PolishTerminationReason,
 )
+from src.polish.model_profiles import apply_model_request_profile
 from src.polish.providers.litellm_provider import LiteLLMPolishProvider
 
 
@@ -49,6 +50,46 @@ def _config(**changes: Any) -> PolishProviderConfig:
     }
     values.update(changes)
     return PolishProviderConfig(**values)
+
+
+_GATEWAY_MODELS = (
+    "openai/mimo-v2.5",
+    "openai/mimo-v2.5-pro",
+    "openai/mimo-v2.6-flash",
+    "openai/mimo-v2.6-pro",
+    "openai/deepseek-flash",
+    "openai/doubao-seed-2-0-lite-260428",
+)
+_QWEN_MODELS = ("openai/qwen3.6-flash", "openai/qwen3.8-flash")
+_PROFILE_OPTIONS = {
+    "model_profiles": {
+        **{
+            model: {
+                "thinking_location": "extra_body",
+                "foreground": {
+                    "reasoning_effort": None,
+                    "extra_body": {"thinking": {"type": "disabled"}},
+                },
+            }
+            for model in _GATEWAY_MODELS
+        },
+        **{
+            model: {
+                "thinking_location": "omit",
+                "foreground": {
+                    "reasoning_effort": None,
+                    "extra_body": {"enable_thinking": False},
+                },
+                "reflection": {
+                    "reasoning_effort": None,
+                    "thinking": None,
+                    "extra_body": {"enable_thinking": True},
+                },
+            }
+            for model in _QWEN_MODELS
+        },
+    }
+}
 
 
 def _patch_context_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -155,11 +196,12 @@ def test_litellm_nonstream_forwards_unified_request_options(
     provider = LiteLLMPolishProvider(
         _config(
             options={
+                "model_profiles": _PROFILE_OPTIONS["model_profiles"],
                 "request_options": {
                     "provider": {"sort": "latency"},
                     "model": "must-not-override",
                     "api_key": "must-not-override",
-                }
+                },
             }
         )
     )
@@ -326,37 +368,36 @@ def test_litellm_debug_mode_turns_on_debug_and_propagates_stream_error(
 
 
 def test_gateway_foreground_reasoning_is_disabled() -> None:
-    from src.polish.llm_polish import _foreground_reasoning_options
-
-    for model in (
-        "openai/mimo-v2.5",
-        "openai/mimo-v2.5-pro",
-        "openai/mimo-v2.6-flash",
-        "openai/mimo-v2.6-pro",
-        "openai/deepseek-flash",
-        "openai/doubao-seed-2-0-lite-260428",
-    ):
-        assert _foreground_reasoning_options(model) == (
-            None,
-            {"thinking": {"type": "disabled"}},
+    for model in _GATEWAY_MODELS:
+        request = apply_model_request_profile(
+            PolishCompletionRequest(
+                model=model,
+                messages=[],
+                reasoning_effort="none",
+            ),
+            _PROFILE_OPTIONS,
+            "foreground",
         )
+        assert request.reasoning_effort is None
+        assert request.extra_body == {"thinking": {"type": "disabled"}}
 
 
 @pytest.mark.parametrize("model", ["openai/qwen3.6-flash", "openai/qwen3.8-flash"])
 def test_qwen_flash_disables_thinking_with_native_option(model: str) -> None:
-    from src.polish.llm_polish import _foreground_reasoning_options
-
-    reasoning_effort, extra_body = _foreground_reasoning_options(model)
-
-    assert reasoning_effort is None
-    assert extra_body == {"enable_thinking": False}
-    request_kwargs = LiteLLMPolishProvider(_config())._build_kwargs(
+    request = apply_model_request_profile(
         PolishCompletionRequest(
             model=model,
             messages=[{"role": "user", "content": "原文"}],
-            reasoning_effort=reasoning_effort,
-            extra_body=extra_body,
+            reasoning_effort="none",
+            thinking={"type": "enabled"},
         ),
+        _PROFILE_OPTIONS,
+        "foreground",
+    )
+    request_kwargs = LiteLLMPolishProvider(
+        _config(options=_PROFILE_OPTIONS)
+    )._build_kwargs(
+        request,
         stream=False,
     )
     assert request_kwargs["extra_body"] == {"enable_thinking": False}
@@ -366,13 +407,16 @@ def test_qwen_flash_disables_thinking_with_native_option(model: str) -> None:
 
 @pytest.mark.parametrize("model", ["openai/qwen3.6-flash", "openai/qwen3.8-flash"])
 def test_qwen_flash_reflection_uses_native_thinking_option(model: str) -> None:
-    provider = LiteLLMPolishProvider(_config())
+    provider = LiteLLMPolishProvider(_config(options=_PROFILE_OPTIONS))
     request_kwargs = provider._build_kwargs(
-        PolishCompletionRequest(
-            model=model,
-            messages=[{"role": "user", "content": "correction"}],
-            thinking={"type": "enabled"},
-            extra_body={"enable_thinking": True},
+        apply_model_request_profile(
+            PolishCompletionRequest(
+                model=model,
+                messages=[{"role": "user", "content": "correction"}],
+                thinking={"type": "enabled"},
+            ),
+            _PROFILE_OPTIONS,
+            "reflection",
         ),
         stream=True,
     )

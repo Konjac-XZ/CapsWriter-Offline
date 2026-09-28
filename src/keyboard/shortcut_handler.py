@@ -21,19 +21,23 @@ from src.infra.gui_output import gui_event
 from src.infra.my_status import Status
 from src.infra.runtime_logging import log_event
 from src.polish.context_settings import toggle_textbox_context_enabled
+from src.transcribe.events import RecordingMode
 
 _LOGGER = logging.getLogger("capswriter.keyboard.shortcut_handler")
 task: Any | None = None
 status = Status("开始录音", spinner="point")
 unpause_needed = False
 record_shortcut_pressed = False
+translation_shortcut_pressed = False
 textbox_context_toggle_pressed = False
 escape_abort_pressed = False
 sessions = []
 _debug_action_count = 0
 _DEBUG_SLOW_MS = 250.0
 _FEEDBACK_AUDIO_PROCESS_NAMES = frozenset({"ffplay.exe", "capswriter.winui.exe"})
-_record_shortcut_events: queue.SimpleQueue[keyboard.KeyboardEvent] = queue.SimpleQueue()
+_record_shortcut_events: queue.SimpleQueue[
+    tuple[RecordingMode, keyboard.KeyboardEvent]
+] = queue.SimpleQueue()
 _record_shortcut_worker: threading.Thread | None = None
 
 
@@ -139,7 +143,7 @@ def _active_provider_uses_streaming_input() -> bool:
         return False
 
 
-def shortcut_correct(e: keyboard.KeyboardEvent):
+def shortcut_correct(e: keyboard.KeyboardEvent, shortcut: str | None = None):
     # 在我的 Windows 电脑上，left ctrl 和 right ctrl 的 keycode 都是一样的，
     # keyboard 库按 keycode 判断触发
     # 即便设置 right ctrl 触发，在按下 left ctrl 时也会触发
@@ -147,7 +151,7 @@ def shortcut_correct(e: keyboard.KeyboardEvent):
     # 在这里加一个判断，如果 e.name 不是我们期待的按键，就返回
     keyboard_api = cast(Any, keyboard)
     key_expect = keyboard_api.normalize_name(
-        Config.speech_recognition_shortcut
+        shortcut or Config.speech_recognition_shortcut
     ).replace("left ", "")
     key_name = e.name or ""
     key_actual = key_name.replace("left ", "")
@@ -200,7 +204,7 @@ def unmute_all_sessions():
     )
 
 
-def launch_task():
+def launch_task(recording_mode: RecordingMode = RecordingMode.POLISH):
     global task, unpause_needed
     action_start = time.perf_counter()
     with _timed_step("launch:abandon_unfinished_check"):
@@ -252,7 +256,7 @@ def launch_task():
     # the next recording.
     with _timed_step("launch:create_send_audio_task"):
         task = submit_coroutine_threadsafe(
-            send_audio(),
+            send_audio(recording_mode),
             Cosmic.loop,
             operation="shortcut.send_audio",
         )
@@ -359,7 +363,7 @@ def cancel_task():
 
 
 def abandon_current_task() -> None:
-    global record_shortcut_pressed
+    global record_shortcut_pressed, translation_shortcut_pressed
 
     Cosmic.abandon_requested = True
     active_task_id = getattr(Cosmic, "active_task_id", None)
@@ -388,6 +392,7 @@ def abandon_current_task() -> None:
         _cancel_async_task(active_task)
 
     record_shortcut_pressed = False
+    translation_shortcut_pressed = False
 
     from src.keyboard.play_music import play_feedback_sound
 
@@ -459,8 +464,10 @@ def finish_task():
 # ==================== 绑定 handler ===============================
 
 
-def record_shortcut_handler(e: keyboard.KeyboardEvent) -> None:
-    global _debug_action_count, record_shortcut_pressed
+def record_shortcut_handler(
+    e: keyboard.KeyboardEvent, recording_mode: RecordingMode = RecordingMode.POLISH
+) -> None:
+    global _debug_action_count, record_shortcut_pressed, translation_shortcut_pressed
     _debug_action_count += 1
     event_time = getattr(e, "time", None)
     event_lag_ms = (
@@ -473,34 +480,60 @@ def record_shortcut_handler(e: keyboard.KeyboardEvent) -> None:
         force=(event_lag_ms is not None and event_lag_ms >= _DEBUG_SLOW_MS),
     )
 
-    if not shortcut_correct(e):
+    shortcut = (
+        "f16"
+        if recording_mode is RecordingMode.TRANSLATE
+        else Config.speech_recognition_shortcut
+    )
+    if not shortcut_correct(e, shortcut):
         return
 
     if e.event_type == keyboard.KEY_UP:
-        record_shortcut_pressed = False
+        if recording_mode is RecordingMode.TRANSLATE:
+            translation_shortcut_pressed = False
+        else:
+            record_shortcut_pressed = False
         return
-    if e.event_type != keyboard.KEY_DOWN or record_shortcut_pressed:
+    pressed = (
+        translation_shortcut_pressed
+        if recording_mode is RecordingMode.TRANSLATE
+        else record_shortcut_pressed
+    )
+    if e.event_type != keyboard.KEY_DOWN or pressed:
         return
 
-    record_shortcut_pressed = True
+    if recording_mode is RecordingMode.TRANSLATE:
+        translation_shortcut_pressed = True
+    else:
+        record_shortcut_pressed = True
     if Cosmic.on:
         finish_task()
     else:
-        launch_task()
+        launch_task(recording_mode)
 
 
 def _process_record_shortcut_events() -> None:
     while True:
-        event = _record_shortcut_events.get()
+        recording_mode, event = _record_shortcut_events.get()
         try:
-            record_shortcut_handler(event)
+            record_shortcut_handler(event, recording_mode)
         except Exception:
             _LOGGER.exception("处理录音快捷键失败")
 
 
-def _suppress_record_shortcut(e: keyboard.KeyboardEvent) -> bool:
-    _record_shortcut_events.put(e)
+def _queue_record_shortcut(
+    e: keyboard.KeyboardEvent, recording_mode: RecordingMode
+) -> bool:
+    _record_shortcut_events.put((recording_mode, e))
     return False
+
+
+def _suppress_record_shortcut(e: keyboard.KeyboardEvent) -> bool:
+    return _queue_record_shortcut(e, RecordingMode.POLISH)
+
+
+def _suppress_translation_shortcut(e: keyboard.KeyboardEvent) -> bool:
+    return _queue_record_shortcut(e, RecordingMode.TRANSLATE)
 
 
 def _normalize_shortcut_name(shortcut: str) -> str:
@@ -512,14 +545,17 @@ def _normalize_shortcut_name(shortcut: str) -> str:
 
 
 def native_record_shortcut_matches(shortcut: str | None = None) -> bool:
-    native_shortcut = (
-        shortcut
-        if shortcut is not None
-        else os.environ.get("CAPSWRITER_NATIVE_HOTKEY", "")
-    )
-    return bool(native_shortcut) and _normalize_shortcut_name(
-        native_shortcut
-    ) == _normalize_shortcut_name(Config.speech_recognition_shortcut)
+    native_shortcut = os.environ.get("CAPSWRITER_NATIVE_HOTKEY", "")
+    requested = _normalize_shortcut_name(shortcut or Config.speech_recognition_shortcut)
+    if requested != "f16" and requested != _normalize_shortcut_name(
+        Config.speech_recognition_shortcut
+    ):
+        return False
+    return requested in {
+        _normalize_shortcut_name(value)
+        for value in native_shortcut.split(",")
+        if value.strip()
+    }
 
 
 def textbox_context_toggle_handler(e: keyboard.KeyboardEvent) -> None:
@@ -592,6 +628,8 @@ def bond_shortcut():
         keyboard.hook_key(
             Config.speech_recognition_shortcut, _suppress_record_shortcut, suppress=True
         )
+    if not native_record_shortcut_matches("f16"):
+        keyboard.hook_key("f16", _suppress_translation_shortcut, suppress=True)
 
     keyboard.hook_key("esc", escape_abort_handler, suppress=True)
 
@@ -599,9 +637,10 @@ def bond_shortcut():
     if not toggle_shortcut:
         return
 
-    if _normalize_shortcut_name(toggle_shortcut) == _normalize_shortcut_name(
-        Config.speech_recognition_shortcut
-    ):
+    if _normalize_shortcut_name(toggle_shortcut) in {
+        _normalize_shortcut_name(Config.speech_recognition_shortcut),
+        _normalize_shortcut_name("f16"),
+    }:
         log_event(
             _LOGGER,
             "WARNING",

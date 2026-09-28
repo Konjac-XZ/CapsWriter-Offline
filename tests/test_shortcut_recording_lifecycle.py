@@ -9,7 +9,7 @@ import pytest
 import src.audio.send_audio as send_audio_module
 from src.infra.cosmic import Cosmic
 from src.keyboard import shortcut_handler
-from src.transcribe.events import TranscriptionCancelledEvent
+from src.transcribe.events import RecordingMode, TranscriptionCancelledEvent
 
 
 class _RunningTask:
@@ -268,24 +268,83 @@ def test_recording_shortcut_is_suppressed(monkeypatch) -> None:
     assert suppress is True
     assert handler(key_down) is False
     assert handler(key_up) is False
-    assert [call.args[0] for call in events.put.call_args_list] == [key_down, key_up]
+    assert [call.args[0] for call in events.put.call_args_list] == [
+        (RecordingMode.POLISH, key_down),
+        (RecordingMode.POLISH, key_up),
+    ]
 
 
 def test_native_recording_shortcut_only_replaces_matching_config(monkeypatch) -> None:
+    monkeypatch.setenv("CAPSWRITER_NATIVE_HOTKEY", "f15,f16")
     monkeypatch.setattr(shortcut_handler.Config, "speech_recognition_shortcut", "f15")
 
     assert shortcut_handler.native_record_shortcut_matches("F15") is True
     assert shortcut_handler.native_record_shortcut_matches("f13") is False
+    assert shortcut_handler.native_record_shortcut_matches("f16") is True
 
     monkeypatch.setattr(shortcut_handler.Config, "speech_recognition_shortcut", "f13")
 
     assert shortcut_handler.native_record_shortcut_matches("f15") is False
 
 
+def test_f16_recording_mode_and_textbox_shortcut_conflict(monkeypatch) -> None:
+    hooks = {}
+    monkeypatch.setattr(
+        shortcut_handler.keyboard,
+        "hook_key",
+        lambda key, callback, *, suppress: hooks.setdefault(key, (callback, suppress)),
+    )
+    monkeypatch.setattr(
+        shortcut_handler.Config, "toggle_textbox_context_shortcut", "f16"
+    )
+    monkeypatch.setattr(
+        shortcut_handler, "native_record_shortcut_matches", lambda _key=None: False
+    )
+    shortcut_handler.bond_shortcut()
+
+    handler, suppress = hooks["f16"]
+    assert suppress is True
+    events = Mock()
+    monkeypatch.setattr(shortcut_handler, "_record_shortcut_events", events)
+    key_down = shortcut_handler.keyboard.KeyboardEvent("down", 103, "f16")
+    assert handler(key_down) is False
+    events.put.assert_called_once_with((RecordingMode.TRANSLATE, key_down))
+
+
+def test_other_hotkey_finishes_original_recording_mode(monkeypatch) -> None:
+    started = []
+    finished = []
+    monkeypatch.setattr(
+        shortcut_handler, "launch_task", lambda mode: started.append(mode)
+    )
+    monkeypatch.setattr(shortcut_handler, "finish_task", lambda: finished.append(True))
+    monkeypatch.setattr(shortcut_handler, "translation_shortcut_pressed", False)
+    monkeypatch.setattr(shortcut_handler, "record_shortcut_pressed", False)
+    monkeypatch.setattr(Cosmic, "on", False)
+
+    shortcut_handler.record_shortcut_handler(
+        shortcut_handler.keyboard.KeyboardEvent("down", 103, "f16"),
+        RecordingMode.TRANSLATE,
+    )
+    assert started == [RecordingMode.TRANSLATE]
+    Cosmic.on = True
+    shortcut_handler.record_shortcut_handler(
+        shortcut_handler.keyboard.KeyboardEvent("down", 102, "f15"),
+        RecordingMode.POLISH,
+    )
+    assert finished == [True]
+
+
 def test_recording_shortcut_worker_preserves_event_order(monkeypatch) -> None:
     events = [
-        shortcut_handler.keyboard.KeyboardEvent("down", 102, "f15"),
-        shortcut_handler.keyboard.KeyboardEvent("up", 102, "f15"),
+        (
+            RecordingMode.POLISH,
+            shortcut_handler.keyboard.KeyboardEvent("down", 102, "f15"),
+        ),
+        (
+            RecordingMode.POLISH,
+            shortcut_handler.keyboard.KeyboardEvent("up", 102, "f15"),
+        ),
     ]
     received = []
 
@@ -297,9 +356,17 @@ def test_recording_shortcut_worker_preserves_event_order(monkeypatch) -> None:
     event_queue = Mock()
     event_queue.get.side_effect = get
     monkeypatch.setattr(shortcut_handler, "_record_shortcut_events", event_queue)
-    monkeypatch.setattr(shortcut_handler, "record_shortcut_handler", received.append)
+    monkeypatch.setattr(
+        shortcut_handler,
+        "record_shortcut_handler",
+        lambda event, mode: received.append((event, mode)),
+    )
 
     with pytest.raises(StopIteration):
         shortcut_handler._process_record_shortcut_events()
 
-    assert [event.event_type for event in received] == ["down", "up"]
+    assert [event.event_type for event, _mode in received] == ["down", "up"]
+    assert [mode for _event, mode in received] == [
+        RecordingMode.POLISH,
+        RecordingMode.POLISH,
+    ]

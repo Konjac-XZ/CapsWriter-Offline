@@ -23,6 +23,12 @@ public sealed partial class HomePage : Page
     private string? _lastSnapshotConstraint;
     private string? _requestedModelKey;
     private string? _requestedInputDeviceId;
+    private IReadOnlyList<ModelState>? _pendingModelOptions;
+    private string? _pendingActiveModelKey;
+    private bool _hasPendingModelSnapshot;
+    private string? _pendingPolishModel;
+    private bool _hasPendingPolishModel;
+    private bool _disablePolishModelWhenClosed;
     private bool _synchronizingPolishModel;
     private bool _polishModelRequestInFlight;
     private string _currentPolishModel = string.Empty;
@@ -99,7 +105,7 @@ public sealed partial class HomePage : Page
             }
             else
             {
-                PolishModelComboBox.IsEnabled = false;
+                SetPolishModelEnabled(false);
             }
         });
 
@@ -144,14 +150,13 @@ public sealed partial class HomePage : Page
             RetryLatestButton.IsEnabled = !snapshot.Service.Recording
                 && !snapshot.Service.Transcribing;
 
-            SyncModelOptions(snapshot.Models);
             SyncInputDeviceOptions(snapshot.InputDevices);
             string? activeModelKey = snapshot.ActiveModel?.Key;
             if (_requestedModelKey == activeModelKey)
             {
                 _requestedModelKey = null;
             }
-            SelectModel(_requestedModelKey ?? activeModelKey);
+            ApplyModelPickerSnapshot(snapshot.Models, _requestedModelKey ?? activeModelKey);
             string? selectedInputId = snapshot.InputDevices.FirstOrDefault(item => item.Selected)?.Id;
             if (_requestedInputDeviceId == selectedInputId)
             {
@@ -269,6 +274,45 @@ public sealed partial class HomePage : Page
         }
     }
 
+    private void ApplyModelPickerSnapshot(IReadOnlyList<ModelState> models, string? activeModelKey)
+    {
+        if (ModelComboBox.IsDropDownOpen)
+        {
+            _pendingModelOptions = models.ToArray();
+            _pendingActiveModelKey = activeModelKey;
+            _hasPendingModelSnapshot = true;
+            return;
+        }
+
+        SyncModelOptions(models);
+        SelectModel(activeModelKey);
+    }
+
+    private void ModelComboBox_DropDownClosed(object sender, object e)
+    {
+        if (!_hasPendingModelSnapshot || _pendingModelOptions is not { } models)
+        {
+            return;
+        }
+
+        string? activeModelKey = _pendingActiveModelKey;
+        _pendingModelOptions = null;
+        _pendingActiveModelKey = null;
+        _hasPendingModelSnapshot = false;
+
+        bool wasApplyingSnapshot = _applyingSnapshot;
+        _applyingSnapshot = true;
+        try
+        {
+            SyncModelOptions(models);
+            SelectModel(activeModelKey);
+        }
+        finally
+        {
+            _applyingSnapshot = wasApplyingSnapshot;
+        }
+    }
+
     private void SelectModel(string? key)
     {
         if ((ModelComboBox.SelectedItem as ModelState)?.Key == key)
@@ -286,7 +330,7 @@ public sealed partial class HomePage : Page
         }
         if (!_client.IsRunning)
         {
-            PolishModelComboBox.IsEnabled = false;
+            SetPolishModelEnabled(false);
             return;
         }
 
@@ -351,6 +395,15 @@ public sealed partial class HomePage : Page
 
     private void SelectPolishModel(string model)
     {
+        if (PolishModelComboBox.IsDropDownOpen)
+        {
+            _pendingPolishModel = model;
+            _hasPendingPolishModel = true;
+            return;
+        }
+
+        _pendingPolishModel = null;
+        _hasPendingPolishModel = false;
         _synchronizingPolishModel = true;
         try
         {
@@ -367,10 +420,38 @@ public sealed partial class HomePage : Page
         }
     }
 
+    private void PolishModelComboBox_DropDownClosed(object sender, object e)
+    {
+        if (_hasPendingPolishModel && _pendingPolishModel is { } model)
+        {
+            _pendingPolishModel = null;
+            _hasPendingPolishModel = false;
+            SelectPolishModel(model);
+        }
+
+        if (_disablePolishModelWhenClosed)
+        {
+            _disablePolishModelWhenClosed = false;
+            PolishModelComboBox.IsEnabled = false;
+        }
+    }
+
     private void SetPolishModelBusy(bool busy)
     {
         _polishModelRequestInFlight = busy;
-        PolishModelComboBox.IsEnabled = !busy && _client.IsRunning;
+        SetPolishModelEnabled(_client.IsRunning);
+    }
+
+    private void SetPolishModelEnabled(bool enabled)
+    {
+        if (!enabled && PolishModelComboBox.IsDropDownOpen)
+        {
+            _disablePolishModelWhenClosed = true;
+            return;
+        }
+
+        _disablePolishModelWhenClosed = false;
+        PolishModelComboBox.IsEnabled = enabled;
     }
 
     private void SyncInputDeviceOptions(IReadOnlyList<InputDeviceState> devices)

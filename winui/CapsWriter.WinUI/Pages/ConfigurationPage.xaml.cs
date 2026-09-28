@@ -15,12 +15,14 @@ public sealed partial class ConfigurationPage : Page
     private readonly PythonServiceClient _client;
     private readonly DispatcherQueueTimer _asrPromptSaveTimer;
     private readonly DispatcherQueueTimer _llmPromptSaveTimer;
+    private readonly DispatcherQueueTimer _translationPromptSaveTimer;
     private readonly DispatcherQueueTimer _lexiconSaveTimer;
     private readonly DispatcherQueueTimer _historyRefreshTimer;
     private readonly SemaphoreSlim _configurationSaveLock = new(1, 1);
     private string? _providerId;
     private string _savedAsrPrompt = string.Empty;
     private string _savedLlmPrompt = string.Empty;
+    private string _savedTranslationPrompt = string.Empty;
     private string _savedLexicon = string.Empty;
     private bool _loading;
     private bool _loadingHistory;
@@ -34,6 +36,7 @@ public sealed partial class ConfigurationPage : Page
         _client = ((App)Application.Current).ServiceClient;
         _asrPromptSaveTimer = CreateAutoSaveTimer(AsrPromptSaveTimer_Tick);
         _llmPromptSaveTimer = CreateAutoSaveTimer(LlmPromptSaveTimer_Tick);
+        _translationPromptSaveTimer = CreateAutoSaveTimer(TranslationPromptSaveTimer_Tick);
         _lexiconSaveTimer = CreateAutoSaveTimer(LexiconSaveTimer_Tick);
         _historyRefreshTimer = DispatcherQueue.CreateTimer();
         _historyRefreshTimer.Interval = TimeSpan.FromSeconds(2);
@@ -104,6 +107,7 @@ public sealed partial class ConfigurationPage : Page
             AsrPromptTitle.Text = "ASR Prompt";
             AsrPromptBox.Text = state.AsrPrompt;
             LlmPromptBox.Text = state.LlmPrompt;
+            TranslationPromptBox.Text = state.TranslationPrompt;
             HistoryToggle.IsOn = state.HistoryContextEnabled;
             TextboxToggle.IsOn = state.TextboxContextEnabled;
             TextboxStateToggle.IsOn = state.ActiveTextboxStateEnabled;
@@ -115,6 +119,7 @@ public sealed partial class ConfigurationPage : Page
             // loading the page cannot look like a user edit.
             _savedAsrPrompt = AsrPromptBox.Text;
             _savedLlmPrompt = LlmPromptBox.Text;
+            _savedTranslationPrompt = TranslationPromptBox.Text;
             _savedLexicon = LexiconBox.Text;
             StatusBar.IsOpen = false;
         }
@@ -142,6 +147,12 @@ public sealed partial class ConfigurationPage : Page
     private void LlmPromptBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         UpdateAutoSaveTimer(LlmPromptBox, _savedLlmPrompt, _llmPromptSaveTimer);
+    }
+
+    private void TranslationPromptBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        UpdateAutoSaveTimer(
+            TranslationPromptBox, _savedTranslationPrompt, _translationPromptSaveTimer);
     }
 
     private void LexiconBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -176,6 +187,7 @@ public sealed partial class ConfigurationPage : Page
     {
         _asrPromptSaveTimer.Stop();
         _llmPromptSaveTimer.Stop();
+        _translationPromptSaveTimer.Stop();
         _lexiconSaveTimer.Stop();
     }
 
@@ -256,6 +268,8 @@ public sealed partial class ConfigurationPage : Page
             ? "asr_prompt"
             : ReferenceEquals(textBox, LlmPromptBox)
                 ? "llm_prompt"
+                : ReferenceEquals(textBox, TranslationPromptBox)
+                    ? "translation_prompt"
                 : ReferenceEquals(textBox, LexiconBox)
                     ? "lexicon"
                     : "unknown";
@@ -276,6 +290,11 @@ public sealed partial class ConfigurationPage : Page
             _llmPromptSaveTimer.Stop();
             await SaveLlmPromptAsync();
         }
+        else if (ReferenceEquals(textBox, TranslationPromptBox))
+        {
+            _translationPromptSaveTimer.Stop();
+            await SaveTranslationPromptAsync();
+        }
         else if (ReferenceEquals(textBox, LexiconBox))
         {
             _lexiconSaveTimer.Stop();
@@ -288,6 +307,10 @@ public sealed partial class ConfigurationPage : Page
 
     private async void LlmPromptSaveTimer_Tick(DispatcherQueueTimer sender, object args) =>
         await SaveLlmPromptAsync();
+
+    private async void TranslationPromptSaveTimer_Tick(
+        DispatcherQueueTimer sender, object args) =>
+        await SaveTranslationPromptAsync();
 
     private async void LexiconSaveTimer_Tick(DispatcherQueueTimer sender, object args) =>
         await SaveLexiconAsync();
@@ -412,6 +435,42 @@ public sealed partial class ConfigurationPage : Page
             if (text != LlmPromptBox.Text)
             {
                 RestartAutoSaveTimer(_llmPromptSaveTimer);
+            }
+        }
+    }
+
+    private async Task SaveTranslationPromptAsync()
+    {
+        string text = TranslationPromptBox.Text;
+        if (text == _savedTranslationPrompt)
+        {
+            return;
+        }
+        await _configurationSaveLock.WaitAsync();
+        try
+        {
+            if (text == _savedTranslationPrompt)
+            {
+                return;
+            }
+            await _client.SetTranslationPromptAsync(text);
+            _savedTranslationPrompt = text;
+            ShowStatus("LLM Translation Prompt 已自动保存", InfoBarSeverity.Success);
+        }
+        catch (Exception exception)
+        {
+            string eventId = _client.ReportLocalException(
+                "configuration.translation_prompt_save_failed",
+                "保存 LLM Translation Prompt 失败",
+                exception);
+            ShowStatus($"保存 LLM Translation Prompt 失败（事件 {eventId}）", InfoBarSeverity.Error);
+        }
+        finally
+        {
+            _configurationSaveLock.Release();
+            if (text != TranslationPromptBox.Text)
+            {
+                RestartAutoSaveTimer(_translationPromptSaveTimer);
             }
         }
     }

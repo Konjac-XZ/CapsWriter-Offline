@@ -483,10 +483,8 @@ async def _process_reflection_event(
     response_hash: str | None = None
     termination_reason: str | None = None
     try:
-        qwen_flash = model.rsplit("/", 1)[-1].casefold() in {
-            "qwen3.6-flash",
-            "qwen3.8-flash",
-        }
+        from src.polish.model_profiles import apply_model_request_profile
+
         request = PolishCompletionRequest(
             model=context.model,
             messages=_build_reflection_messages(events, settings.max_input_chars),
@@ -494,9 +492,11 @@ async def _process_reflection_event(
             response_format=(
                 {"type": "json_object"} if settings.response_format_enabled else None
             ),
-            reasoning_effort=None if qwen_flash else settings.reasoning_effort,
-            thinking=None if qwen_flash else settings.thinking,
-            extra_body={"enable_thinking": True} if qwen_flash else None,
+            reasoning_effort=settings.reasoning_effort,
+            thinking=settings.thinking,
+        )
+        request = apply_model_request_profile(
+            request, context.provider_options, "reflection"
         )
         result = await provider.complete(request)
         response_status_code = result.status_code

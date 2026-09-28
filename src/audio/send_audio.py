@@ -33,6 +33,7 @@ from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import log_event, log_exception
 import logging
 from src.pipeline.transcription_state import TranscriptionTaskMachine
+from src.transcribe.events import RecordingMode
 
 # New modules for clearer separation of concerns
 from src.transcribe.openai.openai_transcribe_audio import preprocess_audio
@@ -44,6 +45,7 @@ from src.transcribe.context_builder import (
     enrich_recognition_context,
 )
 from src.transcribe.providers import make_provider
+from src.transcribe.providers import context_capture_policy_for_model
 from src.transcribe.streaming import StreamingTranscriptionSession
 from src.tsf_ipc import get_tsf_speech_tip_bridge
 from src.polish.llm_polish import (
@@ -298,6 +300,7 @@ async def _submit_payload(
         from src.provider.provider_config import provider_manager
 
         resolved_model = provider_manager.resolve_model()
+    capture_model = resolved_model
     fell_back = resolved_model.input_mode is InputMode.LIVE_AUDIO
     if fell_back:
         if InputMode.FILE_UPLOAD not in resolved_model.input_modes:
@@ -309,14 +312,17 @@ async def _submit_payload(
         resolved_model = provider_manager.resolve_model(
             resolved_model.ref, InputMode.FILE_UPLOAD
         )
-    if resolved_model.adapter_type == "qwen-audio" and context_task is None:
+    if (
+        context_capture_policy_for_model(capture_model) is not None
+        and context_task is None
+    ):
         context_task = asyncio.create_task(
-            prefetch_request_context(),
+            prefetch_request_context(capture_model),
             name=f"request_context:{task_id}",
         )
         owns_context_task = True
-    captured_context, asr_context_timed_out = await _await_qwen_asr_context(
-        context_task, resolved_model
+    captured_context, asr_context_timed_out = await _await_asr_context(
+        context_task, capture_model
     )
     recognition_context = enrich_recognition_context(
         build_recognition_context(resolved_model),
@@ -409,22 +415,17 @@ async def _submit_payload(
     return True
 
 
-async def _await_qwen_asr_context(
+async def _await_asr_context(
     context_task: asyncio.Task | None,
     resolved_model: ResolvedModel,
 ) -> tuple[PolishRequestContext | None, bool]:
-    if resolved_model.adapter_type != "qwen-audio" or context_task is None:
+    if context_task is None:
         return None, False
     try:
-        from src.transcribe.qwen_audio.qwen_audio_transcribe_http import (
-            get_asr_context_capture_timeout_seconds,
-            should_use_asr_context,
-        )
-
-        with use_resolved_model(resolved_model):
-            if not should_use_asr_context():
-                return None, False
-            timeout = get_asr_context_capture_timeout_seconds()
+        policy = context_capture_policy_for_model(resolved_model)
+        if policy is None:
+            return None, False
+        timeout = policy.timeout_seconds
         if timeout <= 0:
             if not context_task.done():
                 return None, True
@@ -506,7 +507,7 @@ async def _gather_audio_once(
 
             resolved_model = provider_manager.resolve_model()
             context_task = asyncio.create_task(
-                prefetch_request_context(),
+                prefetch_request_context(resolved_model),
                 name=f"request_context:{task_id}",
             )
             Cosmic.active_context_prefetch_task = context_task
@@ -645,10 +646,12 @@ async def _gather_audio_once(
     )
 
 
-async def send_audio():
+async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
     task_id = str(uuid.uuid1())
     started_at = time.time()
-    machine = TranscriptionTaskMachine(task_id, Cosmic.queue_out)
+    machine = TranscriptionTaskMachine(
+        task_id, Cosmic.queue_out, recording_mode=recording_mode
+    )
     await machine.begin()
     get_tsf_speech_tip_bridge().reset_route_log()
     message_queued = False

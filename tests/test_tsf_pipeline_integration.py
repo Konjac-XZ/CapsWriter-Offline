@@ -16,6 +16,7 @@ from src.provider.domain import (
     TranscriptionTiming,
 )
 from src.transcribe.events import (
+    RecordingMode,
     TranscriptionCancelledEvent,
     TranscriptionEmptyEvent,
     TranscriptionFailureEvent,
@@ -217,6 +218,50 @@ def test_final_commit_gates_history_stats_and_completion_sound(monkeypatch):
     )
     assert bridge.commits == [("task", "final text")]
     assert recorded and played == [True]
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_translation_commits_or_falls_back_without_history_or_cleanup(
+    monkeypatch, failure: bool
+):
+    now = time.time()
+    bridge = FakeBridge()
+    bridge.owned = "task"
+    history = []
+    monkeypatch.setattr(
+        pipeline, "record_finalized_text", lambda *args, **kwargs: history.append(args)
+    )
+    monkeypatch.setattr(
+        pipeline, "record_input_characters", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        pipeline, "regex_replace", lambda _text: pytest.fail("cleanup ran")
+    )
+    monkeypatch.setattr(pipeline.Config, "save_audio", False)
+    monkeypatch.setattr(pipeline.Config, "save_markdown", False)
+    monkeypatch.setattr("src.keyboard.play_music.play_completion_sound", lambda: None)
+
+    async def translate(_text, *, on_text):
+        await on_text(" Hello  ")
+        if failure:
+            raise RuntimeError("provider failed")
+        return " Hello  "
+
+    monkeypatch.setattr(pipeline, "translate_text", translate)
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="你好",
+            recording_mode=RecordingMode.TRANSLATE,
+        ),
+        bridge,
+    )
+    assert bridge.commits == [("task", "你好" if failure else "Hello")]
+    assert history == []
+    assert bridge.revisions[0][2] is CompositionStyle.TRANSCRIPTION
+    assert any(style is CompositionStyle.POLISHING for _, _, style in bridge.revisions)
 
 
 def test_final_output_constraint_removes_only_sentence_end_punctuation():

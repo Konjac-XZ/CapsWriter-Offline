@@ -16,6 +16,7 @@ from src.provider.domain import (
     TranscriptionTiming,
 )
 from src.transcribe.events import (
+    RecordingMode,
     TranscriptionCancelledEvent,
     TranscriptionEmptyEvent,
     TranscriptionEvent,
@@ -57,10 +58,12 @@ class TranscriptionTaskMachine:
         queue: asyncio.Queue[TranscriptionEvent],
         *,
         model: Mapping[str, Any] | None = None,
+        recording_mode: RecordingMode = RecordingMode.POLISH,
     ) -> None:
         self.task_id = task_id
         self._queue = queue
         self._model = dict(model or {})
+        self._recording_mode = recording_mode
         self._state = TranscriptionTaskState.CREATED
         self._last_revision = ""
         self._first_revision_at: float | None = None
@@ -154,6 +157,7 @@ class TranscriptionTaskMachine:
                     task_id=self.task_id,
                     model=model,
                     text=result.text,
+                    recording_mode=self._recording_mode,
                     timing=result.timing,
                     recording_stopped_at=recording_stopped_at,
                     audio_duration_seconds=audio_duration_seconds,

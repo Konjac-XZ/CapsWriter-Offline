@@ -26,6 +26,7 @@ from src.transcribe.context_builder import (
     build_recognition_context,
     build_recognition_options,
 )
+from src.transcribe.context_capture import AsrContextCapturePolicy
 from src.provider.provider_settings import (
     get_bool as ps_get_bool,
     get_str as ps_get_str,
@@ -81,6 +82,13 @@ class TranscriptionProvider(ABC):
         ):
             modes.add(InputMode.LIVE_AUDIO)
         return frozenset(modes)
+
+    def context_capture_policy(
+        self, model: ResolvedModel
+    ) -> AsrContextCapturePolicy | None:
+        """Describe whether shared ASR context should be captured for this model."""
+        del model
+        return None
 
     def resolve_execution_plan(self, model: ResolvedModel) -> ExecutionPlan:
         """Resolve the concrete backend profile for one immutable model."""
@@ -542,6 +550,27 @@ class QwenAudioProvider(TranscriptionProvider):
     def name(self) -> str:
         return "qwen-audio"
 
+    def context_capture_policy(
+        self, model: ResolvedModel
+    ) -> AsrContextCapturePolicy | None:
+        from src.transcribe.qwen_audio.qwen_audio_transcribe_http import (
+            get_asr_context_capture_timeout_seconds,
+            get_asr_history_max_messages,
+            should_use_asr_context,
+            should_use_asr_history,
+            should_use_asr_textbox,
+        )
+
+        with use_resolved_model(model):
+            if not should_use_asr_context():
+                return None
+            return AsrContextCapturePolicy(
+                timeout_seconds=get_asr_context_capture_timeout_seconds(),
+                history_enabled=should_use_asr_history(),
+                history_max_messages=get_asr_history_max_messages(),
+                textbox_enabled=should_use_asr_textbox(),
+            )
+
     def supports_streaming_input(self) -> bool:
         from src.transcribe.qwen_audio.qwen_audio_transcribe_sdk import (
             should_use_realtime,
@@ -631,8 +660,15 @@ class GeminiProvider(TranscriptionProvider):
     def name(self) -> str:
         return "gemini"
 
+    @staticmethod
+    def _api_surface(model: ResolvedModel) -> str:
+        surface = str(model.settings.get("api_surface", "generate_content")).strip()
+        if surface not in {"generate_content", "interactions"}:
+            raise ValueError(f"Unsupported Gemini API surface: {surface!r}")
+        return surface
+
     def resolve_execution_plan(self, model: ResolvedModel) -> ExecutionPlan:
-        if model.upstream_model == "gemini-3.5-transcribe":
+        if self._api_surface(model) == "interactions":
             return ExecutionPlan.single(
                 adapter_type=self.name(),
                 endpoint=model.input_mode.value,
@@ -646,7 +682,7 @@ class GeminiProvider(TranscriptionProvider):
     ) -> TranscriptionResult:
         projections = request.extensions.backend_projections
         projection = projections[0] if len(projections) == 1 else None
-        if request.model.upstream_model == "gemini-3.5-transcribe":
+        if self._api_surface(request.model) == "interactions":
             from src.transcribe.gemini.gemini_interactions_http import (
                 transcribe_with_retries as interactions_transcribe,
             )
@@ -919,3 +955,9 @@ def make_provider(kind: str) -> TranscriptionProvider:
     if provider_class is None:
         raise ValueError(f"Unknown transcription provider adapter: {kind!r}")
     return provider_class()
+
+
+def context_capture_policy_for_model(
+    model: ResolvedModel,
+) -> AsrContextCapturePolicy | None:
+    return make_provider(model.adapter_type).context_capture_policy(model)

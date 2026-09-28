@@ -319,6 +319,13 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
             update_llm_prompt,
             str(payload.get("text", "")),
         )
+    if command == "set_translation_prompt":
+        from src.gui_api.configuration import update_translation_prompt
+
+        return await asyncio.to_thread(
+            update_translation_prompt,
+            str(payload.get("text", "")),
+        )
     if command == "set_llm_model":
         return await asyncio.to_thread(
             update_llm_model,
@@ -417,7 +424,13 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         if Cosmic.on:
             finish_task()
         else:
-            launch_task()
+            from src.transcribe.events import RecordingMode
+
+            launch_task(
+                RecordingMode.TRANSLATE
+                if shortcut.casefold() == "f16"
+                else RecordingMode.POLISH
+            )
         return {"accepted": True, "recording": bool(Cosmic.on)}
     if command == "clear_history":
         from src.polish.llm_polish import clear_finalized_history

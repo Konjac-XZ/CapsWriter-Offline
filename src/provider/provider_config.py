@@ -23,70 +23,6 @@ from src.provider.domain import (
 
 
 _LOGGER = logging.getLogger("capswriter.provider.config")
-_QWEN_AUDIO_3_1_FILE = "qwen-audio-3.1-asr-flash"
-_QWEN_AUDIO_3_1_STREAMING = "qwen-audio-3.1-asr-flash-streaming"
-_QWEN_AUDIO_3_1_MESSAGE = "qwen-audio-3.1-asr-flash-message"
-
-
-def _add_qwen_audio_3_1_model(provider: ProviderConfig) -> None:
-    if provider.type not in {
-        "qwen-audio",
-        "qwen-audio-3",
-        "qwen_audio_3",
-        "qwen_audio",
-        "alibaba_qwen_audio_3",
-    }:
-        return
-    upstream_models = {model.upstream_model for model in provider.models.values()}
-    if _QWEN_AUDIO_3_1_FILE not in upstream_models:
-        provider.models[_QWEN_AUDIO_3_1_FILE] = ModelConfig(
-            id=_QWEN_AUDIO_3_1_FILE,
-            name="Qwen Audio 3.1 ASR Flash",
-            upstream_model=_QWEN_AUDIO_3_1_FILE,
-            settings={},
-            modes={
-                InputMode.FILE_UPLOAD: ModeConfig(
-                    {"model": _QWEN_AUDIO_3_1_FILE, "realtime": False}
-                ),
-                InputMode.LIVE_AUDIO: ModeConfig(
-                    {"model": _QWEN_AUDIO_3_1_STREAMING, "realtime": True}
-                ),
-            },
-        )
-    if _QWEN_AUDIO_3_1_MESSAGE not in upstream_models:
-        provider.models[_QWEN_AUDIO_3_1_MESSAGE] = ModelConfig(
-            id=_QWEN_AUDIO_3_1_MESSAGE,
-            name="Qwen Audio 3.1 ASR Flash Message",
-            upstream_model=_QWEN_AUDIO_3_1_MESSAGE,
-            settings={},
-            modes={
-                InputMode.LIVE_AUDIO: ModeConfig(
-                    {"model": _QWEN_AUDIO_3_1_MESSAGE, "realtime": True}
-                ),
-            },
-            default_mode=InputMode.LIVE_AUDIO,
-        )
-
-
-def _add_gemini_transcribe_model(provider: ProviderConfig) -> None:
-    if provider.type not in {"gemini", "google-gemini", "google"}:
-        return
-    upstream = "gemini-3.5-transcribe"
-    if not any(model.upstream_model == upstream for model in provider.models.values()):
-        provider.models[upstream] = ModelConfig(
-            id=upstream,
-            name="Gemini 3.5 Transcribe",
-            upstream_model=upstream,
-            settings={
-                "model": upstream,
-                "base_url": "https://generativelanguage.googleapis.com",
-                "interactions_timeout_seconds": 300,
-                "transcription_mode": "smart",
-                "custom_vocabulary_limit": 100,
-            },
-            modes={InputMode.FILE_UPLOAD: ModeConfig()},
-        )
-    provider.hidden = False
 
 
 class PromptManager:
@@ -270,8 +206,6 @@ class ProviderManager:
 
                 provider_id = yaml_file.stem
                 provider = self._parse_provider(provider_id, data)
-                _add_qwen_audio_3_1_model(provider)
-                _add_gemini_transcribe_model(provider)
 
                 self.providers[provider_id] = provider
 

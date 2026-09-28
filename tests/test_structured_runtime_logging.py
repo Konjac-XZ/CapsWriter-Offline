@@ -84,6 +84,24 @@ def test_record_listener_receives_persisted_canonical_record(logging_session) ->
     )
 
 
+def test_log_event_can_persist_without_forwarding_to_gui(logging_session) -> None:
+    observed: list[Mapping[str, object]] = []
+    logging_session.set_record_listener(observed.append)
+
+    event_id = runtime_logging.log_event(
+        logging_session.logger,
+        "WARNING",
+        "test.direct_gui_event",
+        "sent separately to GUI",
+        forward_to_gui=False,
+    )
+
+    assert observed == []
+    assert f"event_id={event_id}" in logging_session.current_text_path.read_text(
+        encoding="utf-8"
+    )
+
+
 def test_gui_and_file_thresholds_filter_independently(logging_session) -> None:
     observed: list[Mapping[str, object]] = []
     logging_session.set_record_listener(observed.append)

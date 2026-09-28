@@ -11,6 +11,7 @@ from src.provider.domain import (
     TranscriptionTiming,
 )
 from src.transcribe.events import (
+    RecordingMode,
     TranscriptionFinalEvent,
     TranscriptionRevisionEvent,
 )
@@ -83,5 +84,22 @@ def test_file_fallback_discards_first_text_time_from_failed_stream():
         final = await queue.get()
         assert isinstance(final, TranscriptionFinalEvent)
         assert final.first_text_at == 13.0
+
+    asyncio.run(scenario())
+
+
+def test_translation_mode_survives_transcription_event():
+    async def scenario():
+        queue = asyncio.Queue()
+        machine = TranscriptionTaskMachine(
+            "task", queue, recording_mode=RecordingMode.TRANSLATE
+        )
+        await machine.begin()
+        await machine.emit_result(
+            TranscriptionResult.success("你好", TranscriptionTiming(1.0, 2.0, 3.0))
+        )
+        event = await queue.get()
+        assert isinstance(event, TranscriptionFinalEvent)
+        assert event.recording_mode is RecordingMode.TRANSLATE
 
     asyncio.run(scenario())

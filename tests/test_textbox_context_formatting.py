@@ -304,6 +304,17 @@ class TextboxContextFormattingTest(unittest.TestCase):
             "prompt": "",
             "textbox_context": {"enabled": False},
             "smart_quotes": {"enabled": False},
+            "litellm": {
+                "model_profiles": {
+                    "openai/mimo-v2.5": {
+                        "thinking_location": "extra_body",
+                        "foreground": {
+                            "reasoning_effort": None,
+                            "extra_body": {"thinking": {"type": "disabled"}},
+                        },
+                    }
+                }
+            },
         }
 
         with (

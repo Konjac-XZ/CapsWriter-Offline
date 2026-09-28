@@ -71,14 +71,15 @@ def test_hard_warning_is_logged_each_time_and_gui_is_rate_limited(
     monkeypatch,
 ) -> None:
     logged: list[str] = []
+    forwarded: list[bool] = []
     gui: list[str] = []
-    monkeypatch.setattr(
-        ttft_monitor,
-        "log_event",
-        lambda _logger, _level, event, _message, **_fields: (
-            logged.append(event) or event
-        ),
-    )
+
+    def capture_log(_logger, _level, event, _message, **fields):
+        logged.append(event)
+        forwarded.append(fields.pop("forward_to_gui"))
+        return event
+
+    monkeypatch.setattr(ttft_monitor, "log_event", capture_log)
     monkeypatch.setattr(
         ttft_monitor,
         "gui_log_event",
@@ -90,6 +91,7 @@ def test_hard_warning_is_logged_each_time_and_gui_is_rate_limited(
     for now in (0.0, 100.0, 601.0):
         monitor.hard_limit_reached(key, elapsed_ms=5000.0, now=now)
     assert logged == ["polish.ttft_hard_limit_reached"] * 3
+    assert forwarded == [False] * 3
     assert gui == ["polish.ttft_hard_limit_reached"] * 2
 
 

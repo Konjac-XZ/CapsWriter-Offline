@@ -6,6 +6,7 @@ import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Mapping, TypeAlias
 
 from src.provider.domain import (
@@ -14,6 +15,11 @@ from src.provider.domain import (
     TranscriptionRevision,
     TranscriptionTiming,
 )
+
+
+class RecordingMode(StrEnum):
+    POLISH = "polish"
+    TRANSLATE = "translate"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +42,7 @@ class TranscriptionRevisionEvent(TranscriptionEventBase):
 @dataclass(frozen=True, slots=True)
 class TranscriptionFinalEvent(TranscriptionEventBase):
     text: str = ""
+    recording_mode: RecordingMode = RecordingMode.POLISH
     timing: TranscriptionTiming | None = None
     recording_stopped_at: float | None = None
     audio_duration_seconds: float | None = None

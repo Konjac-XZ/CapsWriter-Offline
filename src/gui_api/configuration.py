@@ -16,9 +16,11 @@ from src.polish.context_settings import (
 from src.polish.llm_polish import (
     get_polish_model_name,
     get_polish_prompt_text,
+    get_translation_prompt_text,
     is_llm_polish_enabled,
     update_polish_model_name,
     update_polish_prompt_text,
+    update_translation_prompt_text,
 )
 from src.polish.vision_context import (
     is_vision_context_enabled,
@@ -40,6 +42,7 @@ def get_configuration_snapshot() -> dict[str, object]:
         "provider_name": active.provider_name if active is not None else None,
         "asr_prompt": provider_manager.get_provider_prompt() if active else "",
         "llm_prompt": get_polish_prompt_text(),
+        "translation_prompt": get_translation_prompt_text(),
         "llm_model": get_polish_model_name(),
         "llm_enabled": is_llm_polish_enabled(),
         "history_context_enabled": get_history_context_enabled(default=False),
@@ -66,6 +69,12 @@ def update_asr_prompt(provider_id: str, text: str) -> dict[str, object]:
 def update_llm_prompt(text: str) -> dict[str, object]:
     if not update_polish_prompt_text(text):
         raise OSError("failed to persist the LLM prompt")
+    return {"apply_mode": "immediate"}
+
+
+def update_translation_prompt(text: str) -> dict[str, object]:
+    if not update_translation_prompt_text(text):
+        raise OSError("failed to persist the translation prompt")
     return {"apply_mode": "immediate"}
 
 

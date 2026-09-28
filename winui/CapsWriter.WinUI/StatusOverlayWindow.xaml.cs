@@ -307,6 +307,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             "transcribing" => "转录中",
             "retrieving" => "检索中",
             "polishing" => "润色中",
+            "translating" => "翻译中",
             _ => "正在监听",
         };
         SolidColorBrush stateBackground = state switch
@@ -314,6 +315,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             "transcribing" => new(Windows.UI.Color.FromArgb(235, 166, 111, 0)),
             "retrieving" => _retrievingBackground,
             "polishing" => _polishingBackground,
+            "translating" => _polishingBackground,
             _ => _listeningBackground,
         };
         StatusPane.Background = stateBackground;

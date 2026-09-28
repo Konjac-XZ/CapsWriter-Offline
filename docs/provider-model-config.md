@@ -16,28 +16,35 @@ display names without making the selection ambiguous.
 ## Gemini 3.5 Transcribe
 
 Select `Gemini 3.5 Transcribe · Google Gemini` after setting `GEMINI_API_KEY`
-or `GOOGLE_API_KEY`. The provider catalog adds this model to an existing
-`config/providers/gemini.yaml` automatically and makes it visible. The added
-model uses Google's public `https://generativelanguage.googleapis.com`
-endpoint, even when the older Gemini Flash entry uses a private proxy.
-To route this model through a proxy, declare it explicitly with a `base_url`
-that supports both `/upload/v1beta/files` and `/v1beta/interactions`:
+or `GOOGLE_API_KEY`. Add the following entry to `config/providers/gemini.yaml`
+and set `hidden: false` to show the provider. The model uses Google's public
+`https://generativelanguage.googleapis.com` endpoint, even when the older
+Gemini Flash entry uses a private proxy. To route this model through a proxy,
+change its `base_url` to an endpoint that supports both `/upload/v1beta/files`
+and `/v1beta/interactions`:
 
 ```yaml
+hidden: false
 settings:
   api_key: ${GEMINI_API_KEY}
-  base_url: https://generativelanguage.googleapis.com
-  interactions_timeout_seconds: 300
 models:
   gemini-3.5-transcribe:
     name: Gemini 3.5 Transcribe
     upstream_model: gemini-3.5-transcribe
     settings:
+      api_surface: interactions
+      model: gemini-3.5-transcribe
+      base_url: https://generativelanguage.googleapis.com
+      interactions_timeout_seconds: 300
       transcription_mode: smart
       custom_vocabulary_limit: 100
     modes:
       file_upload: {}
 ```
+
+`api_surface: interactions` selects both the Interactions API transport and its
+ASR capability profile. Omitted `api_surface` uses the older `generateContent`
+path. Unknown values are rejected when the model is resolved.
 
 The adapter uploads a completed recording through the Gemini Files API,
 submits its URI to the Interactions API, reads `output_text`, and deletes the

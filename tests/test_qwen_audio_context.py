@@ -4,6 +4,8 @@ import time
 from types import SimpleNamespace
 from typing import cast
 
+import pytest
+
 from src.audio import send_audio
 from src.polish import llm_polish
 from src.polish import context_providers
@@ -19,6 +21,7 @@ from src.provider.domain import (
 from src.transcribe.events import TranscriptionFinalEvent
 from src.transcribe.contracts import RecognitionContext, TextContextKind
 from src.transcribe.qwen_audio import qwen_audio_transcribe_http as qwen_audio
+from src.transcribe.providers import context_capture_policy_for_model
 
 
 def _enable_context(monkeypatch):
@@ -28,6 +31,83 @@ def _enable_context(monkeypatch):
     monkeypatch.setattr(qwen_audio, "get_asr_history_max_chars", lambda: 400)
     monkeypatch.setattr(qwen_audio, "should_use_asr_textbox", lambda: True)
     monkeypatch.setattr(qwen_audio, "get_asr_textbox_max_chars", lambda: 400)
+
+
+@pytest.mark.parametrize(
+    "provider_type",
+    [
+        "qwen-audio",
+        "qwen_audio_3",
+        "qwen-audio-3",
+        "qwen_audio",
+        "alibaba_qwen_audio_3",
+    ],
+)
+def test_asr_context_policy_accepts_qwen_provider_aliases(provider_type):
+    model = cast(
+        ResolvedModel,
+        SimpleNamespace(
+            adapter_type=provider_type,
+            settings={
+                "asr_context": {
+                    "enabled": True,
+                    "capture_timeout_ms": 125,
+                    "history": {"enabled": True, "max_messages": 3},
+                    "textbox": {"enabled": False},
+                }
+            },
+        ),
+    )
+
+    policy = context_capture_policy_for_model(model)
+
+    assert policy is not None
+    assert policy.timeout_seconds == 0.125
+    assert policy.history_max_messages == 3
+    assert policy.textbox_enabled is False
+
+
+def test_asr_context_policy_respects_disabled_setting():
+    model = cast(
+        ResolvedModel,
+        SimpleNamespace(
+            adapter_type="qwen_audio_3",
+            settings={"asr_context": {"enabled": False}},
+        ),
+    )
+
+    assert context_capture_policy_for_model(model) is None
+
+
+def test_context_prefetch_keeps_recording_model_after_active_selection_changes(
+    monkeypatch,
+):
+    model = cast(
+        ResolvedModel,
+        SimpleNamespace(
+            adapter_type="qwen_audio_3",
+            settings={"asr_context": {"enabled": True, "textbox": {"enabled": False}}},
+        ),
+    )
+    captured = {}
+    marker = object()
+
+    def prepare(**kwargs):
+        captured.update(kwargs)
+        return marker
+
+    monkeypatch.setattr(llm_polish, "is_llm_polish_enabled", lambda: False)
+    monkeypatch.setattr(llm_polish, "_cfg", lambda: {"textbox_context": {}})
+    monkeypatch.setattr(llm_polish, "_prepare_polish_request_context", prepare)
+    monkeypatch.setattr(
+        "src.provider.provider_config.provider_manager.get_active_model",
+        lambda: cast(
+            ResolvedModel, SimpleNamespace(adapter_type="openai", settings={})
+        ),
+    )
+
+    assert asyncio.run(llm_polish.prefetch_request_context(model)) is marker
+    assert captured["asr_model"] is model
 
 
 def test_asr_context_uses_four_history_messages_and_one_textbox(monkeypatch):
@@ -275,9 +355,15 @@ def test_asr_context_timeout_does_not_cancel_shared_capture(monkeypatch):
             return "context"
 
         task = asyncio.create_task(slow_capture())
-        context, timed_out = await send_audio._await_qwen_asr_context(
+        context, timed_out = await send_audio._await_asr_context(
             task,
-            cast(ResolvedModel, SimpleNamespace(adapter_type="qwen-audio")),
+            cast(
+                ResolvedModel,
+                SimpleNamespace(
+                    adapter_type="qwen-audio",
+                    settings={"asr_context": {"enabled": True}},
+                ),
+            ),
         )
         assert context is None
         assert timed_out is True
@@ -304,7 +390,7 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
 
     monkeypatch.setattr(
         send_audio,
-        "_await_qwen_asr_context",
+        "_await_asr_context",
         lambda task, _model: _resolved_context(task, marker),
     )
     monkeypatch.setattr(send_audio, "should_polish_text", lambda text: False)
