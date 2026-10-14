@@ -48,6 +48,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly Stopwatch _elapsed = new();
     private readonly List<StatusOverlayWindow> _otherDisplayOverlays = [];
+    private ScreenGlowOverlay? _screenGlow;
     private double _targetLevel;
     private double _displayLevel;
     private long _lastRenderTimestamp;
@@ -322,6 +323,21 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         StatusPane.Background = stateBackground;
         AbandonPane.Background = stateBackground;
         _isListeningVisible = state == "listening";
+        try
+        {
+            _screenGlow ??= new ScreenGlowOverlay(((App)Application.Current).LightingEffects);
+            _screenGlow.SetStage(state);
+            _screenGlow.ShowAtCursor();
+        }
+        catch (Exception exception)
+        {
+            _client.ReportLocalException(
+                "transcription.screen_glow_failed",
+                "屏幕边缘光效启动失败",
+                exception);
+            _screenGlow?.Dispose();
+            _screenGlow = null;
+        }
         _isClipping = false;
         LevelFill.Visibility = _isListeningVisible ? Visibility.Visible : Visibility.Collapsed;
         ResetLevelMeter();
@@ -400,6 +416,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
     private void HideOverlay()
     {
+        _screenGlow?.Hide();
         _timer.Stop();
         _elapsed.Reset();
         _isListeningVisible = false;
@@ -466,6 +483,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             _displayLevel = _targetLevel;
         }
         LevelScaleTransform.ScaleX = _displayLevel;
+        _screenGlow?.SetLevel(_displayLevel);
     }
 
     private void Timer_Tick(object? sender, object e)
@@ -523,6 +541,8 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             return;
         }
         _disposed = true;
+        _screenGlow?.Dispose();
+        _screenGlow = null;
         _client.StatusOverlayReceived -= Client_StatusOverlayReceived;
         lock (_levelDispatchLock)
         {

@@ -1,0 +1,366 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.UI.Xaml;
+using CapsWriter_WinUI.Services;
+
+namespace CapsWriter_WinUI;
+
+// Small layered edge windows keep the desktop clickable, including across
+// process boundaries, without allocating a monitor-sized animation surface.
+internal sealed class ScreenGlowOverlay : IDisposable
+{
+    private const double FadeInSeconds = 0.12;
+    private const double FadeOutSeconds = 0.132;
+    private const double StageColorBlend = 0.2;
+    private static readonly (int R, int G, int B)[] ListeningColors =
+        [(52, 140, 255), (135, 74, 255), (255, 66, 176), (255, 135, 72), (255, 72, 147), (86, 92, 255)];
+    private static readonly (int R, int G, int B)[] TranscribingColors =
+        [(240, 185, 56), (255, 214, 92), (104, 149, 230), (255, 202, 72), (235, 161, 51), (159, 117, 211)];
+    private static readonly (int R, int G, int B)[] RetrievingColors =
+        [(35, 126, 230), (74, 170, 255), (157, 105, 220), (49, 144, 245), (77, 195, 236), (90, 113, 225)];
+    private static readonly (int R, int G, int B)[] PolishingColors =
+        [(36, 162, 107), (83, 203, 145), (68, 151, 225), (49, 182, 122), (115, 214, 156), (83, 182, 192)];
+    private static readonly (int R, int G, int B)[] TranslatingColors =
+        [(139, 91, 211), (179, 120, 237), (74, 151, 235), (156, 100, 223), (209, 118, 196), (132, 108, 230)];
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
+    private readonly List<EdgeSurface> _edges = [];
+    private readonly Stopwatch _clock = new();
+    private readonly int[] _palette = new int[1024];
+    private double _level;
+    private double _opacity;
+    private double _fadeProgress;
+    private long _lastRenderTimestamp;
+    private long _lastPaletteTimestamp;
+    private readonly (double R, double G, double B)[] _colors = new (double, double, double)[6];
+    private (int R, int G, int B)[] _targetColors = ListeningColors;
+    private string _stage = "listening";
+    private bool _visible;
+    private bool _disposed;
+    private readonly LightingEffectsSettings _settings;
+
+    public ScreenGlowOverlay(LightingEffectsSettings settings)
+    {
+        _settings = settings;
+        _settings.Changed += Settings_Changed;
+        _timer.Tick += Render;
+    }
+
+    private void Settings_Changed(object? sender, EventArgs args)
+    {
+        if (!_settings.Current.Enabled) Hide();
+        foreach (EdgeSurface edge in _edges) edge.SetWidth(_settings.Current.Width);
+        _lastPaletteTimestamp = 0;
+    }
+
+    public void ShowAtCursor()
+    {
+        if (_visible || _disposed || !_settings.Current.Enabled)
+        {
+            return;
+        }
+        GetCursorPos(out NativePoint cursor);
+        nint monitor = MonitorFromPoint(cursor, 2);
+        MonitorInfo info = new() { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(monitor, ref info))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        ClearEdges();
+        int width = info.Monitor.Right - info.Monitor.Left;
+        int height = info.Monitor.Bottom - info.Monitor.Top;
+        double scale = 1;
+        if (GetDpiForMonitor(monitor, 0, out uint dpi, out _) == 0)
+        {
+            scale = dpi / 96.0;
+        }
+        int depth = Math.Min((int)(256 * scale), Math.Min(width, height) / 2);
+        try
+        {
+            _edges.Add(new EdgeSurface(info.Monitor, 0, 0, width, depth, scale));
+            _edges.Add(new EdgeSurface(info.Monitor, 0, height - depth, width, depth, scale));
+            _edges.Add(new EdgeSurface(info.Monitor, 0, depth, depth, height - 2 * depth, scale));
+            _edges.Add(new EdgeSurface(info.Monitor, width - depth, depth, depth, height - 2 * depth, scale));
+        }
+        catch
+        {
+            ClearEdges();
+            throw;
+        }
+        _visible = true;
+        foreach (EdgeSurface edge in _edges) edge.SetWidth(_settings.Current.Width);
+        _level = 0;
+        _opacity = 0;
+        _fadeProgress = 0;
+        _lastRenderTimestamp = 0;
+        _lastPaletteTimestamp = 0;
+        for (int i = 0; i < _colors.Length; i++)
+        {
+            var color = _targetColors[i];
+            _colors[i] = (color.R, color.G, color.B);
+        }
+        _clock.Restart();
+        Render(null, null!);
+        // Surface preparation happens while transparent, before fade timing starts.
+        _lastRenderTimestamp = Stopwatch.GetTimestamp();
+        _timer.Start();
+    }
+
+    public void SetLevel(double level) => _level = Math.Clamp(level, 0, 1);
+
+    public void SetStage(string stage)
+    {
+        if (_stage == stage) return;
+        _stage = stage;
+        // Keep flowing accent colors; most stops emphasize the current stage.
+        _targetColors = stage switch
+        {
+            "transcribing" => TranscribingColors,
+            "retrieving" => RetrievingColors,
+            "polishing" => PolishingColors,
+            "translating" => TranslatingColors,
+            _ => ListeningColors,
+        };
+        _level = 0;
+        _lastPaletteTimestamp = 0;
+    }
+
+    public void Hide()
+    {
+        if (!_visible) return;
+        _visible = false;
+        _lastRenderTimestamp = Stopwatch.GetTimestamp();
+    }
+
+    private void Render(object? sender, object args)
+    {
+        LightingEffectsPreferences settings = _settings.Current;
+        long now = Stopwatch.GetTimestamp();
+        double elapsed = _lastRenderTimestamp == 0 ? 0
+            : Stopwatch.GetElapsedTime(_lastRenderTimestamp, now).TotalSeconds;
+        _lastRenderTimestamp = now;
+        _fadeProgress = Math.Clamp(_fadeProgress + elapsed * settings.FadeSpeed
+            * (_visible ? 1 / FadeInSeconds : -1 / FadeOutSeconds), 0, 1);
+        _opacity = _fadeProgress * _fadeProgress * (3 - 2 * _fadeProgress);
+        if (!_visible && _fadeProgress == 0)
+        {
+            _timer.Stop();
+            _clock.Stop();
+            ClearEdges();
+            return;
+        }
+        double time = _clock.Elapsed.TotalSeconds;
+        double stageBlend = 1 - Math.Pow(1 - StageColorBlend, elapsed / 0.033 * settings.StageSpeed);
+        for (int i = 0; i < _colors.Length; i++)
+        {
+            var current = _colors[i];
+            var target = _targetColors[i];
+            _colors[i] = (current.R + (target.R - current.R) * stageBlend,
+                          current.G + (target.G - current.G) * stageBlend,
+                          current.B + (target.B - current.B) * stageBlend);
+        }
+        for (int i = 0; i < _palette.Length; i++)
+        {
+            double position = (i / (double)_palette.Length + time * 0.075) * _colors.Length;
+            int index = (int)position;
+            double blend = position - index;
+            blend = blend * blend * (3 - 2 * blend);
+            var a = _colors[index % _colors.Length];
+            var b = _colors[(index + 1) % _colors.Length];
+            int r = (int)(a.R + (b.R - a.R) * blend);
+            int g = (int)(a.G + (b.G - a.G) * blend);
+            int blue = (int)(a.B + (b.B - a.B) * blend);
+            _palette[i] = (r << 16) | (g << 8) | blue;
+        }
+        double intensity = _opacity * settings.Brightness / 100
+            * Math.Clamp(0.88 + 0.16 * _level + 0.1 * Math.Sin(time * 2.4), 0, 1);
+        // Color textures update at 30 Hz; native surface opacity updates at 60 Hz.
+        // Fading does not need to regenerate and copy every pixel each frame.
+        bool refreshPixels = _lastPaletteTimestamp == 0
+            || Stopwatch.GetElapsedTime(_lastPaletteTimestamp, now).TotalMilliseconds >= 33;
+        if (refreshPixels) _lastPaletteTimestamp = now;
+        foreach (EdgeSurface edge in _edges)
+        {
+            edge.Draw(_palette, intensity, refreshPixels);
+        }
+    }
+
+    private void ClearEdges()
+    {
+        foreach (EdgeSurface edge in _edges)
+        {
+            edge.Dispose();
+        }
+        _edges.Clear();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _settings.Changed -= Settings_Changed;
+        _timer.Stop();
+        _timer.Tick -= Render;
+        ClearEdges();
+    }
+
+    private sealed class EdgeSurface : IDisposable
+    {
+        private nint _window;
+        private nint _dc;
+        private nint _bitmap;
+        private nint _oldBitmap;
+        private nint _bits;
+        private readonly NativePoint _position;
+        private readonly NativeSize _size;
+        private readonly int[] _pixels;
+        private readonly byte[] _alpha;
+        private readonly ushort[] _colorIndices;
+        private readonly float[] _horizontalDistances;
+        private readonly float[] _verticalDistances;
+        private double _width;
+
+        public EdgeSurface(NativeRect bounds, int x, int y, int width, int height, double scale)
+        {
+            _position = new() { X = bounds.Left + x, Y = bounds.Top + y };
+            _size = new() { Width = width, Height = height };
+            _pixels = new int[width * height];
+            _alpha = new byte[_pixels.Length];
+            _colorIndices = new ushort[_pixels.Length];
+            _horizontalDistances = new float[_pixels.Length];
+            _verticalDistances = new float[_pixels.Length];
+            double screenWidth = bounds.Right - bounds.Left;
+            double screenHeight = bounds.Bottom - bounds.Top;
+            double perimeter = 2 * (screenWidth + screenHeight);
+            for (int row = 0; row < height; row++)
+            {
+                for (int column = 0; column < width; column++)
+                {
+                    double px = x + column + 0.5;
+                    double py = y + row + 0.5;
+                    double left = px, right = screenWidth - px;
+                    double top = py, bottom = screenHeight - py;
+                    int pixel = row * width + column;
+                    _horizontalDistances[pixel] = (float)(Math.Min(left, right) / scale);
+                    _verticalDistances[pixel] = (float)(Math.Min(top, bottom) / scale);
+                    double along = top <= Math.Min(Math.Min(left, right), bottom) ? px
+                        : right <= Math.Min(left, bottom) ? screenWidth + py
+                        : bottom <= left ? screenWidth + screenHeight + screenWidth - px
+                        : perimeter - py;
+                    _colorIndices[pixel] = (ushort)((int)(along / perimeter * 1024) % 1024);
+                }
+            }
+            try
+            {
+                // WS_EX_LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE.
+                _window = CreateWindowEx(0x080800A0, "STATIC", "CapsWriter screen glow", 0x80000000,
+                    _position.X, _position.Y, width, height, 0, 0, 0, 0);
+                _dc = CreateCompatibleDC(0);
+                BitmapInfo bitmapInfo = new()
+                {
+                    Size = 40, Width = width, Height = -height, Planes = 1, BitCount = 32,
+                };
+                _bitmap = CreateDIBSection(_dc, ref bitmapInfo, 0, out _bits, 0, 0);
+                if (_window == 0 || _dc == 0 || _bitmap == 0 || _bits == 0)
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                _oldBitmap = SelectObject(_dc, _bitmap);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void SetWidth(double width)
+        {
+            if (_width == width) return;
+            _width = width;
+            for (int i = 0; i < _alpha.Length; i++)
+            {
+                double horizontal = SoftFalloff(_horizontalDistances[i], width);
+                double vertical = SoftFalloff(_verticalDistances[i], width);
+                // Blend neighboring edges continuously instead of making a
+                // sharp diagonal join using the nearest edge's distance.
+                _alpha[i] = (byte)(255 * (1 - (1 - horizontal) * (1 - vertical)));
+            }
+        }
+
+        private static double SoftFalloff(double distance, double width)
+        {
+            if (distance >= width) return 0;
+            double normalized = distance / width;
+            double halo = 0.72 * Math.Exp(-Math.Pow(normalized / 0.31, 2))
+                + 0.12 * Math.Exp(-Math.Pow(normalized / 0.56, 2));
+            // Finish the tail smoothly before the edge surface ends. No
+            // opaque rim, clipped plateau, or abrupt inner boundary.
+            double taper = Math.Clamp((1 - normalized) / 0.2, 0, 1);
+            return halo * taper * taper * (3 - 2 * taper);
+        }
+
+        public void Draw(int[] palette, double intensity, bool refreshPixels)
+        {
+            if (refreshPixels)
+            {
+                for (int i = 0; i < _pixels.Length; i++)
+                {
+                    if (_alpha[i] == 0)
+                    {
+                        _pixels[i] = 0;
+                        continue;
+                    }
+                    int alpha = _alpha[i];
+                    int color = palette[_colorIndices[i]];
+                    int r = ((color >> 16) & 255) * alpha / 255;
+                    int g = ((color >> 8) & 255) * alpha / 255;
+                    int b = (color & 255) * alpha / 255;
+                    _pixels[i] = (alpha << 24) | (r << 16) | (g << 8) | b;
+                }
+                Marshal.Copy(_pixels, 0, _bits, _pixels.Length);
+            }
+            NativePoint position = _position, source = default;
+            NativeSize size = _size;
+            BlendFunction blend = new() { SourceConstantAlpha = (byte)Math.Clamp(intensity * 255, 0, 255), AlphaFormat = 1 };
+            UpdateLayeredWindow(_window, 0, ref position, ref size, _dc, ref source, 0, ref blend, 2);
+            SetWindowPos(_window, new nint(-1), 0, 0, 0, 0, 0x0053);
+        }
+
+        public void Dispose()
+        {
+            if (_window != 0) { DestroyWindow(_window); _window = 0; }
+            if (_oldBitmap != 0 && _dc != 0) { SelectObject(_dc, _oldBitmap); _oldBitmap = 0; }
+            if (_bitmap != 0) { DeleteObject(_bitmap); _bitmap = 0; }
+            if (_dc != 0) { DeleteDC(_dc); _dc = 0; }
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct NativePoint { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct NativeSize { public int Width, Height; }
+    [StructLayout(LayoutKind.Sequential)] private struct NativeRect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct MonitorInfo { public int Size; public NativeRect Monitor, WorkArea; public uint Flags; }
+    [StructLayout(LayoutKind.Sequential)] private struct BitmapInfo
+    {
+        public uint Size; public int Width, Height; public ushort Planes, BitCount;
+        public uint Compression, SizeImage; public int XPelsPerMeter, YPelsPerMeter;
+        public uint ClrUsed, ClrImportant;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct BlendFunction
+    {
+        public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat;
+    }
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out NativePoint point);
+    [DllImport("user32.dll")] private static extern nint MonitorFromPoint(NativePoint point, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool GetMonitorInfo(nint monitor, ref MonitorInfo info);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(nint monitor, int type, out uint x, out uint y);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern nint CreateWindowEx(uint exStyle, string className, string title, uint style, int x, int y, int width, int height, nint parent, nint menu, nint instance, nint parameter);
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(nint window);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(nint window, nint after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool UpdateLayeredWindow(nint window, nint destinationDc, ref NativePoint position, ref NativeSize size, nint sourceDc, ref NativePoint source, uint colorKey, ref BlendFunction blend, uint flags);
+    [DllImport("gdi32.dll")] private static extern nint CreateCompatibleDC(nint dc);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(nint dc);
+    [DllImport("gdi32.dll")] private static extern nint SelectObject(nint dc, nint value);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint value);
+    [DllImport("gdi32.dll", SetLastError = true)] private static extern nint CreateDIBSection(nint dc, ref BitmapInfo info, uint usage, out nint bits, nint section, uint offset);
+}

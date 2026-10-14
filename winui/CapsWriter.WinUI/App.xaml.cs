@@ -27,6 +27,7 @@ public partial class App : Application
     public PythonServiceClient ServiceClient { get; } = new();
     public LatestAudioPlayer AudioPlayer { get; } = new();
     public BluetoothRemoteService BluetoothRemote { get; } = new();
+    public LightingEffectsSettings LightingEffects { get; } = new();
 
     /// <summary>
     /// Initializes the singleton application object.  This is the first line of authored code

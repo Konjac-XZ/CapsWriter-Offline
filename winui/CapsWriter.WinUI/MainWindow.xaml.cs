@@ -174,7 +174,7 @@ public sealed partial class MainWindow : Window
                 "reflection" => typeof(ReflectionPage),
                 "tsf" => typeof(TsfPage),
                 "bluetooth_remote" => typeof(BluetoothRemotePage),
-                "diagnostics" => typeof(DiagnosticsPage),
+                "settings" => typeof(SettingsPage),
                 _ => throw new InvalidOperationException($"Unknown navigation item tag: {item.Tag}"),
             };
             if (NavFrame.CurrentSourcePageType != pageType)

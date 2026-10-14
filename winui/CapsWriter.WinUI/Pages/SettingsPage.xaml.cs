@@ -7,18 +7,30 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace CapsWriter_WinUI.Pages;
 
-public sealed partial class DiagnosticsPage : Page
+public sealed partial class SettingsPage : Page
 {
     private readonly PythonServiceClient _client;
+    private readonly LightingEffectsSettings _lighting;
+    private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromSeconds(4) };
+    private ScreenGlowOverlay? _preview;
+    private bool _previewActive;
+    private bool _synchronizingLighting = true;
     private bool _synchronizingLogLevel;
     private bool _logLevelRequestInFlight;
     private string _currentGuiLogLevel = "INFO";
     private string _currentFileLogLevel = "INFO";
+    private bool _synchronizingTrim = true;
+    private bool _trimRequestInFlight;
+    private bool _trimLongPauses = true;
+    private bool _trimSettingLoaded;
 
-    public DiagnosticsPage()
+    public SettingsPage()
     {
+        _lighting = ((App)Application.Current).LightingEffects;
         InitializeComponent();
         _client = ((App)Application.Current).ServiceClient;
+        _previewTimer.Tick += (_, _) => EndLightingPreview();
+        SynchronizeLighting();
     }
 
     private async void Page_Loaded(object sender, RoutedEventArgs e)
@@ -31,12 +43,114 @@ public sealed partial class DiagnosticsPage : Page
         }
         RootText.Text = RepositoryLocator.FindRoot() ?? "找不到仓库根目录";
         await RefreshLogLevelAsync(showError: false);
+        await RefreshTrimLongPausesAsync(showError: false);
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
+        EndLightingPreview();
+        _preview?.Dispose();
+        _preview = null;
         _client.SnapshotReceived -= Client_SnapshotReceived;
         _client.ConnectionStateChanged -= Client_ConnectionStateChanged;
+    }
+
+    private void SynchronizeLighting()
+    {
+        _synchronizingLighting = true;
+        LightingEffectsPreferences settings = _lighting.Current;
+        LightingEnabledToggle.IsOn = settings.Enabled;
+        LightingBrightnessSlider.Value = settings.Brightness;
+        LightingWidthSlider.Value = settings.Width;
+        LightingFadeSlider.Value = settings.FadeSpeed;
+        LightingStageSlider.Value = settings.StageSpeed;
+        LightingBrightnessValue.Text = $"{settings.Brightness:0}%";
+        LightingWidthValue.Text = $"{settings.Width:0}";
+        LightingFadeValue.Text = $"{settings.FadeSpeed:0.##}×";
+        LightingStageValue.Text = $"{settings.StageSpeed:0.##}×";
+        LightingControls.IsHitTestVisible = settings.Enabled;
+        LightingControls.Opacity = settings.Enabled ? 1 : 0.5;
+        LightingBrightnessSlider.IsEnabled = settings.Enabled;
+        LightingWidthSlider.IsEnabled = settings.Enabled;
+        LightingFadeSlider.IsEnabled = settings.Enabled;
+        LightingStageSlider.IsEnabled = settings.Enabled;
+        LightingPreviewButton.IsEnabled = settings.Enabled;
+        if (!settings.Enabled) EndLightingPreview();
+        _synchronizingLighting = false;
+    }
+
+    private void Lighting_Changed(object sender, RoutedEventArgs e) => SaveLighting();
+
+    private void Lighting_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e) =>
+        SaveLighting();
+
+    private void SaveLighting()
+    {
+        if (_synchronizingLighting) return;
+        try
+        {
+            _lighting.Update(new(
+                LightingEnabledToggle.IsOn,
+                LightingBrightnessSlider.Value,
+                LightingWidthSlider.Value,
+                LightingFadeSlider.Value,
+                LightingStageSlider.Value));
+        }
+        catch (Exception exception)
+        {
+            _client.ReportLocalException("settings.lighting_save_failed", "保存光效设置失败", exception);
+            ShowStatus("保存光效设置失败", InfoBarSeverity.Error);
+        }
+        SynchronizeLighting();
+    }
+
+    private void LightingPreview_Click(object sender, RoutedEventArgs e)
+    {
+        if (_previewActive)
+        {
+            EndLightingPreview();
+            return;
+        }
+        try
+        {
+            _preview ??= new ScreenGlowOverlay(_lighting);
+            _preview.SetStage((LightingPreviewStage.SelectedItem as ComboBoxItem)?.Tag as string ?? "listening");
+            _preview.ShowAtCursor();
+            _previewActive = true;
+            LightingPreviewButton.Content = "结束预览";
+            _previewTimer.Stop();
+            _previewTimer.Start();
+        }
+        catch (Exception exception)
+        {
+            EndLightingPreview();
+            _preview?.Dispose();
+            _preview = null;
+            _client.ReportLocalException("settings.lighting_preview_failed", "预览光效失败", exception);
+            ShowStatus("预览光效失败", InfoBarSeverity.Error);
+        }
+    }
+
+    private void EndLightingPreview()
+    {
+        _previewTimer.Stop();
+        _preview?.Hide();
+        _previewActive = false;
+        LightingPreviewButton.Content = "预览光效";
+    }
+
+    private void LightingReset_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            _lighting.Update(new());
+            SynchronizeLighting();
+        }
+        catch (Exception exception)
+        {
+            _client.ReportLocalException("settings.lighting_reset_failed", "重置光效设置失败", exception);
+            ShowStatus("重置光效设置失败", InfoBarSeverity.Error);
+        }
     }
 
     private void Client_SnapshotReceived(object? sender, ServiceSnapshot snapshot) =>
@@ -48,11 +162,13 @@ public sealed partial class DiagnosticsPage : Page
             if (_client.IsRunning)
             {
                 await RefreshLogLevelAsync(showError: false);
+                await RefreshTrimLongPausesAsync(showError: false);
             }
             else
             {
                 GuiLogLevelComboBox.IsEnabled = false;
                 FileLogLevelComboBox.IsEnabled = false;
+                TrimLongPausesToggle.IsEnabled = false;
             }
         });
 
@@ -68,15 +184,74 @@ public sealed partial class DiagnosticsPage : Page
         {
             await Task.WhenAll(
                 _client.RequestSnapshotAsync(),
-                RefreshLogLevelAsync(showError: true));
+                RefreshLogLevelAsync(showError: true),
+                RefreshTrimLongPausesAsync(showError: true));
         }
         catch (Exception exception)
         {
             string eventId = _client.ReportLocalException(
                 "diagnostics.refresh_failed",
-                "刷新诊断信息失败",
+                "刷新设置信息失败",
                 exception);
             ShowStatus($"刷新失败（事件 {eventId}）", InfoBarSeverity.Error);
+        }
+    }
+
+    private void SynchronizeTrimLongPauses()
+    {
+        _synchronizingTrim = true;
+        TrimLongPausesToggle.IsOn = _trimLongPauses;
+        _synchronizingTrim = false;
+        TrimLongPausesToggle.IsEnabled = _trimSettingLoaded && !_trimRequestInFlight && _client.IsRunning;
+    }
+
+    private async Task RefreshTrimLongPausesAsync(bool showError)
+    {
+        if (_trimRequestInFlight) return;
+        if (!_client.IsRunning)
+        {
+            TrimLongPausesToggle.IsEnabled = false;
+            return;
+        }
+        _trimRequestInFlight = true;
+        TrimLongPausesToggle.IsEnabled = false;
+        try
+        {
+            ConfigurationState configuration = await _client.GetConfigurationAsync();
+            _trimLongPauses = configuration.TrimLongPauses;
+            _trimSettingLoaded = true;
+        }
+        catch (Exception exception)
+        {
+            _trimSettingLoaded = false;
+            _client.ReportLocalException("settings.trim_read_failed", "读取缩短长停顿设置失败", exception);
+            if (showError) ShowStatus("读取缩短长停顿设置失败", InfoBarSeverity.Error);
+        }
+        finally
+        {
+            _trimRequestInFlight = false;
+            SynchronizeTrimLongPauses();
+        }
+    }
+
+    private async void TrimLongPauses_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_synchronizingTrim || _trimRequestInFlight) return;
+        _trimRequestInFlight = true;
+        TrimLongPausesToggle.IsEnabled = false;
+        try
+        {
+            _trimLongPauses = await _client.SetTrimLongPausesAsync(TrimLongPausesToggle.IsOn);
+        }
+        catch (Exception exception)
+        {
+            _client.ReportLocalException("settings.trim_save_failed", "保存缩短长停顿设置失败", exception);
+            ShowStatus("保存缩短长停顿设置失败", InfoBarSeverity.Error);
+        }
+        finally
+        {
+            _trimRequestInFlight = false;
+            SynchronizeTrimLongPauses();
         }
     }
 
