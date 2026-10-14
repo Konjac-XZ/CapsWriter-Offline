@@ -4,9 +4,9 @@ Microphone recordings uploaded as files are checked locally with Silero VAD
 v6.2.3 through CPU ONNX Runtime. A thinking pause never ends a recording.
 Successful live ASR sessions and general media-file transcription are unchanged.
 
-Non-speech gaps of at least 1.5 seconds are shortened to 0.5 seconds (250 ms on
-each side of speech). Leading or trailing non-speech of at least 1.5 seconds
-retains 250 ms next to speech. Shorter gaps and captured speech samples are
+Non-speech gaps of at least 1 second are shortened to 300 ms (150 ms on
+each side of speech). Leading or trailing non-speech of at least 1 second
+retains 150 ms next to speech. Shorter gaps and captured speech samples are
 preserved. The detector uses 16 kHz analysis audio, 512-sample frames, speech/exit
 thresholds 0.5/0.35, and 100 ms silence boundaries, with no minimum speech length.
 

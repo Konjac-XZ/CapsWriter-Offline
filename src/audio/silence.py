@@ -23,8 +23,8 @@ FRAME_SAMPLES = 512
 SPEECH_THRESHOLD = 0.5
 EXIT_THRESHOLD = 0.35
 BOUNDARY_SILENCE_MS = 100
-LONG_PAUSE_MS = 1500
-SPEECH_PAD_MS = 250
+LONG_PAUSE_MS = 1000
+SPEECH_PAD_MS = 150
 
 
 class DetectionStatus(StrEnum):
@@ -150,7 +150,7 @@ def speech_ranges(
 def retained_ranges(
     speech: Sequence[tuple[int, int]], sample_count: int, sample_rate: int
 ) -> tuple[tuple[int, int], ...]:
-    """Keep all short gaps and 250 ms on each side of a removed long gap."""
+    """Keep all short gaps and 150 ms on each side of a removed long gap."""
     if not speech:
         return ((0, sample_count),) if sample_count else ()
     merged: list[tuple[int, int]] = []

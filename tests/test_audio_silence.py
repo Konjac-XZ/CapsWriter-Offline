@@ -11,9 +11,9 @@ from src.audio.silence_model import model_path
 @pytest.mark.parametrize(
     "gap,expected",
     [
-        (1499, ((0, 3499),)),
-        (1500, ((0, 1250), (2250, 3500))),
-        (1501, ((0, 1250), (2251, 3501))),
+        (999, ((0, 2999),)),
+        (1000, ((0, 1150), (1850, 3000))),
+        (1001, ((0, 1150), (1851, 3001))),
     ],
 )
 def test_internal_pause_threshold(gap, expected):
@@ -23,9 +23,9 @@ def test_internal_pause_threshold(gap, expected):
     )
 
 
-@pytest.mark.parametrize("edge", [1499, 1500, 5000, 30000])
+@pytest.mark.parametrize("edge", [999, 1000, 5000, 30000])
 def test_leading_and_trailing_silence(edge):
-    expected = ((edge - 250, edge + 1250),) if edge >= 1500 else ((0, edge * 2 + 1000),)
+    expected = ((edge - 150, edge + 1150),) if edge >= 1000 else ((0, edge * 2 + 1000),)
     assert (
         silence.retained_ranges([(edge, edge + 1000)], edge * 2 + 1000, 1000)
         == expected
@@ -35,7 +35,7 @@ def test_leading_and_trailing_silence(edge):
 def test_short_gaps_and_overlapping_speech_are_merged_without_duplication():
     assert silence.retained_ranges(
         [(500, 1100), (1000, 1500), (1600, 1900), (3500, 4000)], 4500, 1000
-    ) == ((0, 2150), (3250, 4500))
+    ) == ((0, 2050), (3350, 4500))
 
 
 @pytest.mark.parametrize("sample_rate", [16000, 44100, 48000])
@@ -50,12 +50,12 @@ def test_compaction_retains_exact_original_samples(monkeypatch, sample_rate, cha
         silence, "speech_ranges", lambda *_: [(0, 16000), (64000, 96000)]
     )
     result = silence.prepare_audio(audio, sample_rate, trim_enabled=True)
-    pad = sample_rate // 4
+    pad = sample_rate * 150 // 1000
     expected = np.concatenate(
         (audio[: sample_rate + pad], audio[sample_rate * 4 - pad :])
     )
     assert result.status is DetectionStatus.SPEECH
-    assert result.submitted_duration_seconds == 3.5
+    assert result.submitted_duration_seconds == 3.3
     np.testing.assert_array_equal(result.audio, expected)
     np.testing.assert_array_equal(audio, original)
 
