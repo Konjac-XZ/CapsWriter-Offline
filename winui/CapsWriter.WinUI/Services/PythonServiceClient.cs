@@ -301,6 +301,18 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public Task<JsonElement> SetInputDeviceAsync(string deviceId, CancellationToken cancellationToken = default) =>
         SendCommandAsync("set_input_device", new { device_id = deviceId }, cancellationToken);
 
+    public async Task<bool> SetTrimLongPausesAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync("set_trim_long_pauses", new { enabled }, cancellationToken);
+        if (!result.TryGetProperty("enabled", out JsonElement confirmed)
+            || confirmed.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || confirmed.GetBoolean() != enabled)
+        {
+            throw new InvalidDataException("缩短长停顿设置确认失败");
+        }
+        return confirmed.GetBoolean();
+    }
+
     public async Task<ConfigurationState> GetConfigurationAsync(CancellationToken cancellationToken = default)
     {
         JsonElement result = await SendCommandAsync("get_configuration", null, cancellationToken);

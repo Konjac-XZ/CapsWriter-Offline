@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 
 from src.infra.runtime_logging import trace
+from src.infra.config import config as Config, save_trim_long_pauses
 from src.polish.context_settings import (
     get_active_textbox_state_enabled,
     get_history_context_enabled,
@@ -45,6 +46,7 @@ def get_configuration_snapshot() -> dict[str, object]:
         "translation_prompt": get_translation_prompt_text(),
         "llm_model": get_polish_model_name(),
         "llm_enabled": is_llm_polish_enabled(),
+        "trim_long_pauses": Config.trim_long_pauses,
         "history_context_enabled": get_history_context_enabled(default=False),
         "textbox_context_enabled": get_textbox_context_enabled(default=False),
         "active_textbox_state_enabled": get_active_textbox_state_enabled(default=False),
@@ -52,6 +54,11 @@ def get_configuration_snapshot() -> dict[str, object]:
         "vision_context_enabled": is_vision_context_enabled(),
         "lexicon_text": get_lexicon_editor_text(),
     }
+
+
+def update_trim_long_pauses(enabled: bool) -> dict[str, object]:
+    confirmed = save_trim_long_pauses(enabled)
+    return {"enabled": confirmed, "apply_mode": "next_recording"}
 
 
 def update_asr_prompt(provider_id: str, text: str) -> dict[str, object]:

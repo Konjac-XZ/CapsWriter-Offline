@@ -459,6 +459,9 @@ public sealed class TsfLoadedDllState
 
 public sealed class ConfigurationState
 {
+    [JsonPropertyName("trim_long_pauses")]
+    public bool TrimLongPauses { get; init; } = true;
+
     [JsonPropertyName("provider_id")]
     public string? ProviderId { get; init; }
 

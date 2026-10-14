@@ -244,12 +244,10 @@ def launch_task(recording_mode: RecordingMode = RecordingMode.POLISH):
     # 将开始标志放入队列
     if Cosmic.loop is None:
         return
+    from src.audio.recording import begin_recording, end_recording
+
     with _timed_step("launch:queue_begin"):
-        submit_coroutine_threadsafe(
-            Cosmic.queue_in.put({"type": "begin", "time": t1, "data": None}),
-            Cosmic.loop,
-            operation="shortcut.queue_begin",
-        )
+        begin_recording(t1)
 
     # Start the single queue consumer before the audio stream. If stream start
     # fails, the following cancel message is still consumed and cannot poison
@@ -260,12 +258,6 @@ def launch_task(recording_mode: RecordingMode = RecordingMode.POLISH):
             Cosmic.loop,
             operation="shortcut.send_audio",
         )
-
-    # Open the recording gate before starting a stopped stream so its first
-    # callback cannot be discarded. The begin message was submitted first and
-    # therefore stays ahead of callback data on the same asyncio loop.
-    Cosmic.on = t1
-    Cosmic.first_audio_seen = False
 
     try:
         with _timed_step("launch:stream_start"):
@@ -280,12 +272,7 @@ def launch_task(recording_mode: RecordingMode = RecordingMode.POLISH):
             key_to_stream_started_ms=max(0.0, (time.time() - t1) * 1000.0),
         )
     except Exception as exc:
-        Cosmic.on = False
-        submit_coroutine_threadsafe(
-            Cosmic.queue_in.put({"type": "cancel", "time": time.time(), "data": None}),
-            Cosmic.loop,
-            operation="shortcut.queue_cancel_after_stream_failure",
-        )
+        end_recording("cancel", time.time())
         _LOGGER.error(
             "无法启动麦克风录音流 error_type=%s",
             type(exc).__name__,
@@ -326,8 +313,10 @@ def launch_task(recording_mode: RecordingMode = RecordingMode.POLISH):
 
 def cancel_task():
     action_start = time.perf_counter()
+    from src.audio.recording import end_recording
+
     # 通知停止录音，关掉滚动条
-    Cosmic.on = False
+    end_recording("cancel", time.time())
     with _timed_step("cancel:status_stop"):
         status.stop()
     with _timed_step("cancel:overlay_hide"):
@@ -344,16 +333,6 @@ def cancel_task():
         with _timed_step("cancel:keyboard_play_pause"):
             keyboard.send("play/pause")
         unpause_needed = False
-
-    # 发送取消任务的消息到队列
-    if Cosmic.loop is None:
-        return
-    with _timed_step("cancel:queue_cancel"):
-        submit_coroutine_threadsafe(
-            Cosmic.queue_in.put({"type": "cancel", "time": time.time(), "data": None}),
-            Cosmic.loop,
-            operation="shortcut.queue_cancel",
-        )
 
     if Config.only_enable_microphones_when_pressed_record_shortcut:
         with _timed_step("cancel:stream_stop"):
@@ -408,7 +387,9 @@ def finish_task():
     action_start = time.perf_counter()
 
     # 通知停止录音，关掉滚动条
-    Cosmic.on = False
+    from src.audio.recording import end_recording
+
+    end_recording("finish", time.time())
     with _timed_step("finish:status_stop"):
         status.stop()
 
@@ -422,14 +403,6 @@ def finish_task():
     # queue consumer.
     with _timed_step("finish:overlay_show_transcribing"):
         _emit_status_overlay("show", "transcribing")
-    with _timed_step("finish:queue_finish"):
-        submit_coroutine_threadsafe(
-            Cosmic.queue_in.put(
-                {"type": "finish", "time": time.time(), "data": None},
-            ),
-            Cosmic.loop,
-            operation="shortcut.queue_finish",
-        )
 
     # 取消音频静音
     if Config.mute_other_audio:

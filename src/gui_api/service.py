@@ -214,6 +214,13 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         return {"session_constraint": await asyncio.to_thread(read_session_constraint)}
     if command == "get_configuration":
         return await asyncio.to_thread(get_configuration_snapshot)
+    if command == "set_trim_long_pauses":
+        from src.gui_api.configuration import update_trim_long_pauses
+
+        enabled = payload.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        return await asyncio.to_thread(update_trim_long_pauses, enabled)
     if command == "get_polish_history":
         from src.polish.llm_polish import get_finalized_history
 
@@ -401,9 +408,9 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         asyncio.create_task(retry_latest_audio(), name="native_gui_retry_latest")
         return {"accepted": True}
     if command in {"get_latest_audio", "get_latest_wav"}:
-        from src.audio.retry_cache import get_latest_audio_path
+        from src.audio.retry_cache import get_latest_playback_path
 
-        path = get_latest_audio_path()
+        path = get_latest_playback_path()
         return {"path": str(path) if path is not None else None}
     if command == "abandon_current":
         from src.keyboard.shortcut_handler import abandon_current_task

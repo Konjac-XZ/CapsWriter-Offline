@@ -532,7 +532,7 @@ def test_empty_streaming_result_continues_to_http_upload(monkeypatch):
                 transport={"streaming": True},
             )
 
-    async def fake_gather(_task_id, _machine):
+    async def fake_gather(_task_id, _machine, _options=None):
         now = time.time()
         return (
             np.zeros((4800, 1), dtype=np.float32),
@@ -579,6 +579,11 @@ def test_empty_streaming_result_continues_to_http_upload(monkeypatch):
         ),
     )
     monkeypatch.setattr(send_audio_module, "_submit_payload", fake_submit)
+    # This test exercises live-to-file fallback; VAD behavior has separate coverage.
+    monkeypatch.setattr(
+        "src.audio.silence.speech_probabilities",
+        lambda audio: [1.0] * ((len(audio) + 511) // 512),
+    )
     monkeypatch.setattr(
         send_audio_module,
         "log_exception",

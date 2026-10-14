@@ -9,6 +9,7 @@ dependencies = [
     "clipman==3.3.1",
     "numpy==1.26.4",
     "soxr==1.1.0",
+    "onnxruntime>=1.18,<2",
     "sounddevice==0.5.1",
     "websockets==13.1",
     "pypinyin==0.53.0",

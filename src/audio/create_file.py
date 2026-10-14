@@ -21,13 +21,27 @@ def create_file(
 
     folder_path = Path() / time_year / time_month / "assets"
     makedirs(folder_path, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=f"({time_ymdhms})", dir=folder_path)
+    compress = bool(shutil.which("ffmpeg") and Config.reduce_audio_files)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f"({time_ymdhms})",
+        suffix=".mp3" if compress else ".wav",
+        dir=folder_path,
+    )
     os.close(fd)
     file_path = Path(tmp_path)
 
-    if shutil.which("ffmpeg") and Config.reduce_audio_files:
+    try:
+        return file_path, _open_writer(file_path, channels, compress)
+    except BaseException:
+        file_path.unlink(missing_ok=True)
+        raise
+
+
+def _open_writer(
+    file_path: Path, channels: int, compress: bool
+) -> Union[Popen, Wave_write]:
+    if compress:
         # 用户已安装 ffmpeg，且设置使用减小音频文件，则输出到 mp3 文件
-        file_path = file_path.with_suffix(".mp3")
         # 构造ffmpeg命令行
         ffmpeg_command = [
             "ffmpeg",
@@ -40,8 +54,6 @@ def create_file(
             f"{channels}",
             "-i",
             "-",
-            "-af",
-            "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-55dB:detection=peak",
             "-b:a",
             "192k",
             file_path,
@@ -55,9 +67,8 @@ def create_file(
             stderr=DEVNULL,
         )
     else:  # 用户未安装 ffmpeg，则输出为 wav 格式
-        file_path = file_path.with_suffix(".wav")
         file = wave.open(str(file_path), "w")
         file.setnchannels(channels)
         file.setsampwidth(2)
         file.setframerate(48000)
-    return file_path, file
+    return file

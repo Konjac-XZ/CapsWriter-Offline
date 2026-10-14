@@ -10,6 +10,9 @@ toggle_textbox_context_shortcut = ""
 threshold = 0.3
 # 录音时长低于此阈值时取消任务
 
+trim_long_pauses = true
+# 文件上传前缩短至少 1.5 秒的停顿；完整录音仍保留，关闭此项仍检测无语音误触
+
 paste = true
 # 是否以写入剪切板然后模拟 Ctrl-V 粘贴的方式输出结果
 

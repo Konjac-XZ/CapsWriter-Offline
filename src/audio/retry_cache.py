@@ -43,11 +43,11 @@ _audio_levels_lock = threading.Lock()
 _audio_levels_cache_key: tuple[str, int, int] | None = None
 _audio_levels_cache_value: tuple[float, float] | None = None
 _RECORDING_PATTERN = re.compile(
-    r"^\d{8}T\d{6}\.\d{6}Z_[A-Za-z0-9_-]+\.(mp3|wav)$",
+    r"^\d{8}T\d{6}\.\d{6}Z_[A-Za-z0-9_-]+(?:\.trimmed)?\.(mp3|wav)$",
     re.IGNORECASE,
 )
 _RECORDING_TEMP_PATTERN = re.compile(
-    r"^\.\d{8}T\d{6}\.\d{6}Z_[A-Za-z0-9_-]+\.(mp3|wav)\.\d+\.tmp$",
+    r"^\.\d{8}T\d{6}\.\d{6}Z_[A-Za-z0-9_-]+(?:\.trimmed)?\.(mp3|wav)\.\d+\.tmp$",
     re.IGNORECASE,
 )
 
@@ -192,9 +192,22 @@ def _recording_files(root: Path) -> list[Path]:
     ]
 
 
+def _recording_groups(root: Path) -> list[list[Path]]:
+    """Treat full and trimmed files as one unit when applying retention."""
+    groups: dict[str, list[Path]] = {}
+    for path in _recording_files(root):
+        key = path.stem.removesuffix(".trimmed")
+        groups.setdefault(key, []).append(path)
+    return sorted(
+        groups.values(), key=lambda paths: min(path.stat().st_mtime for path in paths)
+    )
+
+
 def get_latest_audio_path() -> Path | None:
     recordings = []
     for path in _recording_files(RECORDINGS_DIR):
+        if path.stem.endswith(".trimmed"):
+            continue
         try:
             if path.stat().st_size > 0:
                 recordings.append(path)
@@ -209,6 +222,43 @@ def get_latest_audio_path() -> Path | None:
         if path.exists() and path.is_file() and path.stat().st_size > 0:
             return path
     return None
+
+
+def trimmed_recording_path(original: Path, mime: str) -> Path:
+    return original.with_name(f"{original.stem}.trimmed{suffix_for_mime(mime)}")
+
+
+def get_latest_playback_path() -> Path | None:
+    """Prefer the trimmed sibling of the newest full recording, never an older one."""
+    original = get_latest_audio_path()
+    if original is None:
+        return None
+    for mime in ("audio/mpeg", "audio/wav"):
+        trimmed = trimmed_recording_path(original, mime)
+        try:
+            if (
+                not _is_reparse_or_link(trimmed)
+                and trimmed.is_file()
+                and trimmed.stat().st_size > 0
+            ):
+                return trimmed
+        except OSError:
+            pass
+    return original
+
+
+def write_optional_trimmed_recording(original: Path, payload: bytes, mime: str) -> Path:
+    target = _atomic_write(trimmed_recording_path(original, mime), payload)
+    if original.parent == RECORDINGS_DIR:
+        if not cleanup_recording_retention(RECORDINGS_DIR):
+            log_event(
+                _LOGGER,
+                "WARNING",
+                "recording.retention_unsatisfied",
+                "录音保留预算无法安全满足",
+                recordings_directory=str(RECORDINGS_DIR),
+            )
+    return target
 
 
 def _analyze_wav_levels(path: Path) -> tuple[float, float] | None:
@@ -274,7 +324,7 @@ def _analyze_mp3_levels(path: Path) -> tuple[float, float] | None:
 
 def get_latest_audio_levels() -> tuple[float, float] | None:
     """Return RMS and peak dBFS for the latest archived recording."""
-    path = get_latest_audio_path()
+    path = get_latest_playback_path()
     if path is None:
         return None
     try:
@@ -317,7 +367,7 @@ def cleanup_recording_retention(
         if not acquired:
             return True
         instant = now or datetime.now(UTC)
-        recordings = _recording_files(root)
+        groups = _recording_groups(root)
         cutoff = (instant - max_age).timestamp()
         try:
             entries = list(root.iterdir())
@@ -334,12 +384,14 @@ def cleanup_recording_retention(
                     path.unlink()
             except OSError:
                 pass
-        for path in sorted(recordings, key=lambda item: item.stat().st_mtime):
-            try:
-                if path.stat().st_mtime < cutoff:
+        for paths in groups:
+            if min(path.stat().st_mtime for path in paths) >= cutoff:
+                continue
+            for path in paths:
+                try:
                     path.unlink()
-            except OSError:
-                pass
+                except OSError:
+                    pass
 
         try:
             entries = list(root.iterdir())
@@ -356,16 +408,14 @@ def cleanup_recording_retention(
         if total <= max_bytes:
             return True
 
-        recordings = sorted(
-            _recording_files(root), key=lambda item: item.stat().st_mtime
-        )
-        for path in recordings:
-            try:
-                size = path.stat().st_size
-                path.unlink()
-                total -= size
-            except OSError:
-                pass
+        for paths in _recording_groups(root):
+            for path in paths:
+                try:
+                    size = path.stat().st_size
+                    path.unlink()
+                    total -= size
+                except OSError:
+                    pass
             if total <= low_water_bytes:
                 return True
         return total <= max_bytes
@@ -377,6 +427,7 @@ def write_recording_archive(
     *,
     task_id: str,
     recorded_at: float,
+    trimmed: bool = False,
 ) -> Path:
     """Persist one completed recording and apply the independent budget."""
     if not audio_bytes:
@@ -384,7 +435,10 @@ def write_recording_archive(
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.fromtimestamp(recorded_at, UTC).strftime("%Y%m%dT%H%M%S.%fZ")
     safe_task_id = re.sub(r"[^A-Za-z0-9_-]+", "_", task_id).strip("_") or "task"
-    target = RECORDINGS_DIR / f"{timestamp}_{safe_task_id}{suffix_for_mime(mime)}"
+    variant = ".trimmed" if trimmed else ""
+    target = (
+        RECORDINGS_DIR / f"{timestamp}_{safe_task_id}{variant}{suffix_for_mime(mime)}"
+    )
     target = _atomic_write(target, audio_bytes)
     if not cleanup_recording_retention(RECORDINGS_DIR):
         log_event(

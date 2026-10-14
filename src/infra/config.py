@@ -1,9 +1,14 @@
 import sys
+import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Annotated, Mapping
 
 import logging
 import tomllib
+import tomlkit
+from tomlkit.items import Table
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 # 加载TOML配置文件
@@ -16,7 +21,7 @@ else:
     config_toml_path = Path(__file__).parent.parent.parent / "config.toml"
 
 with config_toml_path.open("rb") as file:
-    config = tomllib.load(file)
+    loaded_config = tomllib.load(file)
 
 
 def _path_from_toml(value: object) -> Path:
@@ -36,6 +41,7 @@ class ClientConfig(BaseModel):
     speech_recognition_shortcut: str = ""
     toggle_textbox_context_shortcut: str = ""
     threshold: float = 0.0
+    trim_long_pauses: bool = True
     paste: bool = False
     restore_clipboard_after_paste: bool = False
     tsf_speech_tip_enabled: bool = False
@@ -66,12 +72,55 @@ def _parse_client_config(section: Mapping[str, object]) -> ClientConfig:
     return ClientConfig.model_validate(section)
 
 
-client_section = config.get("client")
+client_section = loaded_config.get("client")
 if not isinstance(client_section, dict):
     raise TypeError("config.toml must contain a [client] table")
 
 config = _parse_client_config(client_section)
 _LOGGER = logging.getLogger("capswriter.config")
+_write_lock = threading.Lock()
+
+
+def save_trim_long_pauses(enabled: bool) -> bool:
+    """Atomically update one TOML key before changing the effective configuration."""
+    if type(enabled) is not bool:
+        raise ValueError("enabled must be a boolean")
+    with _write_lock:
+        with config_toml_path.open(encoding="utf-8", newline="") as file:
+            original = file.read()
+        document = tomlkit.parse(original)
+        client = document.get("client")
+        if not isinstance(client, Table):
+            raise ValueError("config.toml must contain a [client] table")
+        client["trim_long_pauses"] = enabled
+        updated = tomlkit.dumps(document)
+        parsed = _parse_client_config(tomllib.loads(updated)["client"])
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="",
+                dir=config_toml_path.parent,
+                prefix=f".{config_toml_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as file:
+                temporary = Path(file.name)
+                file.write(updated)
+                file.flush()
+                os.fsync(file.fileno())
+            with config_toml_path.open(encoding="utf-8", newline="") as file:
+                if file.read() != original:
+                    raise OSError(
+                        "Configuration changed while saving; retry the update"
+                    )
+            os.replace(temporary, config_toml_path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        config.trim_long_pauses = parsed.trim_long_pauses
+        return config.trim_long_pauses
 
 
 def print_config():

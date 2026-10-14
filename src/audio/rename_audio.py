@@ -29,5 +29,14 @@ def rename_audio(task_id, text, time_start) -> Union[Path, None]:
     # 重命名
     file_path_new = file_path.with_name(file_stem + file_path.suffix)
     file_path.rename(file_path_new)
+    playback_path = file_path_new
+    for suffix in (".mp3", ".wav"):
+        trimmed = file_path.with_name(f"{file_path.stem}.trimmed{suffix}")
+        if trimmed.exists():
+            trimmed_new = file_path_new.with_name(
+                f"{file_path_new.stem}.trimmed{suffix}"
+            )
+            trimmed.rename(trimmed_new)
+            playback_path = trimmed_new
     # 返回新的录音文件路径
-    return file_path_new
+    return playback_path

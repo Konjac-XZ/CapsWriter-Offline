@@ -15,6 +15,7 @@ from src.audio.default_input import (
     list_input_devices,
 )
 from src.audio.level_publisher import notify_level_available, update_latest_level
+from src.audio.recording import capture_lock, recording_id
 from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic
 from src.infra.state_db import get_app_state, set_app_state
@@ -42,6 +43,14 @@ def _enqueue_audio(item: dict[str, object]) -> None:
 def record_callback(
     indata: np.ndarray, frames: int, time_info, status: sd.CallbackFlags
 ) -> None:
+    # Stop takes this same lock, so all accepted blocks precede its terminal item.
+    with capture_lock:
+        _record_callback(indata, frames, time_info, status)
+
+
+def _record_callback(
+    indata: np.ndarray, frames: int, time_info, status: sd.CallbackFlags
+) -> None:
     global _last_callback_warning
     if not Cosmic.on or Cosmic.loop is None:
         return
@@ -62,7 +71,13 @@ def record_callback(
     update_latest_level(data)
     try:
         Cosmic.loop.call_soon_threadsafe(
-            _enqueue_audio, {"type": "data", "time": now, "data": data}
+            _enqueue_audio,
+            {
+                "type": "data",
+                "time": now,
+                "data": data,
+                "recording_id": recording_id(),
+            },
         )
     except RuntimeError:
         pass
