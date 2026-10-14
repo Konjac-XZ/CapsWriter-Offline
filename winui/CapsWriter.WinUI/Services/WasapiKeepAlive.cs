@@ -18,6 +18,7 @@ internal sealed class WasapiKeepAlive : IDisposable
     private volatile bool _renderEnabled = true;
 
     public event Action<WasapiKeepAliveState>? StateChanged;
+    public event Action? OutputDeviceChanged;
 
     public void SetRenderEnabled(bool enabled)
     {
@@ -99,7 +100,8 @@ internal sealed class WasapiKeepAlive : IDisposable
 
         try
         {
-            using Worker worker = new(_changed, Publish, () => _renderEnabled);
+            using Worker worker = new(_changed, Publish, () => _renderEnabled,
+                () => OutputDeviceChanged?.Invoke());
             WaitHandle[] events = [_stop, _changed];
             int previousError = 0;
             while (!_stop.WaitOne(0))
@@ -182,9 +184,10 @@ internal sealed class WasapiKeepAlive : IDisposable
         private bool _started;
         private bool _registered;
 
-        public Worker(EventWaitHandle changed, Action<WasapiKeepAliveState> publish, Func<bool> renderEnabled)
+        public Worker(EventWaitHandle changed, Action<WasapiKeepAliveState> publish,
+            Func<bool> renderEnabled, Action outputDeviceChanged)
         {
-            _notifications = new(changed);
+            _notifications = new(changed, outputDeviceChanged);
             _publish = publish;
             _renderEnabled = renderEnabled;
         }
@@ -209,6 +212,7 @@ internal sealed class WasapiKeepAlive : IDisposable
             try
             {
                 Check(current.GetId(out string id));
+                _notifications.ObserveOutputDevice(id);
                 if (!string.Equals(_deviceId, id, StringComparison.Ordinal))
                 {
                     Unbind();
@@ -405,14 +409,14 @@ internal sealed class WasapiKeepAlive : IDisposable
     [DllImport("ole32.dll")]
     private static extern void CoTaskMemFree(IntPtr memory);
 
-    private enum DataFlow
+    internal enum DataFlow
     {
         Render,
         Capture,
         All,
     }
 
-    private enum Role
+    internal enum Role
     {
         Console,
         Multimedia,
@@ -420,7 +424,7 @@ internal sealed class WasapiKeepAlive : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct PropertyKey
+    internal struct PropertyKey
     {
         public Guid FormatId;
         public uint PropertyId;
@@ -628,24 +632,50 @@ internal sealed class WasapiKeepAlive : IDisposable
     }
 
     [ClassInterface(ClassInterfaceType.None)]
-    private sealed class Notifications : IMMNotificationClient, IAudioEndpointVolumeCallback
+    internal sealed class Notifications : IMMNotificationClient, IAudioEndpointVolumeCallback
     {
         private readonly EventWaitHandle _changed;
+        private readonly Action _outputDeviceChanged;
+        private string? _outputDeviceId;
 
-        public Notifications(EventWaitHandle changed) => _changed = changed;
+        public Notifications(EventWaitHandle changed, Action outputDeviceChanged)
+        {
+            _changed = changed;
+            _outputDeviceChanged = outputDeviceChanged;
+        }
 
-        public int OnDeviceStateChanged(string id, uint state) => Signal();
+        public void ObserveOutputDevice(string id) => Volatile.Write(ref _outputDeviceId, id);
+
+        public int OnDeviceStateChanged(string id, uint state) => SignalDeviceChange(id);
 
         public int OnDeviceAdded(string id) => Signal();
 
-        public int OnDeviceRemoved(string id) => Signal();
+        public int OnDeviceRemoved(string id) => SignalDeviceChange(id);
 
-        public int OnDefaultDeviceChanged(DataFlow dataFlow, Role role, string? id) =>
-            dataFlow == DataFlow.Render && role == Role.Console ? Signal() : 0;
+        public int OnDefaultDeviceChanged(DataFlow dataFlow, Role role, string? id)
+        {
+            if (dataFlow != DataFlow.Render || role != Role.Console)
+            {
+                return 0;
+            }
+
+            Volatile.Write(ref _outputDeviceId, id);
+            _outputDeviceChanged();
+            return Signal();
+        }
 
         public int OnPropertyValueChanged(string id, PropertyKey key) => Signal();
 
         public int OnNotify(IntPtr notificationData) => Signal();
+
+        private int SignalDeviceChange(string id)
+        {
+            if (string.Equals(id, Volatile.Read(ref _outputDeviceId), StringComparison.Ordinal))
+            {
+                _outputDeviceChanged();
+            }
+            return Signal();
+        }
 
         private int Signal()
         {

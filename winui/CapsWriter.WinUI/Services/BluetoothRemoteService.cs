@@ -28,6 +28,7 @@ public sealed class BluetoothRemoteService : IDisposable
 
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly WasapiKeepAlive _keepAlive = new();
+    private readonly MediaButtonReconnectGuard _reconnectGuard = new();
     private MediaPlayer? _player;
     private SystemMediaTransportControls? _controls;
     private string? _activeDeviceId;
@@ -71,6 +72,7 @@ public sealed class BluetoothRemoteService : IDisposable
         }
 
         _keepAlive.StateChanged += KeepAlive_StateChanged;
+        _keepAlive.OutputDeviceChanged += KeepAlive_OutputDeviceChanged;
     }
 
     public BluetoothRemoteAction GetAction(SystemMediaTransportControlsButton button) => button switch
@@ -231,6 +233,7 @@ public sealed class BluetoothRemoteService : IDisposable
         Stop();
         _disposed = true;
         _keepAlive.StateChanged -= KeepAlive_StateChanged;
+        _keepAlive.OutputDeviceChanged -= KeepAlive_OutputDeviceChanged;
         _keepAlive.Dispose();
     }
 
@@ -292,6 +295,12 @@ public sealed class BluetoothRemoteService : IDisposable
     private void KeepAlive_StateChanged(WasapiKeepAliveState state)
     {
         _dispatcherQueue.TryEnqueue(() => ApplyKeepAliveState(state));
+    }
+
+    private void KeepAlive_OutputDeviceChanged()
+    {
+        // Arm on the notification thread, before the UI processes the new endpoint.
+        _reconnectGuard.Suppress();
     }
 
     private void ApplyKeepAliveState(WasapiKeepAliveState state)
@@ -358,6 +367,7 @@ public sealed class BluetoothRemoteService : IDisposable
 
     private void CreatePlayer(string deviceId)
     {
+        _reconnectGuard.Suppress();
         MediaPlayer player = new() { IsLoopingEnabled = true, IsMuted = true };
         try
         {
@@ -425,16 +435,43 @@ public sealed class BluetoothRemoteService : IDisposable
         SystemMediaTransportControls sender,
         SystemMediaTransportControlsButtonPressedEventArgs args)
     {
-        if (!IsActive || !IsHandled(args.Button))
+        SystemMediaTransportControlsButton button = args.Button;
+        // SMTC callbacks arrive off the UI thread. Capture their arrival-time guard
+        // result so a delayed dispatcher callback cannot revive a reconnect command.
+        double remaining = _reconnectGuard.RemainingMilliseconds;
+        _dispatcherQueue.TryEnqueue(() => HandleMediaButton(sender, button, remaining));
+    }
+
+    private void HandleMediaButton(
+        SystemMediaTransportControls sender,
+        SystemMediaTransportControlsButton button,
+        double remainingAtArrival)
+    {
+        if (_disposed || !IsActive || !ReferenceEquals(sender, _controls) || !IsHandled(button))
         {
             return;
         }
 
-        BluetoothRemoteAction action = GetAction(args.Button);
-        if (args.Button is SystemMediaTransportControlsButton.Play
+        BluetoothRemoteAction action = GetAction(button);
+        if (button is SystemMediaTransportControlsButton.Play
             or SystemMediaTransportControlsButton.Pause)
         {
-            sender.PlaybackStatus = PlaybackStatusAfter(args.Button);
+            double remaining = Math.Max(remainingAtArrival, _reconnectGuard.RemainingMilliseconds);
+            if (remaining > 0)
+            {
+                WinUiDiagnostics.Log(
+                    DiagnosticLevel.Debug,
+                    "bluetooth_remote.reconnect_button_ignored",
+                    "Ignored play/pause while the audio output is settling",
+                    new Dictionary<string, object?>
+                    {
+                        ["button"] = button.ToString(),
+                        ["device_id"] = _activeDeviceId,
+                        ["remaining_ms"] = Math.Ceiling(remaining),
+                    });
+                return;
+            }
+            sender.PlaybackStatus = PlaybackStatusAfter(button);
         }
 
         try
@@ -446,7 +483,7 @@ public sealed class BluetoothRemoteService : IDisposable
                 "Bluetooth media button mapped to keyboard input",
                 new Dictionary<string, object?>
                 {
-                    ["button"] = args.Button.ToString(),
+                    ["button"] = button.ToString(),
                     ["action"] = ActionName(action),
                 });
         }
@@ -458,7 +495,7 @@ public sealed class BluetoothRemoteService : IDisposable
                 "Unable to send mapped Bluetooth media button input",
                 new Dictionary<string, object?>
                 {
-                    ["button"] = args.Button.ToString(),
+                    ["button"] = button.ToString(),
                     ["action"] = ActionName(action),
                 },
                 exception);
