@@ -296,6 +296,20 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             constraint="strip_trailing_sentence_punctuation",
         )
         return
+    if polish_succeeded:
+        log_event(
+            logger,
+            "INFO",
+            "polish.result",
+            f"润色结果：{text}",
+            task_id=event.task_id,
+            chars=len(text),
+            polish_requested=polish_requested,
+            polish_succeeded=polish_succeeded,
+            translation_requested=translation_requested,
+            translation_succeeded=False,
+            changed=text != raw_asr,
+        )
     if translation_requested:
         if not polish_requested:
             from src.audio.send_audio import _cancel_warmup_before_request
@@ -367,30 +381,23 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     # Keep the final, post-processing result available even when delivery to
     # the foreground application cannot be confirmed.
     Cosmic.last_request_final_text = text
-    result_label = (
-        "翻译结果"
-        if translation_succeeded
-        else "润色结果"
-        if polish_succeeded
-        else "识别结果"
-    )
-    log_event(
-        logger,
-        "INFO",
-        "translation.result"
-        if translation_succeeded
-        else "polish.result"
-        if polish_succeeded
-        else "transcription.final_text",
-        f"{result_label}：{text}",
-        task_id=event.task_id,
-        chars=len(text),
-        polish_requested=polish_requested,
-        polish_succeeded=polish_succeeded,
-        translation_requested=translation_requested,
-        translation_succeeded=translation_succeeded,
-        changed=text != raw_asr,
-    )
+    if translation_succeeded or not polish_succeeded:
+        result_label = "翻译结果" if translation_succeeded else "识别结果"
+        log_event(
+            logger,
+            "INFO",
+            "translation.result"
+            if translation_succeeded
+            else "transcription.final_text",
+            f"{result_label}：{text}",
+            task_id=event.task_id,
+            chars=len(text),
+            polish_requested=polish_requested,
+            polish_succeeded=polish_succeeded,
+            translation_requested=translation_requested,
+            translation_succeeded=translation_succeeded,
+            changed=text != raw_asr,
+        )
     asr_started_at = (
         event.recording_stopped_at
         if event.recording_stopped_at is not None
@@ -404,12 +411,16 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         else 0.0
     )
     total_elapsed = asr_elapsed + polish_elapsed + translation_elapsed_seconds
+    timing_message = (
+        f"总耗时：{total_elapsed:.2f}s = {asr_elapsed:.2f}s + {polish_elapsed:.2f}s"
+    )
+    if translation_requested:
+        timing_message += f" + {translation_elapsed_seconds:.2f}s"
     log_event(
         logger,
         "INFO",
         "transcription.total_elapsed",
-        f"总耗时：{total_elapsed:.2f}s = {asr_elapsed:.2f}s + "
-        f"{polish_elapsed:.2f}s + {translation_elapsed_seconds:.2f}s",
+        timing_message,
         task_id=event.task_id,
         total_elapsed_ms=round(total_elapsed * 1000, 1),
         asr_elapsed_ms=round(asr_elapsed * 1000, 1),

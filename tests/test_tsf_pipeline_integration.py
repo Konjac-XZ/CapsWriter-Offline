@@ -230,6 +230,13 @@ def test_translation_follows_polish_and_records_only_polished_fallback(
     history = []
     stages = []
     overlay_events = []
+    records = []
+
+    def capture_log(_logger, level, event, message, **fields):
+        records.append((level, event, message, fields))
+        return event
+
+    monkeypatch.setattr(pipeline, "log_event", capture_log)
     monkeypatch.setattr(
         pipeline, "record_finalized_text", lambda *args, **kwargs: history.append(args)
     )
@@ -266,6 +273,12 @@ def test_translation_follows_polish_and_records_only_polished_fallback(
         return "润色标题？！"
 
     async def translate(source, *, on_text):
+        assert any(
+            level == "INFO"
+            and event == "polish.result"
+            and message == f"润色结果：{source}"
+            for level, event, message, _fields in records
+        )
         stages.append(("translate", source))
         await on_text("English！")
         if failure:
@@ -287,6 +300,17 @@ def test_translation_follows_polish_and_records_only_polished_fallback(
     assert stages == ["polish", ("translate", "润色标题")]
     assert bridge.commits == [("task", "润色标题" if failure else "English")]
     assert history == ([("润色标题", None)] if failure else [])
+    result_records = [
+        (level, event, message, fields)
+        for level, event, message, fields in records
+        if event in {"polish.result", "translation.result"}
+    ]
+    assert [(level, event, message) for level, event, message, _ in result_records] == [
+        ("INFO", "polish.result", "润色结果：润色标题"),
+        *([] if failure else [("INFO", "translation.result", "翻译结果：English")]),
+    ]
+    assert result_records[0][3]["task_id"] == "task"
+    assert result_records[0][3]["chars"] == len("润色标题")
     assert bridge.revisions[0][2] is CompositionStyle.TRANSCRIPTION
     assert ("task", "润色标题", CompositionStyle.POLISHING) in bridge.revisions
     assert ("task", "English！", CompositionStyle.POLISHING) in bridge.revisions
@@ -299,11 +323,27 @@ def test_translation_follows_polish_and_records_only_polished_fallback(
     ]
 
 
-def test_translation_uses_cleaned_asr_when_polishing_is_disabled(monkeypatch):
+@pytest.mark.parametrize("polish_failed", [False, True])
+def test_translation_uses_cleaned_asr_without_successful_polishing(
+    monkeypatch, polish_failed: bool
+):
     now = time.time()
     bridge = FakeBridge()
     source = []
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: False)
+    records = []
+    monkeypatch.setattr(
+        pipeline,
+        "log_event",
+        lambda _logger, level, event, message, **_fields: records.append(
+            (level, event, message)
+        ),
+    )
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: polish_failed)
+
+    async def polish(_text, **_kwargs):
+        raise RuntimeError("polishing provider failed")
+
+    monkeypatch.setattr(pipeline, "polish_text", polish)
     monkeypatch.setattr(pipeline, "regex_replace", lambda _text: "cleaned source")
     monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(pipeline.Config, "save_audio", False)
@@ -331,6 +371,8 @@ def test_translation_uses_cleaned_asr_when_polishing_is_disabled(monkeypatch):
     )
     assert source == ["cleaned source"]
     assert bridge.commits == [("task", "translated")]
+    assert ("INFO", "translation.result", "翻译结果：translated") in records
+    assert not any(event == "polish.result" for _level, event, _message in records)
 
 
 def test_final_output_constraint_removes_only_sentence_end_punctuation():
