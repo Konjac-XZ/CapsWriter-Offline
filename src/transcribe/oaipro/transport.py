@@ -14,6 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import wave
 
 import numpy as np
+from src.audio.pcm import StreamingPCM16, audio_to_pcm16, resample_audio
 import websockets
 
 from src.infra.runtime_logging import log_event, log_exception
@@ -180,12 +181,7 @@ def build_session_update(
 
 
 def downmix_resample_to_pcm16(audio_chunk: np.ndarray) -> bytes:
-    if audio_chunk.size == 0:
-        return b""
-    mono = audio_chunk.mean(axis=1) if audio_chunk.ndim == 2 else audio_chunk
-    mono = np.nan_to_num(mono, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
-    mono = np.clip(mono, -1.0, 1.0)[::2]
-    return (mono * 32767.0).astype("<i2", copy=False).tobytes()
+    return audio_to_pcm16(audio_chunk, _SAMPLE_RATE)
 
 
 def _decode_pcm_samples(raw: bytes, sample_width: int) -> np.ndarray:
@@ -208,12 +204,7 @@ def _resample_mono(samples: np.ndarray, source_rate: int) -> np.ndarray:
         raise AudioPreparationError("WAV 采样率无效")
     if source_rate == _SAMPLE_RATE or samples.size == 0:
         return samples
-    target_count = max(1, round(samples.size * _SAMPLE_RATE / source_rate))
-    source_positions = np.arange(samples.size, dtype=np.float64)
-    target_positions = np.arange(target_count, dtype=np.float64) * (
-        source_rate / _SAMPLE_RATE
-    )
-    return np.interp(target_positions, source_positions, samples).astype(np.float32)
+    return resample_audio(samples, source_rate, _SAMPLE_RATE)
 
 
 def _prepare_wav(payload: bytes) -> bytes:
@@ -375,6 +366,7 @@ class OAIProStreamingSession(StreamingTranscriptionSession):
         self._websocket: Any = None
         self._receiver: asyncio.Task[str] | None = None
         self._audio_buffer = bytearray()
+        self._pcm_converter = StreamingPCM16(_SAMPLE_RATE)
         self._chunk_bytes = _SAMPLE_RATE * _BYTES_PER_SAMPLE * get_chunk_ms() // 1000
         self._audio_bytes_sent = 0
         self._event_types: list[str] = []
@@ -482,7 +474,7 @@ class OAIProStreamingSession(StreamingTranscriptionSession):
             await self._discard_transport()
 
     async def send_audio(self, audio_chunk: np.ndarray) -> None:
-        await self.send_pcm(downmix_resample_to_pcm16(audio_chunk))
+        await self.send_pcm(self._pcm_converter.process(audio_chunk))
 
     async def send_pcm(self, pcm: bytes) -> None:
         if not pcm:
@@ -553,6 +545,7 @@ class OAIProStreamingSession(StreamingTranscriptionSession):
                 transport=self._metadata(),
             )
         try:
+            await self.send_pcm(self._pcm_converter.finish())
             if self._audio_buffer:
                 await self._send_frame(bytes(self._audio_buffer))
                 self._audio_buffer.clear()

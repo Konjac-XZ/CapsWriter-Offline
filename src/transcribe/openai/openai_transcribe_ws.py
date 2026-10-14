@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import numpy as np
+from src.audio.pcm import StreamingPCM16, audio_to_pcm16
 import websockets
 
 from src.infra.runtime_logging import log_exception
@@ -224,18 +225,7 @@ def build_session_update(
 
 
 def downmix_resample_to_pcm16(audio_chunk: np.ndarray) -> bytes:
-    if audio_chunk.size == 0:
-        return b""
-    if audio_chunk.ndim == 2:
-        mono = audio_chunk.mean(axis=1)
-    else:
-        mono = audio_chunk
-    mono = np.nan_to_num(mono, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
-    mono = np.clip(mono, -1.0, 1.0)
-    # CapsWriter captures at 48 kHz; the documented transcription session uses
-    # 24 kHz PCM16, so a two-to-one decimation is exact for this input rate.
-    mono = mono[::2]
-    return (mono * 32767.0).astype("<i2", copy=False).tobytes()
+    return audio_to_pcm16(audio_chunk, _SAMPLE_RATE)
 
 
 def _json_message(payload: Mapping[str, Any]) -> str:
@@ -269,6 +259,7 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         self._websocket: Any = None
         self._receiver: asyncio.Task[str] | None = None
         self._audio_buffer = bytearray()
+        self._pcm_converter = StreamingPCM16(_SAMPLE_RATE)
         self._audio_history = bytearray()
         self._chunk_bytes = _SAMPLE_RATE * 2 * get_chunk_ms() // 1000
         self._audio_bytes_sent = 0
@@ -321,7 +312,9 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         )
 
     async def send_audio(self, audio_chunk: np.ndarray) -> None:
-        pcm = downmix_resample_to_pcm16(audio_chunk)
+        await self._append_pcm(self._pcm_converter.process(audio_chunk))
+
+    async def _append_pcm(self, pcm: bytes) -> None:
         if not pcm:
             return
         self._audio_history.extend(pcm)
@@ -433,11 +426,11 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
                 timing(self.time_start, None, now),
                 transport=self._metadata(),
             )
-        if self._audio_buffer:
-            await self._send_frame(bytes(self._audio_buffer))
-            self._audio_buffer.clear()
-
         try:
+            await self._append_pcm(self._pcm_converter.finish())
+            if self._audio_buffer:
+                await self._send_frame(bytes(self._audio_buffer))
+                self._audio_buffer.clear()
             await self._websocket.send(
                 _json_message({"type": "input_audio_buffer.commit"})
             )

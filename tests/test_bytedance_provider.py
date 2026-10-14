@@ -105,7 +105,7 @@ def test_pcm_downmixes_48khz_stereo_to_16khz_mono():
 
     assert len(pcm) == 3200
     samples = np.frombuffer(pcm, dtype="<i2")
-    assert np.all(samples == 8191)
+    np.testing.assert_allclose(samples[100:-100], 8191, atol=1)
 
 
 def test_response_revisions_are_emitted_as_full_text(monkeypatch):

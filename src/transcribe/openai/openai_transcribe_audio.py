@@ -6,9 +6,11 @@ import wave
 import shutil
 from asyncio.subprocess import PIPE
 import asyncio.subprocess as asp
+import asyncio
 import subprocess as sp
 
 import numpy as np
+from src.audio.pcm import resample_audio
 
 from src.provider.provider_settings import get_int as ps_get_int
 
@@ -179,6 +181,29 @@ def _sanitized_f32_bytes(audio: np.ndarray) -> bytes:
     return bounded.astype(np.float32, copy=False).tobytes()
 
 
+async def _run_encoder(args: list[str], audio: bytes) -> tuple[int, bytes]:
+    flags = sp.CREATE_NO_WINDOW if hasattr(sp, "CREATE_NO_WINDOW") else 0
+    proc = await asp.create_subprocess_exec(
+        *args, stdin=PIPE, stdout=PIPE, stderr=PIPE, creationflags=flags
+    )
+    communication = asyncio.create_task(proc.communicate(input=audio))
+    try:
+        stdout, _ = await asyncio.shield(communication)
+        return proc.returncode or 0, stdout
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.shield(communication)
+        except (Exception, asyncio.CancelledError):
+            pass
+        await proc.wait()
+        raise
+
+
 async def make_audio_payload(
     audio_concat: np.ndarray, actual_sr: int
 ) -> tuple[io.BytesIO, str, float, int, int]:
@@ -213,7 +238,7 @@ async def make_audio_payload(
                 "-f",
                 "f32le",
                 "-ar",
-                str(48000),  # input stream SR (capture is 48k)
+                str(actual_sr),
                 "-ac",
                 str(in_channels),
                 "-i",
@@ -231,12 +256,8 @@ async def make_audio_payload(
                 "mp3",
                 "pipe:1",
             ]
-            flags = sp.CREATE_NO_WINDOW if hasattr(sp, "CREATE_NO_WINDOW") else 0
-            proc = await asp.create_subprocess_exec(
-                *args, stdin=PIPE, stdout=PIPE, stderr=PIPE, creationflags=flags
-            )
-            stdout, stderr = await proc.communicate(input=f32)
-            if proc.returncode == 0 and stdout:
+            returncode, stdout = await _run_encoder(args, f32)
+            if returncode == 0 and stdout:
                 elapsed = (time.time() - t_start) * 1000.0
                 return (
                     io.BytesIO(stdout),
@@ -261,7 +282,7 @@ async def make_audio_payload(
                 "-f",
                 "f32le",
                 "-ar",
-                str(48000),
+                str(actual_sr),
                 "-ac",
                 str(in_channels),
                 "-i",
@@ -277,12 +298,8 @@ async def make_audio_payload(
                 "wav",
                 "pipe:1",
             ]
-            flags = sp.CREATE_NO_WINDOW if hasattr(sp, "CREATE_NO_WINDOW") else 0
-            proc = await asp.create_subprocess_exec(
-                *args, stdin=PIPE, stdout=PIPE, stderr=PIPE, creationflags=flags
-            )
-            stdout, stderr = await proc.communicate(input=f32)
-            if proc.returncode == 0 and stdout:
+            returncode, stdout = await _run_encoder(args, f32)
+            if returncode == 0 and stdout:
                 elapsed = (time.time() - t_start) * 1000.0
                 return (
                     io.BytesIO(stdout),
@@ -320,19 +337,11 @@ def preprocess_audio(audio_concat: np.ndarray) -> tuple[np.ndarray, int]:
     if _force_mono() and audio_concat.shape[1] > 1:
         audio_concat = audio_concat.mean(axis=1, keepdims=True)
 
-    # Gate decimation: only when exact integer ratio and small factors to reduce aliasing risk
+    # Use the same filtered converter even when FFmpeg processing is disabled.
     target_sr = _get_target_sample_rate()
     if target_sr not in (48000, 44100, 32000, 24000, 16000):
         target_sr = 48000
-    if target_sr != 48000 and (48000 % target_sr == 0):
-        step = 48000 // target_sr
-        if step in (2, 3):
-            audio_concat = audio_concat[::step, :]
-            actual_sr = target_sr
-            return audio_concat, actual_sr
-
-    # Default: keep original SR to avoid bad resampling
-    return audio_concat, 48000
+    return resample_audio(audio_concat, 48000, target_sr), target_sr
 
 
 # Public helpers for orchestrator/debug

@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, cast
 
 import numpy as np
+from src.audio.pcm import StreamingPCM16, audio_to_pcm16
 
 from src.infra.runtime_logging import log_event, log_exception
 from src.provider.domain import (
@@ -234,25 +235,7 @@ def build_recognition_options(
 
 
 def downmix_resample_to_pcm16(audio_chunk: np.ndarray, target_sr: int) -> bytes:
-    if audio_chunk.size == 0:
-        return b""
-    if audio_chunk.ndim == 2:
-        mono = audio_chunk.mean(axis=1)
-    else:
-        mono = audio_chunk
-    mono = np.nan_to_num(mono, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
-    mono = np.clip(mono, -1.0, 1.0)
-
-    if target_sr != 48000:
-        if 48000 % target_sr == 0:
-            mono = mono[:: 48000 // target_sr]
-        else:
-            src_pos = np.arange(len(mono), dtype=np.float64)
-            dst_len = max(1, int(round(len(mono) * target_sr / 48000)))
-            dst_pos = np.linspace(0, max(0, len(mono) - 1), dst_len)
-            mono = np.interp(dst_pos, src_pos, mono).astype(np.float32, copy=False)
-
-    return (mono * 32767.0).astype("<i2", copy=False).tobytes()
+    return audio_to_pcm16(audio_chunk, target_sr)
 
 
 def join_transcript_segments(segments: list[str]) -> str:
@@ -343,6 +326,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
             int(self._sample_rate * 2 * get_realtime_chunk_ms() / 1000),
         )
         self._audio_buffer = bytearray()
+        self._pcm_converter = StreamingPCM16(self._sample_rate)
         self._audio_bytes_sent = 0
         self._sentences: dict[int, str] = {}
         self._final_sentence_ids: set[int] = set()
@@ -545,7 +529,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 raise RuntimeError(self._error)
             if not self._started:
                 await self.start()
-            pcm = downmix_resample_to_pcm16(audio_chunk, self._sample_rate)
+            pcm = self._pcm_converter.process(audio_chunk)
             if not pcm:
                 return
             self._audio_buffer.extend(pcm)
@@ -572,9 +556,15 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 transport=self._metadata(204),
             )
 
+        self._audio_buffer.extend(self._pcm_converter.finish())
         if self._audio_buffer:
             try:
-                self._send_frame(bytes(self._audio_buffer))
+                while len(self._audio_buffer) >= self._chunk_bytes:
+                    frame = bytes(self._audio_buffer[: self._chunk_bytes])
+                    del self._audio_buffer[: self._chunk_bytes]
+                    self._send_frame(frame)
+                if self._audio_buffer:
+                    self._send_frame(bytes(self._audio_buffer))
                 self._audio_buffer.clear()
             except asyncio.CancelledError:
                 await self.cancel()

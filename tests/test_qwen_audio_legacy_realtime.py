@@ -68,7 +68,8 @@ def test_downmix_resample_to_pcm16_outputs_16k_little_endian():
     pcm = realtime._downmix_resample_to_pcm16(audio, 16000)
 
     assert len(pcm) == 16000 * 2
-    assert pcm[:2] == (16383).to_bytes(2, byteorder="little", signed=True)
+    samples = np.frombuffer(pcm, dtype="<i2")
+    np.testing.assert_allclose(samples[100:-100], 16383, atol=1)
 
 
 def test_extract_text_reads_qwen_realtime_transcript_events():
@@ -298,7 +299,7 @@ def test_official_sdk_streams_pcm_and_merges_cross_thread_revisions(monkeypatch)
     result, deltas, main_thread_id = asyncio.run(run_case())
 
     conversation = FakeOmniConversation.instances[0]
-    assert len(base64.b64decode(conversation.frames[0])) == 3200
+    assert sum(len(base64.b64decode(frame)) for frame in conversation.frames) == 3200
     assert conversation.committed is True
     assert conversation.ended is True
     assert conversation.closed is True

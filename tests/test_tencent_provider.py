@@ -63,7 +63,7 @@ def test_pcm_downmixes_48khz_stereo_to_required_16khz_mono():
     pcm = tencent.downmix_resample_to_pcm16(audio)
 
     assert len(pcm) == 3200
-    assert np.all(np.frombuffer(pcm, dtype="<i2") == 8191)
+    np.testing.assert_allclose(np.frombuffer(pcm, dtype="<i2")[100:-100], 8191, atol=1)
 
 
 def test_response_revisions_replace_same_index_and_join_stable_segments(monkeypatch):

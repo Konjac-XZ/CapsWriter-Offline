@@ -240,7 +240,8 @@ def test_pcm_is_coalesced_to_100ms_and_tail_is_flushed(monkeypatch):
         await session.send_audio(half_chunk)
         assert FakeRecognition.instances[0].frames == []
         await session.send_audio(half_chunk)
-        assert [len(frame) for frame in FakeRecognition.instances[0].frames] == [3200]
+        # Filtering retains a short tail until more samples or finish arrives.
+        assert FakeRecognition.instances[0].frames == []
         await session.send_audio(np.full((1200, 1), 0.25, dtype=np.float32))
         return await session.finish()
 

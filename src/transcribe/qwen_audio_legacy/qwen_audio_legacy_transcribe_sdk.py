@@ -12,6 +12,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, cast
 
 import numpy as np
+from src.audio.pcm import StreamingPCM16, audio_to_pcm16
 
 from src.infra.runtime_logging import log_event, log_exception
 from src.provider.domain import (
@@ -132,27 +133,7 @@ def _text_field_lengths(message: Dict[str, Any]) -> Dict[str, int]:
 
 
 def _downmix_resample_to_pcm16(audio_chunk: np.ndarray, target_sr: int) -> bytes:
-    if audio_chunk.size == 0:
-        return b""
-    if audio_chunk.ndim == 2:
-        mono = audio_chunk.mean(axis=1)
-    else:
-        mono = audio_chunk
-    mono = np.nan_to_num(mono, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
-    mono = np.clip(mono, -1.0, 1.0)
-
-    if target_sr != 48000:
-        if 48000 % target_sr == 0:
-            step = 48000 // target_sr
-            mono = mono[::step]
-        else:
-            src_pos = np.arange(len(mono), dtype=np.float64)
-            dst_len = max(1, int(round(len(mono) * target_sr / 48000)))
-            dst_pos = np.linspace(0, max(0, len(mono) - 1), dst_len)
-            mono = np.interp(dst_pos, src_pos, mono).astype(np.float32, copy=False)
-
-    pcm = (mono * 32767.0).astype("<i2", copy=False)
-    return pcm.tobytes()
+    return audio_to_pcm16(audio_chunk, target_sr)
 
 
 def build_realtime_url() -> str:
@@ -231,6 +212,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         self._last_emitted_text = ""
         self._error: str | None = None
         self._sample_rate = settings.get_realtime_sample_rate()
+        self._pcm_converter = StreamingPCM16(self._sample_rate)
         self._audio_bytes_sent = 0
         self._emitted_deltas = False
         self._event_types: list[str] = []
@@ -390,7 +372,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
                 raise RuntimeError(self._error)
             if not self._started:
                 await self.start()
-            pcm = _downmix_resample_to_pcm16(audio_chunk, self._sample_rate)
+            pcm = self._pcm_converter.process(audio_chunk)
             if not pcm:
                 return
             self._audio_bytes_sent += len(pcm)
@@ -421,6 +403,13 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
         t_finish_submit = time.time()
         timeout = settings.get_realtime_timeout_seconds()
         try:
+            tail = self._pcm_converter.finish()
+            if tail:
+                await asyncio.to_thread(
+                    self._conversation.append_audio,
+                    base64.b64encode(tail).decode("ascii"),
+                )
+                self._audio_bytes_sent += len(tail)
             if not settings.get_realtime_enable_vad():
                 _rt_log("SDK commit")
                 await asyncio.to_thread(self._conversation.commit)

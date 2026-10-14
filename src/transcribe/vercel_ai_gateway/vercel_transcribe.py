@@ -30,7 +30,7 @@ from src.provider.provider_settings import (
     get_int as ps_get_int,
     get_str as ps_get_str,
 )
-from src.transcribe.openai.openai_transcribe_ws import downmix_resample_to_pcm16
+from src.audio.pcm import StreamingPCM16
 from src.transcribe.streaming import StreamingTranscriptionSession
 
 if TYPE_CHECKING:
@@ -491,6 +491,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
         self._websocket: Any = None
         self._receiver: asyncio.Task[str] | None = None
         self._audio_buffer = bytearray()
+        self._pcm_converter = StreamingPCM16(_SAMPLE_RATE)
         chunk_ms = max(
             20, min(500, ps_get_int("realtime_chunk_ms", default=100) or 100)
         )
@@ -552,7 +553,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
             raise VercelAIGatewayProtocolError(self._error)
         if self._websocket is None:
             await self.start()
-        pcm = downmix_resample_to_pcm16(audio_chunk)
+        pcm = self._pcm_converter.process(audio_chunk)
         if not pcm:
             return
         self._audio_buffer.extend(pcm)
@@ -640,11 +641,15 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
                 TranscriptionTiming(self.time_start, None, now),
                 transport=self._metadata(),
             )
-        if self._audio_buffer:
-            await self._send_frame(bytes(self._audio_buffer))
-            self._audio_buffer.clear()
-
         try:
+            self._audio_buffer.extend(self._pcm_converter.finish())
+            while len(self._audio_buffer) >= self._chunk_bytes:
+                frame = bytes(self._audio_buffer[: self._chunk_bytes])
+                del self._audio_buffer[: self._chunk_bytes]
+                await self._send_frame(frame)
+            if self._audio_buffer:
+                await self._send_frame(bytes(self._audio_buffer))
+                self._audio_buffer.clear()
             await self._websocket.send(_json_message({"type": _AUDIO_DONE}))
             timeout = max(
                 1,
