@@ -235,7 +235,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
         self.assertEqual(text, "abcdef")
         self.assertNotIn("<|caret|>", text)
 
-    def test_plain_context_uses_legacy_prompt_without_caret_language(self) -> None:
+    def test_plain_context_uses_reference_prompt_without_caret_language(self) -> None:
         with patch(
             "src.infra.user_lexicon.get_lexicon_user_message", return_value=None
         ):
@@ -250,14 +250,15 @@ class TextboxContextFormattingTest(unittest.TestCase):
 
         textbox_message = messages[0]["content"]
         self.assertIn("当前文本框中的上下文片段", textbox_message)
-        self.assertIn("当前话题", textbox_message)
+        self.assertTrue(textbox_message.startswith("# 文本框上下文\n\n"))
+        self.assertIn("仅供校对参考", textbox_message)
         self.assertNotIn("表示用户当前输入光标位置", textbox_message)
 
     def test_invisible_only_context_does_not_add_context_message(self) -> None:
         messages = _build_messages("", "ASR", "\u200b\ufeff", None, [])
 
         self.assertEqual(len(messages), 1)
-        self.assertTrue(messages[0]["content"].startswith("ASR 原文"))
+        self.assertTrue(messages[0]["content"].startswith("# 待校对内容\n\nASR 原文"))
 
     def test_without_caret_uses_existing_head_tail_truncation(self) -> None:
         with patch(
