@@ -29,20 +29,20 @@ def test_record_input_characters_persists_today_and_logs_each_interval(
             today=today,
             logger=logger,
         )
-        == 4
+        == 3
     )
     assert (
         daily_input_stats.record_input_characters(
-            "cde",
+            "c d e",
             audio_duration_seconds=3.0,
             log_interval=3,
             today=today,
             logger=logger,
         )
-        == 7
+        == 6
     )
-    assert daily_input_stats.get_today_input_count(today=today) == 7
-    assert daily_input_stats.get_today_input_stats(today=today) == (7, 5.0)
+    assert daily_input_stats.get_today_input_count(today=today) == 6
+    assert daily_input_stats.get_today_input_stats(today=today) == (6, 5.0)
     assert [args for _, args in logger.messages] == [(3,), (6,)]
 
 
@@ -66,7 +66,7 @@ def test_corrupt_state_is_treated_as_empty(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(daily_input_stats, "state_file_path", lambda: state_path)
     monkeypatch.setattr(state_db, "database_path", lambda: tmp_path / "state.db")
 
-    assert daily_input_stats.record_input_characters("ab", today=date(2026, 7, 15)) == 2
+    assert daily_input_stats.record_input_characters("ab", today=date(2026, 7, 15)) == 1
 
 
 def test_storage_failure_preserves_last_known_count(

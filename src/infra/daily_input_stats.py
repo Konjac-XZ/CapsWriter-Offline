@@ -1,4 +1,4 @@
-"""Persistent per-day character statistics for text successfully sent to apps."""
+"""Persistent per-day input statistics for text successfully sent to apps."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import Protocol
 
 from src.infra.runtime_logging import application_data_directory, log_exception
 from src.infra import state_db
+from src.infra.text_count import count_input_units
 
 
 STATE_DIRECTORY_NAME = "State"
@@ -114,7 +115,7 @@ def _migrate_legacy_daily_input() -> None:
 
 
 def get_today_input_stats(*, today: date | None = None) -> tuple[int, float] | None:
-    """Return today's character count and successful audio duration."""
+    """Return today's input unit count and successful audio duration."""
     current_day = (today or date.today()).isoformat()
     try:
         _migrate_legacy_daily_input()
@@ -163,14 +164,12 @@ def record_input_characters(
     today: date | None = None,
     logger: InfoLogger | None = None,
 ) -> int | None:
-    """Add successfully input characters and log each crossed interval.
+    """Add CJK characters/word groups and log each crossed interval.
 
-    The counter intentionally uses Python character count: Chinese characters,
-    Latin letters, spaces, and punctuation each count as one character because
-    each was sent to the focused application.
+    Existing stored totals retain their historical counting convention.
     """
-    added_count = len(text)
-    if added_count == 0:
+    added_count = count_input_units(text)
+    if not text:
         return get_today_input_count(today=today)
 
     current_date = today or date.today()
