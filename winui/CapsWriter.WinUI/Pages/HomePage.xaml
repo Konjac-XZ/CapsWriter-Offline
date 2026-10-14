@@ -259,6 +259,8 @@
                 PlaceholderText="选择润色模型"
                 SelectionChanged="PolishModelComboBox_SelectionChanged"
                 Width="180">
+                <ComboBoxItem Content="GPT 6 Luna" Tag="openai/gpt-6-luna" />
+                <ComboBoxItem Content="Gemini 3.5 Flash Lite" Tag="openai/gemini-3.5-flash-lite" />
                 <ComboBoxItem Content="DeepSeek Flash" Tag="openai/deepseek-flash" />
                 <ComboBoxItem Content="Qwen 3.8 Flash" Tag="openai/qwen3.8-flash" />
                 <ComboBoxItem Content="Qwen 3.6 Flash" Tag="openai/qwen3.6-flash" />
