@@ -104,8 +104,14 @@
                     IsItemClickEnabled="False"
                     ItemContainerTransitions="{x:Null}"
                     ItemsSource="{x:Bind LogEntries, Mode=OneWay}"
+                    Loaded="LogList_Loaded"
                     SelectionMode="None"
                     Visibility="Collapsed">
+                    <ListView.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <ItemsStackPanel ItemsUpdatingScrollMode="KeepLastItemInView" />
+                        </ItemsPanelTemplate>
+                    </ListView.ItemsPanel>
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem">
                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />

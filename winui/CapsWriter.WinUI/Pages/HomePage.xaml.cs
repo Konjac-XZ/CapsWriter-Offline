@@ -6,6 +6,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
 
 namespace CapsWriter_WinUI.Pages;
@@ -32,6 +33,7 @@ public sealed partial class HomePage : Page
     private bool _synchronizingPolishModel;
     private bool _polishModelRequestInFlight;
     private string _currentPolishModel = string.Empty;
+    private ScrollViewer? _logScrollViewer;
 
     public ObservableCollection<LogEntry> LogEntries { get; } = [];
     public ObservableCollection<ModelState> ModelOptions { get; } = [];
@@ -66,6 +68,8 @@ public sealed partial class HomePage : Page
         {
             AddLogEntry(entry);
         }
+        // Navigation always resumes following after the restored logs are laid out.
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, ResumeLogFollowing);
         if (_client.LastSnapshot is { } snapshot)
         {
             ApplySnapshot(snapshot);
@@ -75,6 +79,11 @@ public sealed partial class HomePage : Page
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
+        if (_logScrollViewer is not null)
+        {
+            _logScrollViewer.ViewChanging -= LogScrollViewer_ViewChanging;
+            _logScrollViewer = null;
+        }
         if (!_subscribed)
         {
             return;
@@ -130,7 +139,70 @@ public sealed partial class HomePage : Page
             LogEntries.RemoveAt(0);
         }
         LogEntries.Add(entry);
-        LogList.ScrollIntoView(entry);
+    }
+
+    private void LogList_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (_logScrollViewer is not null)
+        {
+            return;
+        }
+        _logScrollViewer = FindDescendant<ScrollViewer>(LogList);
+        if (_logScrollViewer is not null)
+        {
+            _logScrollViewer.ViewChanging += LogScrollViewer_ViewChanging;
+        }
+    }
+
+    private void LogScrollViewer_ViewChanging(
+        object? sender,
+        ScrollViewerViewChangingEventArgs e)
+    {
+        if (_logScrollViewer is null || LogList.ItemsPanelRoot is not ItemsStackPanel panel)
+        {
+            return;
+        }
+        // Follow the tail only while the user is at the bottom. Keeping visible
+        // items anchored also preserves history when the 500-entry buffer trims.
+        bool atBottom = e.FinalView.VerticalOffset >= _logScrollViewer.ScrollableHeight - 2;
+        panel.ItemsUpdatingScrollMode = atBottom
+            ? ItemsUpdatingScrollMode.KeepLastItemInView
+            : ItemsUpdatingScrollMode.KeepItemsInView;
+    }
+
+    private void ResumeLogFollowing()
+    {
+        if (!IsLoaded
+            || LogList.Visibility != Visibility.Visible
+            || LogList.ActualHeight <= 0
+            || _logScrollViewer is null
+            || LogList.ItemsPanelRoot is not ItemsStackPanel panel)
+        {
+            return;
+        }
+        panel.ItemsUpdatingScrollMode = ItemsUpdatingScrollMode.KeepLastItemInView;
+        if (_logScrollViewer.ScrollableHeight > 0)
+        {
+            _logScrollViewer.ChangeView(null, _logScrollViewer.ScrollableHeight, null, true);
+        }
+    }
+
+    private static T? FindDescendant<T>(DependencyObject parent) where T : DependencyObject
+    {
+        int childCount = VisualTreeHelper.GetChildrenCount(parent);
+        for (int index = 0; index < childCount; index++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(parent, index);
+            if (child is T match)
+            {
+                return match;
+            }
+            if (FindDescendant<T>(child) is { } descendant)
+            {
+                return descendant;
+            }
+        }
+        return null;
     }
 
     private void SetLogAreaState(string state)
@@ -520,13 +592,22 @@ public sealed partial class HomePage : Page
         ToolTipService.SetToolTip(RealtimeToggle, toolTip);
     }
 
-    private void ClearLog_Click(object sender, RoutedEventArgs e) => LogEntries.Clear();
+    private void ClearLog()
+    {
+        LogEntries.Clear();
+        if (LogList.ItemsPanelRoot is ItemsStackPanel panel)
+        {
+            panel.ItemsUpdatingScrollMode = ItemsUpdatingScrollMode.KeepLastItemInView;
+        }
+    }
+
+    private void ClearLog_Click(object sender, RoutedEventArgs e) => ClearLog();
 
     private void ClearLogAccelerator_Invoked(
         KeyboardAccelerator sender,
         KeyboardAcceleratorInvokedEventArgs args)
     {
-        LogEntries.Clear();
+        ClearLog();
         args.Handled = true;
     }
 
