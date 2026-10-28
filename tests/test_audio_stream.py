@@ -45,6 +45,9 @@ def isolated_audio(monkeypatch):
     monkeypatch.setattr(Cosmic, "builtin_microphone_warning_shown", False)
     monkeypatch.setattr(audio, "_running", False)
     monkeypatch.setattr(audio, "_endpoint_id", None)
+    monkeypatch.setattr(audio, "_volume_device_ids", None)
+    monkeypatch.setattr(audio, "_volume_endpoint_id", None)
+    monkeypatch.setattr(audio, "maximize_input_volumes", Mock())
     monkeypatch.setattr(audio, "_device_name", "")
     monkeypatch.setattr(audio, "_input_devices", [("new", "Wireless Mic Rx")])
     monkeypatch.setattr(audio, "_preferred_endpoint_id", "")
@@ -93,6 +96,22 @@ def test_default_change_replaces_healthy_stream_but_duplicate_does_not() -> None
     cast(Mock, audio.stream_open).assert_called_once_with(
         cast(Mock, audio._find_wasapi_input).return_value
     )
+    cast(Mock, audio.maximize_input_volumes).assert_called_once()
+
+
+def test_volume_applies_on_start_catalog_and_selected_input_changes(monkeypatch):
+    audio._reconcile_input(None)
+    audio._reconcile_input(None)
+    maximize = cast(Mock, audio.maximize_input_volumes)
+    maximize.assert_called_once_with(None)
+    monkeypatch.setattr(
+        audio, "list_input_devices", lambda _: [("new", "Mic"), ("other", "Other")]
+    )
+    audio._reconcile_input(None)
+    assert maximize.call_count == 2
+    monkeypatch.setattr(audio, "get_default_input", lambda _: ("other", "Other"))
+    audio._reconcile_input(None)
+    assert maximize.call_count == 3
 
 
 def test_custom_input_uses_wasapi_and_persists_selection(monkeypatch) -> None:

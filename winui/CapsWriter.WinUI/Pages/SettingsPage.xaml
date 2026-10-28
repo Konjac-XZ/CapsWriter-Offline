@@ -26,13 +26,6 @@
             <InfoBar x:Name="StatusBar" IsClosable="False" IsOpen="False" />
 
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
-                <Grid>
-                    <TextBlock VerticalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}" Text="缩短长停顿" />
-                    <ToggleSwitch x:Name="TrimLongPausesToggle" Width="44" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" IsEnabled="False" OnContent="" OffContent="" AutomationProperties.Name="缩短长停顿" Toggled="TrimLongPauses_Toggled" />
-                </Grid>
-            </Border>
-
-            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                 <StackPanel Spacing="12">
                     <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="快捷操作" />
                     <Grid ColumnSpacing="12">
@@ -106,14 +99,6 @@
                 </StackPanel>
             </Border>
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
-                <StackPanel Spacing="8">
-                    <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="进程与路径" />
-                    <TextBlock x:Name="ProcessText" Text="Python 后端尚未连接" TextWrapping="Wrap" />
-                    <TextBlock x:Name="RootText" FontFamily="Cascadia Mono, Consolas" Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
-                </StackPanel>
-            </Border>
-
-            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                 <StackPanel Spacing="20">
                     <Grid>
                         <TextBlock VerticalAlignment="Center" TextLineBounds="Tight" Style="{StaticResource SubtitleTextBlockStyle}" Text="屏幕光效" />
@@ -175,6 +160,13 @@
                         <Button Grid.Column="2" HorizontalAlignment="Right" Content="恢复默认" Background="Transparent" BorderThickness="0" Click="LightingReset_Click" />
                     </Grid>
                 </StackPanel>
+            </Border>
+
+            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <Grid>
+                    <TextBlock VerticalAlignment="Center" TextLineBounds="Tight" Style="{StaticResource SubtitleTextBlockStyle}" Text="缩短长停顿" />
+                    <ToggleSwitch x:Name="TrimLongPausesToggle" Width="44" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" IsEnabled="False" OnContent="" OffContent="" AutomationProperties.Name="缩短长停顿" Toggled="TrimLongPauses_Toggled" />
+                </Grid>
             </Border>
         </StackPanel>
     </ScrollViewer>

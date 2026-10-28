@@ -15,6 +15,7 @@ from src.audio.default_input import (
     list_input_devices,
 )
 from src.audio.level_publisher import notify_level_available, update_latest_level
+from src.audio.input_volume import maximize_input_volumes
 from src.audio.recording import capture_lock, recording_id
 from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic
@@ -28,6 +29,8 @@ _shutdown = threading.Event()
 _endpoint_id: str | None = None
 _device_name = ""
 _input_devices: list[tuple[str, str]] = []
+_volume_device_ids: frozenset[str] | None = None
+_volume_endpoint_id: str | None = None
 _preferred_endpoint_id: str | None = None
 _stream_token: object | None = None
 _running: bool = False
@@ -277,11 +280,20 @@ def stream_start() -> bool:
 
 
 def _reconcile_input(enumerator) -> None:
-    global _endpoint_id, _device_name
+    global _endpoint_id, _device_name, _volume_device_ids, _volume_endpoint_id
     with _lock:
         if _shutdown.is_set():
             return
+        device_ids = frozenset(item[0] for item in list_input_devices(enumerator))
+        catalog_changed = device_ids != _volume_device_ids
+        if catalog_changed:
+            maximize_input_volumes(enumerator)
+            _volume_device_ids = device_ids
         endpoint_id, device_name, _follows_default = _resolve_input(enumerator)
+        if endpoint_id != _volume_endpoint_id:
+            if not catalog_changed:
+                maximize_input_volumes(enumerator)
+            _volume_endpoint_id = endpoint_id
         stream = Cosmic.stream
         healthy = stream is not None and (not _running or stream.active)
         if endpoint_id == _endpoint_id and healthy:
@@ -303,7 +315,9 @@ def _reconcile_input(enumerator) -> None:
 
 
 def _watch_default_input() -> None:
-    global _endpoint_id
+    global _endpoint_id, _volume_device_ids, _volume_endpoint_id
+    _volume_device_ids = None
+    _volume_endpoint_id = None
     comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
     enumerator = None
     notifications = None

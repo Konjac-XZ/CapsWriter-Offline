@@ -35,13 +35,7 @@ public sealed partial class SettingsPage : Page
 
     private async void Page_Loaded(object sender, RoutedEventArgs e)
     {
-        _client.SnapshotReceived += Client_SnapshotReceived;
         _client.ConnectionStateChanged += Client_ConnectionStateChanged;
-        if (_client.LastSnapshot is { } snapshot)
-        {
-            ApplySnapshot(snapshot);
-        }
-        RootText.Text = RepositoryLocator.FindRoot() ?? "找不到仓库根目录";
         await RefreshLogLevelAsync(showError: false);
         await RefreshTrimLongPausesAsync(showError: false);
     }
@@ -51,7 +45,6 @@ public sealed partial class SettingsPage : Page
         EndLightingPreview();
         _preview?.Dispose();
         _preview = null;
-        _client.SnapshotReceived -= Client_SnapshotReceived;
         _client.ConnectionStateChanged -= Client_ConnectionStateChanged;
     }
 
@@ -153,9 +146,6 @@ public sealed partial class SettingsPage : Page
         }
     }
 
-    private void Client_SnapshotReceived(object? sender, ServiceSnapshot snapshot) =>
-        DispatcherQueue.TryEnqueue(() => ApplySnapshot(snapshot));
-
     private void Client_ConnectionStateChanged(object? sender, string state) =>
         DispatcherQueue.TryEnqueue(async () =>
         {
@@ -172,18 +162,11 @@ public sealed partial class SettingsPage : Page
             }
         });
 
-    private void ApplySnapshot(ServiceSnapshot snapshot)
-    {
-        ProcessText.Text = $"Python PID {snapshot.Service.ProcessId} · "
-            + (snapshot.Service.Recording ? "正在录音" : snapshot.Service.Transcribing ? "正在处理" : "空闲");
-    }
-
     private async void Refresh_Click(object sender, RoutedEventArgs e)
     {
         try
         {
             await Task.WhenAll(
-                _client.RequestSnapshotAsync(),
                 RefreshLogLevelAsync(showError: true),
                 RefreshTrimLongPausesAsync(showError: true));
         }

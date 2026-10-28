@@ -64,7 +64,7 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
-        _notifyIcon = new NotifyIconService(this);
+        _notifyIcon = new NotifyIconService(WinRT.Interop.WindowNative.GetWindowHandle(this));
         _notifyIcon.ShowRequested += ShowFromTray;
         _notifyIcon.ReloadProvidersRequested += () => _ = ReloadProvidersFromTrayAsync();
         _notifyIcon.RestartBackendRequested += () => _ = RestartBackendFromTrayAsync();
@@ -104,6 +104,7 @@ public sealed partial class MainWindow : Window
 
     internal void ShowWindow()
     {
+        _notifyIcon?.EnsureIcon();
         if (AppWindow.Presenter is OverlappedPresenter presenter
             && presenter.State == OverlappedPresenterState.Minimized)
         {

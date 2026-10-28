@@ -8,6 +8,7 @@ import math
 import time
 from enum import StrEnum
 
+import clipman
 import pangu
 
 from src.audio.rename_audio import rename_audio
@@ -433,6 +434,20 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     )
     delivery = await _deliver_final(tsf_bridge, event.task_id, text)
     if delivery in {DeliveryOutcome.SUPPRESSED, DeliveryOutcome.FAILED}:
+        clipboard_copied = False
+        try:
+            clipman.init()
+            clipman.set(text)
+            clipboard_copied = True
+        except Exception as exc:
+            log_exception(
+                logger,
+                "ERROR",
+                "delivery.clipboard_copy_failed",
+                "复制最终结果到剪贴板失败",
+                exc,
+                task_id=event.task_id,
+            )
         event_id = log_event(
             logger,
             "ERROR",
@@ -440,13 +455,20 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             "无法安全上屏最终转录结果",
             task_id=event.task_id,
             delivery=delivery.value,
+            clipboard_copied=clipboard_copied,
         )
         gui_log_event(
             "ERROR",
             "delivery.final_failed",
-            "无法确认撤销未完成文本，已抑制最终输出以避免重复",
+            "无法确认撤销未完成文本，已抑制最终输出以避免重复；"
+            + (
+                "最终结果已复制到剪贴板"
+                if clipboard_copied
+                else "复制最终结果到剪贴板失败"
+            ),
             event_id,
             task_id=event.task_id,
+            clipboard_copied=clipboard_copied,
         )
         return
 

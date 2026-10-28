@@ -1,6 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using Microsoft.UI.Xaml;
+using CapsWriter.Diagnostics;
 
 namespace CapsWriter_WinUI.Services;
 
@@ -8,6 +8,7 @@ internal sealed class NotifyIconService : IDisposable
 {
     private const uint CallbackMessage = 0x8000 + 0x51;
     private const uint NimAdd = 0x00000000;
+    private const uint NimModify = 0x00000001;
     private const uint NimDelete = 0x00000002;
     private const uint NimSetVersion = 0x00000004;
     private const uint NifMessage = 0x00000001;
@@ -25,14 +26,15 @@ internal sealed class NotifyIconService : IDisposable
     private const uint TpmReturnCommand = 0x0100;
     private const uint ImageIcon = 1;
     private const uint LrLoadFromFile = 0x0010;
+    private const uint WmTimer = 0x0113;
+    private const nuint RecoveryTimerId = 1;
+    private const uint RecoveryIntervalMilliseconds = 5_000;
 
     private const uint ShowCommand = 1;
     private const uint ReloadCommand = 2;
     private const uint RestartCommand = 3;
     private const uint RestartApplicationCommand = 4;
     private const uint QuitCommand = 5;
-
-    private static readonly IntPtr MessageOnlyWindowParent = new(-3);
 
     private readonly IntPtr _ownerWindowHandle;
     private readonly IntPtr _moduleHandle;
@@ -44,6 +46,7 @@ internal sealed class NotifyIconService : IDisposable
     private readonly IntPtr _iconHandle;
     private NotifyIconData _iconData;
     private bool _disposed;
+    private bool _registrationFailed;
 
     public event Action? ShowRequested;
     public event Action? ReloadProvidersRequested;
@@ -51,9 +54,9 @@ internal sealed class NotifyIconService : IDisposable
     public event Action? RestartApplicationRequested;
     public event Action? QuitRequested;
 
-    public NotifyIconService(Window window)
+    public NotifyIconService(IntPtr ownerWindowHandle)
     {
-        _ownerWindowHandle = WinRT.Interop.WindowNative.GetWindowHandle(window);
+        _ownerWindowHandle = ownerWindowHandle;
         _taskbarCreatedMessage = RegisterWindowMessage("TaskbarCreated");
         _windowProcedure = WindowProc;
         _moduleHandle = GetModuleHandle(null);
@@ -79,7 +82,8 @@ internal sealed class NotifyIconService : IDisposable
             0,
             0,
             0,
-            MessageOnlyWindowParent,
+            // TaskbarCreated is broadcast only to top-level windows, not HWND_MESSAGE.
+            IntPtr.Zero,
             IntPtr.Zero,
             _moduleHandle,
             IntPtr.Zero);
@@ -96,7 +100,13 @@ internal sealed class NotifyIconService : IDisposable
             : Path.Combine(root, "assets", "client-icon.ico");
         _iconHandle = LoadImage(IntPtr.Zero, iconPath, ImageIcon, 0, 0, LrLoadFromFile);
         _iconData = CreateIconData();
-        AddIcon();
+        EnsureIcon();
+        if (SetTimer(_messageWindowHandle, RecoveryTimerId, RecoveryIntervalMilliseconds, IntPtr.Zero) == 0)
+        {
+            int error = Marshal.GetLastWin32Error();
+            Dispose();
+            throw new Win32Exception(error, "Could not start tray recovery timer.");
+        }
     }
 
     private NotifyIconData CreateIconData() => new()
@@ -110,23 +120,60 @@ internal sealed class NotifyIconService : IDisposable
         Tip = "CapsWriter",
     };
 
-    private void AddIcon()
+    public void EnsureIcon()
     {
         if (_disposed)
         {
             return;
         }
-        ShellNotifyIcon(NimAdd, ref _iconData);
-        _iconData.TimeoutOrVersion = NotifyIconVersion4;
-        ShellNotifyIcon(NimSetVersion, ref _iconData);
+        // Modify also checks whether Explorer still owns this icon. Do not delete a
+        // healthy icon: that causes flicker and can reset its notification-area position.
+        if (ShellNotifyIcon(NimModify, ref _iconData))
+        {
+            ReportRecovery();
+            return;
+        }
+        _iconData = CreateIconData();
+        if (ShellNotifyIcon(NimAdd, ref _iconData))
+        {
+            _iconData.TimeoutOrVersion = NotifyIconVersion4;
+            if (!ShellNotifyIcon(NimSetVersion, ref _iconData))
+            {
+                WinUiDiagnostics.Log(DiagnosticLevel.Warning, "tray.version_failed",
+                    "Could not set notification icon version; using legacy callbacks.");
+            }
+            WinUiDiagnostics.Log(DiagnosticLevel.Debug, "tray.icon_added", "Notification icon registered.");
+            ReportRecovery();
+        }
+        else if (!_registrationFailed)
+        {
+            _registrationFailed = true;
+            WinUiDiagnostics.Log(DiagnosticLevel.Warning, "tray.registration_failed",
+                "Notification icon registration failed; retrying every five seconds.");
+        }
+    }
+
+    private void ReportRecovery()
+    {
+        if (_registrationFailed)
+        {
+            _registrationFailed = false;
+            WinUiDiagnostics.Log(DiagnosticLevel.Info, "tray.registration_recovered",
+                "Notification icon registration recovered.");
+        }
     }
 
     private IntPtr WindowProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam)
     {
         if (message == _taskbarCreatedMessage)
         {
-            _iconData = CreateIconData();
-            AddIcon();
+            WinUiDiagnostics.Log(DiagnosticLevel.Debug, "tray.taskbar_created",
+                "Taskbar recreated; checking notification icon registration.");
+            EnsureIcon();
+        }
+        else if (message == WmTimer && unchecked((nuint)wParam) == RecoveryTimerId)
+        {
+            EnsureIcon();
         }
         else if (message == CallbackMessage)
         {
@@ -201,6 +248,7 @@ internal sealed class NotifyIconService : IDisposable
             return;
         }
         _disposed = true;
+        KillTimer(_messageWindowHandle, RecoveryTimerId);
         ShellNotifyIcon(NimDelete, ref _iconData);
         if (_iconHandle != IntPtr.Zero)
         {
@@ -307,6 +355,13 @@ internal sealed class NotifyIconService : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DestroyWindow(IntPtr window);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern nuint SetTimer(IntPtr window, nuint identifier, uint milliseconds, IntPtr callback);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool KillTimer(IntPtr window, nuint identifier);
 
     [DllImport("user32.dll")]
     private static extern IntPtr DefWindowProc(

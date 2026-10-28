@@ -114,8 +114,8 @@ def _render_rule_message_with_ids(
     included_ids: list[int] = []
     for index, rule in enumerate(rules, start=1):
         preferred = json.dumps(rule.preferred_value, ensure_ascii=False)
-        triggers = json.dumps(rule.matched_keywords, ensure_ascii=False)
-        line = f"{index}. 命中词={triggers}; 首选值={preferred}"
+        # Retrieval keywords identify records; they are not correction targets.
+        line = f"{index}. 首选值={preferred}"
         if rule.avoid_values:
             avoid = json.dumps(rule.avoid_values, ensure_ascii=False)
             line += f"; 避免值={avoid}"

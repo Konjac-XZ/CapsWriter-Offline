@@ -5,7 +5,6 @@ import time
 from src.infra.runtime_logging import TRACE_LEVEL
 from src.personalization import retrieval
 from src.personalization.retrieval import (
-    RetrievedRuleMessage,
     get_retrieval_settings,
     render_rule_message,
 )
@@ -44,13 +43,16 @@ def test_rendered_preferences_are_labeled_reference_data_before_asr():
         id=1,
         preferred_value="TypeScript",
         avoid_values=("Type Script",),
-        matched_keywords=("TypeScript",),
+        matched_keywords=("internal-lookup-only",),
         evidence_count=1,
         score=5,
     )
     rendered = render_rule_message([preference], 1000)
     assert rendered is not None
     assert '首选值="TypeScript"' in rendered
+    assert '避免值=["Type Script"]' in rendered
+    assert "internal-lookup-only" not in rendered
+    assert "命中词=" not in rendered
     assert "类型=" not in rendered
     assert rendered.startswith("# 动态纠错记录\n\n")
     assert "只在当前内容确实相关时用于校对" in rendered
@@ -69,6 +71,7 @@ def test_rendered_preferences_are_labeled_reference_data_before_asr():
     assert messages[1]["role"] == "user"
     assert "当前任务优先" in messages[1]["content"]
     assert messages[-2]["content"] == rendered
+    assert all("internal-lookup-only" not in item["content"] for item in messages)
     assert messages[-1]["content"].endswith("ASR 原文")
 
 
@@ -185,10 +188,19 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
     async def fake_get_provider(config):
         return FakeProvider()
 
-    async def fake_retrieve(**kwargs):
-        assert kwargs["asr_text"] == "Type Script"
-        assert kwargs["textbox_context"] == "前端项目"
-        return RetrievedRuleMessage("命中的长期偏好", (42,))
+    def fake_search(asr_text, textbox_context, **_kwargs):
+        assert asr_text == "Type Script"
+        assert textbox_context == "前端项目"
+        return [
+            RetrievedRule(
+                id=42,
+                preferred_value="TypeScript",
+                avoid_values=("Type Script",),
+                matched_keywords=("internal-lookup-only",),
+                evidence_count=1,
+                score=5,
+            )
+        ]
 
     context = PolishRequestContext(
         cfg={"enabled": True, "personalization": {"enabled": True}},
@@ -215,7 +227,7 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
     )
     monkeypatch.setattr(llm_polish, "_cfg", lambda: {"enabled": True})
     monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
-    monkeypatch.setattr(retrieval, "retrieve_rule_message", fake_retrieve)
+    monkeypatch.setattr(retrieval, "search_rules", fake_search)
     monkeypatch.setattr(
         "src.personalization.store.record_rule_usage",
         lambda ids: recorded_usage.append(tuple(ids)),
@@ -227,7 +239,15 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
     )
 
     assert result == "润色结果"
-    assert any(message["content"] == "命中的长期偏好" for message in captured_messages)
+    assert any(
+        '首选值="TypeScript"; 避免值=["Type Script"]' in message["content"]
+        for message in captured_messages
+    )
+    assert all(
+        "internal-lookup-only" not in message["content"]
+        and "命中词=" not in message["content"]
+        for message in captured_messages
+    )
     assert captured_messages[-1]["content"].endswith("Type Script")
     assert recorded_usage == [(42,)]
     assert "cached_tokens=750" in caplog.text

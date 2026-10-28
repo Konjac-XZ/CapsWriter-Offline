@@ -772,6 +772,9 @@ def test_unconfirmed_rollback_suppresses_final_paste_and_history(monkeypatch):
     bridge.owned = "task"
     typed = []
     recorded = []
+    copied = []
+    monkeypatch.setattr(pipeline.clipman, "init", lambda: None)
+    monkeypatch.setattr(pipeline.clipman, "set", copied.append)
 
     async def fake_type(text):
         typed.append(text)
@@ -791,4 +794,88 @@ def test_unconfirmed_rollback_suppresses_final_paste_and_history(monkeypatch):
         bridge,
     )
     assert typed == [] and recorded == []
+    assert copied == ["final text"]
     assert Cosmic.last_request_final_text == "final text"
+
+
+@pytest.mark.parametrize("translate", [False, True])
+@pytest.mark.parametrize("delivery_failure", ["cancel", "termination", "paste"])
+@pytest.mark.parametrize("clipboard_failure", [False, True])
+def test_failed_delivery_copies_completed_result_without_insertion(
+    monkeypatch, translate, delivery_failure, clipboard_failure
+):
+    now = time.time()
+    bridge = FakeBridge(commit=False, cancel=False)
+    if delivery_failure == "cancel":
+        bridge.owned = "task"
+    elif delivery_failure == "termination":
+        monkeypatch.setattr(bridge, "take_failed_termination_rollback", lambda _: True)
+    monkeypatch.setattr(bridge, "begin_result", False)
+    copied = []
+    initialized = []
+    gui_logs = []
+    side_effects = []
+
+    async def polish(_text, **kwargs):
+        await kwargs["on_text"]("partial polish")
+        return "completed polish"
+
+    async def translation(_text, *, on_text):
+        await on_text("partial translation")
+        return " completed translation "
+
+    async def paste(_text):
+        assert delivery_failure == "paste"
+        raise RuntimeError("paste failed")
+
+    def copy(text):
+        if clipboard_failure:
+            raise RuntimeError("clipboard unavailable")
+        copied.append(text)
+
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _: True)
+    monkeypatch.setattr(pipeline, "polish_text", polish)
+    monkeypatch.setattr(pipeline, "translate_text", translation)
+    monkeypatch.setattr(pipeline, "type_result", paste)
+    monkeypatch.setattr(pipeline.clipman, "init", lambda: initialized.append(True))
+    monkeypatch.setattr(pipeline.clipman, "set", copy)
+    monkeypatch.setattr(pipeline.Config, "restore_clipboard_after_paste", True)
+    monkeypatch.setattr(
+        pipeline,
+        "gui_log_event",
+        lambda *args, **kwargs: gui_logs.append((args, kwargs)),
+    )
+    for name in (
+        "record_finalized_text",
+        "record_input_characters",
+        "write_md",
+        "rename_audio",
+    ):
+        monkeypatch.setattr(
+            pipeline, name, lambda *args, **kwargs: side_effects.append(args)
+        )
+    monkeypatch.setattr(
+        "src.keyboard.play_music.play_completion_sound",
+        lambda: side_effects.append("sound"),
+    )
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="raw ASR",
+            recording_mode=RecordingMode.TRANSLATE
+            if translate
+            else RecordingMode.POLISH,
+        ),
+        bridge,
+    )
+    expected = "completed translation" if translate else "completed polish"
+    assert Cosmic.last_request_final_text == expected
+    assert initialized == [True]
+    assert copied == ([] if clipboard_failure else [expected])
+    assert side_effects == []
+    assert gui_logs[-1][1]["clipboard_copied"] is not clipboard_failure
+    assert gui_logs[-1][0][2].endswith(
+        "复制最终结果到剪贴板失败" if clipboard_failure else "最终结果已复制到剪贴板"
+    )
