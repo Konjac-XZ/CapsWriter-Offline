@@ -134,6 +134,356 @@ class AffinityBroker(FakeBroker):
         )
 
 
+class ReconnectingBroker(AffinityBroker):
+    def __init__(self):
+        super().__init__()
+        self.process_name = "notepad++.exe"
+        self.connection = 77
+        self.connected = True
+        self.fail_requests = False
+
+    def has_client(self, client_handle):
+        return self.connected and client_handle == self.connection
+
+    async def acquire(self, frame, timeout):
+        from dataclasses import replace
+
+        return replace(
+            await super().acquire(frame, timeout), client_handle=self.connection
+        )
+
+    async def request(self, frame, timeout, *, client_handle=None, client_kind=None):
+        if self.fail_requests or (client_handle and not self.has_client(client_handle)):
+            self.frames.append(frame)
+            self.client_handles.append(client_handle)
+            return None
+        return await super().request(
+            frame, timeout, client_handle=client_handle, client_kind=client_kind
+        )
+
+
+def test_disconnected_composition_does_not_block_new_tasks(enable_bridge):
+    broker = ReconnectingBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("old", "draft")
+        broker.fail_requests = True
+        assert not await bridge.commit("old", "final")
+        assert not await bridge.cancel("old")
+        assert bridge.owns_task("old")
+        broker.fail_requests = False
+        broker.connection = 88
+        assert not await bridge.begin_or_revise("old", "late revision")
+        assert not bridge.owns_task("old")
+        assert await bridge.begin_or_revise("new", "new draft")
+        assert await bridge.commit("new", "new final")
+        assert bridge.take_failed_termination_rollback("old")
+        assert not bridge.take_confirmed_termination_rollback("old")
+
+    asyncio.run(exercise())
+    assert broker.client_handles[-3:] == [88, 88, 88]
+
+
+def test_live_unresponsive_composition_still_blocks_replacement(enable_bridge):
+    broker = ReconnectingBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("old", "draft")
+        broker.fail_requests = True
+        assert not await bridge.begin_or_revise("new", "replacement")
+        assert bridge.owns_task("old")
+        broker.fail_requests = False
+        assert await bridge.begin_or_revise("new", "replacement")
+
+    asyncio.run(exercise())
+
+
+def test_disconnect_during_cancel_allows_next_task(enable_bridge):
+    class DisconnectDuringCancel(ReconnectingBroker):
+        async def request(self, frame, timeout, **kwargs):
+            if frame.operation == Operation.CANCEL:
+                self.connection = 88
+                return None
+            return await super().request(frame, timeout, **kwargs)
+
+    broker = DisconnectDuringCancel()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("old", "draft")
+        assert await bridge.begin_or_revise("new", "replacement")
+        assert bridge.take_failed_termination_rollback("old")
+        assert bridge.owns_task("new")
+
+    asyncio.run(exercise())
+
+
+def test_disconnect_suppresses_old_final_but_new_task_can_commit(
+    enable_bridge, monkeypatch
+):
+    from src.pipeline import recv_result as pipeline
+
+    broker = ReconnectingBroker()
+    bridge = TsfSpeechTipBridge(broker)
+    pasted = []
+
+    async def paste(text):
+        pasted.append(text)
+
+    monkeypatch.setattr(pipeline, "type_result", paste)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("old", "draft")
+        broker.connection = 88
+        assert await pipeline._deliver_final(bridge, "old", "final") is (
+            pipeline.DeliveryOutcome.SUPPRESSED
+        )
+        assert await bridge.begin_or_revise("new", "next")
+        assert await pipeline._deliver_final(bridge, "new", "next final") is (
+            pipeline.DeliveryOutcome.COMMITTED
+        )
+
+    asyncio.run(exercise())
+    assert pasted == []
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_uncertain_begin_and_failed_cancel_never_authorize_paste(
+    enable_bridge, monkeypatch, disconnect
+):
+    from src.pipeline import recv_result as pipeline
+
+    broker = ReconnectingBroker()
+    broker.responses = {int(Operation.BEGIN): [None], int(Operation.CANCEL): [None] * 3}
+    bridge = TsfSpeechTipBridge(broker)
+    pasted = []
+
+    async def paste(text):
+        pasted.append(text)
+
+    monkeypatch.setattr(pipeline, "type_result", paste)
+
+    async def exercise():
+        assert not await bridge.begin_or_revise("old", "possibly inserted")
+        if disconnect:
+            broker.connection = 88
+        assert await pipeline._deliver_final(bridge, "old", "final") is (
+            pipeline.DeliveryOutcome.SUPPRESSED
+        )
+        if disconnect:
+            assert await bridge.begin_or_revise("new", "next")
+        else:
+            assert not await bridge.begin_or_revise("new", "next")
+
+    asyncio.run(exercise())
+    assert pasted == []
+
+
+@pytest.mark.parametrize("operation", [Operation.BEGIN, Operation.REVISE])
+def test_retirement_during_successful_ack_does_not_revive_state(
+    enable_bridge, operation
+):
+    class RetiringBroker(ReconnectingBroker):
+        async def request(self, frame, timeout, **kwargs):
+            reply = await super().request(frame, timeout, **kwargs)
+            if frame.operation == operation:
+                self.connection = 88
+                bridge.owns_task("old")
+            return reply
+
+    broker = RetiringBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        if operation == Operation.REVISE:
+            assert await bridge.begin_or_revise("old", "draft")
+        assert not await bridge.begin_or_revise("old", "updated")
+        assert bridge._state is None
+        assert bridge.take_failed_termination_rollback("old")
+
+    asyncio.run(exercise())
+
+
+def test_residual_native_composition_rejection_cannot_fallback(
+    enable_bridge, monkeypatch
+):
+    from src.pipeline import recv_result as pipeline
+
+    broker = ReconnectingBroker()
+    broker.responses = {
+        int(Operation.BEGIN): [Status.INACTIVE_SESSION],
+        int(Operation.CANCEL): [Status.INACTIVE_SESSION] * 2,
+    }
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def paste(_text):
+        pytest.fail("must not paste into an unresolved native composition")
+
+    monkeypatch.setattr(pipeline, "type_result", paste)
+
+    async def exercise():
+        assert not await bridge.begin_or_revise("new", "draft")
+        assert await pipeline._deliver_final(bridge, "new", "final") is (
+            pipeline.DeliveryOutcome.SUPPRESSED
+        )
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("defer_final", [False, True])
+def test_successful_internal_cancel_overrides_concurrent_retirement(
+    enable_bridge, monkeypatch, defer_final
+):
+    from src.pipeline import recv_result as pipeline
+
+    class RetireDuringCancel(ReconnectingBroker):
+        async def request(self, frame, timeout, **kwargs):
+            reply = await super().request(frame, timeout, **kwargs)
+            if frame.operation == Operation.CANCEL:
+                self.connection = 88
+                bridge.owns_task("old")
+            return reply
+
+    broker = RetireDuringCancel()
+    if defer_final:
+        broker.process_name = "ChatGPT.exe"
+    else:
+        broker.responses = {int(Operation.BEGIN): [None]}
+    bridge = TsfSpeechTipBridge(broker)
+    pasted = []
+
+    async def paste(text):
+        pasted.append(text)
+
+    monkeypatch.setattr(pipeline, "type_result", paste)
+
+    async def exercise():
+        if defer_final:
+            assert await bridge.begin_or_revise("old", "first line")
+        assert not await bridge.begin_or_revise("old", "line 1\nline 2")
+        assert await pipeline._deliver_final(bridge, "old", "final") is (
+            pipeline.DeliveryOutcome.FALLBACK_PASTED
+        )
+
+    asyncio.run(exercise())
+    assert pasted == ["final"]
+
+
+def test_broker_restart_during_acquire_does_not_start_old_request(enable_bridge):
+    class RestartDuringAcquire(ReconnectingBroker):
+        async def acquire(self, frame, timeout):
+            reply = await super().acquire(frame, timeout)
+            bridge.stop()
+            return reply
+
+    broker = RestartDuringAcquire()
+    bridge = TsfSpeechTipBridge(broker)
+    assert not asyncio.run(bridge.begin_or_revise("old", "draft"))
+    assert all(frame.operation != Operation.BEGIN for frame in broker.frames)
+
+
+def test_cancelled_previous_task_is_released_even_if_next_acquire_fails(enable_bridge):
+    class UnavailableAcquire(ReconnectingBroker):
+        available = True
+
+        async def acquire(self, frame, timeout):
+            if not self.available:
+                return None
+            return await super().acquire(frame, timeout)
+
+    broker = UnavailableAcquire()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("old", "draft")
+        broker.available = False
+        assert not await bridge.begin_or_revise("new", "draft")
+        assert not bridge.owns_task("old")
+        broker.available = True
+        broker.responses = {int(Operation.CANCEL): [Status.INACTIVE_SESSION]}
+        assert await bridge.begin_or_revise("next", "draft")
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "status", [None, Status.EDIT_SESSION_TIMEOUT, Status.NO_CONTEXT]
+)
+@pytest.mark.parametrize("connected", [False, True])
+def test_failed_acquire_cannot_bypass_unresolved_native_recovery(
+    enable_bridge, monkeypatch, status, connected
+):
+    from dataclasses import replace
+    from src.pipeline import recv_result as pipeline
+
+    class RecoveryAcquire(ReconnectingBroker):
+        recovering = False
+
+        @property
+        def client_count(self):
+            return int(self.connected)
+
+        async def acquire(self, frame, timeout):
+            reply = await super().acquire(frame, timeout)
+            if not self.recovering:
+                return reply
+            if status is None:
+                return None
+            return replace(reply, frame=replace(reply.frame, status=status))
+
+    broker = RecoveryAcquire()
+    bridge = TsfSpeechTipBridge(broker)
+    pasted = []
+
+    async def paste(text):
+        pasted.append(text)
+
+    monkeypatch.setattr(pipeline, "type_result", paste)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("old", "old draft")
+        broker.connection = 88
+        broker.connected = connected
+        broker.recovering = True
+        assert not await bridge.begin_or_revise("new", "new draft")
+        result = await pipeline._deliver_final(bridge, "new", "new final")
+        expected = (
+            pipeline.DeliveryOutcome.FALLBACK_PASTED
+            if status == Status.NO_CONTEXT
+            else pipeline.DeliveryOutcome.SUPPRESSED
+        )
+        assert result is expected
+
+    asyncio.run(exercise())
+    assert pasted == (["new final"] if status == Status.NO_CONTEXT else [])
+
+
+def test_failed_previous_cancel_also_suppresses_new_task_final(
+    enable_bridge, monkeypatch
+):
+    from src.pipeline import recv_result as pipeline
+
+    broker = ReconnectingBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def paste(_text):
+        pytest.fail("must not paste while the preceding composition is still owned")
+
+    monkeypatch.setattr(pipeline, "type_result", paste)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("old", "old draft")
+        broker.fail_requests = True
+        assert not await bridge.begin_or_revise("new", "new draft")
+        assert await pipeline._deliver_final(bridge, "new", "new final") is (
+            pipeline.DeliveryOutcome.SUPPRESSED
+        )
+
+    asyncio.run(exercise())
+
+
 @pytest.fixture
 def enable_bridge(monkeypatch):
     monkeypatch.setattr("src.tsf_ipc.bridge.platform.system", lambda: "Windows")

@@ -36,6 +36,41 @@ def test_pipe_server_does_not_cap_loaded_tip_clients_at_sixteen():
     assert PIPE_UNLIMITED_INSTANCES == 255
 
 
+def test_reused_os_handle_cannot_receive_old_connection_requests():
+    async def exercise():
+        broker = WindowsNamedPipeBroker("unused")
+        broker._loop = asyncio.get_running_loop()
+        old = _PipeClient(123, connection_id=next(broker._connection_ids))
+        new = _PipeClient(123, connection_id=next(broker._connection_ids))
+        broker._clients = {new.connection_id: new}
+        assert not broker.has_client(old.connection_id)
+        assert broker.has_client(new.connection_id)
+        request = Frame(Operation.CANCEL, uuid.uuid4(), 2)
+        assert (
+            await broker.request(request, 0.01, client_handle=old.connection_id) is None
+        )
+        assert new.outgoing.empty()
+
+        task = asyncio.create_task(
+            broker.request(request, 1, client_handle=new.connection_id)
+        )
+        await _wait_for_outgoing(new)
+        broker._resolve_ack(
+            new.connection_id,
+            Frame(
+                int(Operation.ACK_FLAG) | int(Operation.CANCEL),
+                request.session_id,
+                request.revision,
+                status=Status.APPLIED,
+            ),
+        )
+        reply = await task
+        assert reply is not None
+        assert reply.client_handle == new.connection_id
+
+    asyncio.run(exercise())
+
+
 def test_accept_lifecycle_preserves_thread_failure():
     async def exercise() -> None:
         broker = WindowsNamedPipeBroker("unused")
@@ -102,6 +137,57 @@ def test_windows_pipe_request_ack_round_trip():
             client.wait(timeout=2.0)
             broker.stop()
         assert client.returncode == 0
+
+    asyncio.run(exercise())
+
+
+def test_bridge_recovers_after_real_pipe_client_exit(monkeypatch):
+    from src.tsf_ipc.bridge import TsfSpeechTipBridge
+
+    monkeypatch.setattr(
+        "src.tsf_ipc.bridge.Config.tsf_speech_tip_enabled", True, raising=False
+    )
+    pipe_name = rf"\\.\pipe\CapsWriter.TsfSpeechTip.test.{uuid.uuid4().hex}"
+
+    async def exercise():
+        broker = WindowsNamedPipeBroker(pipe_name)
+        bridge = TsfSpeechTipBridge(broker)
+        assert bridge.start(asyncio.get_running_loop())
+        clients = []
+        helper = Path(__file__).parent / "helpers" / "tsf_pipe_client.py"
+        try:
+            previous_connection = 0
+            for task_id in ("old", "new"):
+                client = subprocess.Popen(
+                    [sys.executable, str(helper), pipe_name, "--exit-on-ping"]
+                )
+                clients.append(client)
+                assert await broker.wait_for_client(2)
+                assert await bridge.begin_or_revise(task_id, "draft")
+                state = bridge._state
+                assert state is not None
+                assert state.client_handle > previous_connection
+                previous_connection = state.client_handle
+                await broker.request(
+                    Frame(Operation.PING, uuid.uuid4(), 1),
+                    1,
+                    client_handle=state.client_handle,
+                )
+                assert await asyncio.to_thread(client.wait, timeout=2) == 0
+                for _ in range(200):
+                    if broker.client_count == 0:
+                        break
+                    await asyncio.sleep(0.01)
+                assert broker.client_count == 0
+            assert not bridge.owns_task("new")
+            assert bridge.take_failed_termination_rollback("old")
+            assert bridge.take_failed_termination_rollback("new")
+        finally:
+            for client in clients:
+                if client.poll() is None:
+                    client.kill()
+                    client.wait(timeout=2)
+            bridge.stop()
 
     asyncio.run(exercise())
 
@@ -396,6 +482,124 @@ def test_request_returns_negative_after_every_target_client_rejects():
         response = await response_task
         assert response is not None
         assert response.frame.status == Status.EDIT_SESSION_FAILED
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("unsafe_first", [True, False])
+@pytest.mark.parametrize(
+    "safe_status", [Status.IGNORED_NOT_FOREGROUND, Status.NO_CONTEXT]
+)
+def test_background_rejection_cannot_hide_foreground_recovery(
+    unsafe_first, safe_status
+):
+    async def exercise():
+        broker = WindowsNamedPipeBroker("unused")
+        broker._loop = asyncio.get_running_loop()
+        broker._clients = {1: _PipeClient(1), 2: _PipeClient(2)}
+        frame = Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1)
+        task = asyncio.create_task(broker.request(frame, 1))
+        await asyncio.sleep(0)
+        responses = [(1, Status.EDIT_SESSION_TIMEOUT), (2, safe_status)]
+        if not unsafe_first:
+            responses.reverse()
+        for connection, status in responses:
+            broker._resolve_ack(
+                connection,
+                Frame(
+                    int(Operation.ACK_FLAG) | int(Operation.QUERY_CONTEXT),
+                    frame.session_id,
+                    frame.revision,
+                    status=status,
+                ),
+            )
+        reply = await task
+        assert reply is not None
+        assert reply.frame.status == Status.EDIT_SESSION_TIMEOUT
+        assert reply.client_handle == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("foreground_disconnect", [False, True])
+def test_multi_client_recovery_failure_suppresses_final_delivery(
+    monkeypatch, foreground_disconnect
+):
+    from src.pipeline import recv_result as pipeline
+    from src.tsf_ipc.bridge import TsfSpeechTipBridge
+
+    monkeypatch.setattr("src.tsf_ipc.bridge.Config.tsf_speech_tip_enabled", True)
+
+    async def paste(_text):
+        pytest.fail("background refusal must not authorize unsafe final paste")
+
+    monkeypatch.setattr(pipeline, "type_result", paste)
+
+    async def exercise():
+        broker = WindowsNamedPipeBroker("unused")
+        broker._loop = asyncio.get_running_loop()
+        foreground = _PipeClient(1)
+        background = _PipeClient(2)
+        broker._clients = {1: foreground, 2: background}
+        bridge = TsfSpeechTipBridge(broker)
+        bridge._acquisition_uncertain = True
+        task = asyncio.create_task(bridge.begin_or_revise("new", "draft"))
+        frame, _ = await _wait_for_outgoing(foreground)
+        for connection, status in (
+            (1, Status.EDIT_SESSION_TIMEOUT),
+            (2, Status.IGNORED_NOT_FOREGROUND),
+        ):
+            if connection == 1 and foreground_disconnect:
+                broker._clients.pop(1)
+                broker._resolve_disconnect(1)
+                continue
+            broker._resolve_ack(
+                connection,
+                Frame(
+                    int(Operation.ACK_FLAG) | int(Operation.QUERY_CONTEXT),
+                    frame.session_id,
+                    frame.revision,
+                    status=status,
+                ),
+            )
+        assert not await task
+        assert bridge._acquisition_uncertain
+        assert await pipeline._deliver_final(bridge, "new", "final") is (
+            pipeline.DeliveryOutcome.SUPPRESSED
+        )
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("remaining_applied", [False, True])
+def test_unconfirmed_disconnect_cannot_be_overridden_by_safe_rejection(
+    remaining_applied,
+):
+    async def exercise():
+        broker = WindowsNamedPipeBroker("unused")
+        broker._loop = asyncio.get_running_loop()
+        broker._clients = {1: _PipeClient(1), 2: _PipeClient(2)}
+        request = Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1)
+        task = asyncio.create_task(broker.request(request, 1))
+        await asyncio.sleep(0)
+        broker._clients.pop(1)
+        broker._resolve_disconnect(1)
+        broker._resolve_ack(
+            2,
+            Frame(
+                int(Operation.ACK_FLAG) | int(Operation.QUERY_CONTEXT),
+                request.session_id,
+                request.revision,
+                status=Status.APPLIED
+                if remaining_applied
+                else Status.IGNORED_NOT_FOREGROUND,
+            ),
+        )
+        reply = await task
+        if remaining_applied:
+            assert reply is not None and reply.frame.status == Status.APPLIED
+        else:
+            assert reply is None
 
     asyncio.run(exercise())
 

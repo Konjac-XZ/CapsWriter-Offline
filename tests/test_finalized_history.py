@@ -175,6 +175,13 @@ def test_tsf_edit_updates_history_and_exposes_before_after(monkeypatch, tmp_path
         ("闲聊 Black Hat", "闲聊：Black Hat"),
         ("第一项；第二项。", "第一项，第二项。"),
         ("使用「候选」筛选。", "使用候选筛选！"),
+        ("你好世界。", "你好 世界。"),
+        ("hello world", "helloworld"),
+        ("第一项第二项", "第一项\t第二项"),
+        ("第一行第二行", "第一行\n第二行"),
+        ("第一行 第二行", "第一行\r\n\t第二行"),
+        ("你好，世界。", "你好\n\t世界！"),
+        ("你好世界", "你好\u3000世界"),
     ],
 )
 def test_punctuation_only_edit_is_not_captured(
@@ -212,7 +219,7 @@ def test_punctuation_only_edit_is_not_captured(
     [
         ("正文相同。", "正文已经不同。"),
         ("version 1.0。", "version 1.1。"),
-        ("你好世界。", "你好 世界。"),
+        ("你好世界。", "你好 新世界。"),
     ],
 )
 def test_non_terminal_edit_is_still_captured(monkeypatch, original: str, current: str):
@@ -244,7 +251,8 @@ def test_non_terminal_edit_is_still_captured(monkeypatch, original: str, current
     assert corrections[-1]["corrected_text"] == current
 
 
-def test_punctuation_only_edit_withdraws_pending_correction(monkeypatch):
+@pytest.mark.parametrize("current", ["原始正文", "原始\t正文。", "原始\n正文。"])
+def test_punctuation_only_edit_withdraws_pending_correction(monkeypatch, current):
     monkeypatch.setattr(
         llm_polish,
         "_cfg",
@@ -264,10 +272,10 @@ def test_punctuation_only_edit_withdraws_pending_correction(monkeypatch):
 
     llm_polish.record_finalized_text("原始正文。", "session-1")
     assert llm_polish.update_finalized_text("session-1", "中间修改。")
-    assert llm_polish.update_finalized_text("session-1", "原始正文")
+    assert llm_polish.update_finalized_text("session-1", current)
 
     item = llm_polish._finalized_history[0]
-    assert item.current_text == "原始正文"
+    assert item.current_text == current
     assert item.tracking_status == "unchanged"
     assert [event["corrected_text"] for event in corrections] == [
         "中间修改。",
@@ -354,7 +362,7 @@ def test_tsf_edit_survives_short_history_eviction_in_correction_journal(
     monkeypatch.setattr(llm_polish, "_history_loaded", False)
 
     llm_polish.record_finalized_text(
-        "Type Script",
+        "Type Skript",
         "session-1",
         asr_text="泰普斯克瑞普特",
         polish_textbox_context="前文<|caret|>后文",
@@ -380,7 +388,7 @@ def test_tsf_edit_survives_short_history_eviction_in_correction_journal(
         "泰普斯克瑞普特",
         "前文<|caret|>后文",
         '["第一条上屏","第二条上屏"]',
-        "Type Script",
+        "Type Skript",
         "TypeScript",
     )
     assert saved_context == "前文<|caret|>后文"
@@ -409,7 +417,7 @@ def test_correction_observed_before_history_binding_is_journaled(monkeypatch):
     monkeypatch.setattr(llm_polish, "_history_loaded", False)
 
     llm_polish.record_finalized_text(
-        "Type Script",
+        "Type Skript",
         "session-race",
         asr_text="泰普斯克瑞普特",
     )
@@ -418,7 +426,7 @@ def test_correction_observed_before_history_binding_is_journaled(monkeypatch):
         correction = database.execute(
             "SELECT asr_text, committed_text, corrected_text FROM correction_events"
         ).fetchone()
-    assert tuple(correction) == ("泰普斯克瑞普特", "Type Script", "TypeScript")
+    assert tuple(correction) == ("泰普斯克瑞普特", "Type Skript", "TypeScript")
 
 
 def test_trailing_punctuation_edit_before_history_binding_is_not_captured(monkeypatch):

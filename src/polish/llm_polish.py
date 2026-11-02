@@ -298,19 +298,10 @@ def _personalization_enabled() -> bool:
 
 
 def _is_punctuation_only_edit(original: str, current: str) -> bool:
-    """Return whether only Unicode punctuation or its adjacent spacing changed."""
-
-    def without_punctuation(text: str) -> str:
-        return "".join(
-            character
-            for character in text
-            if not unicodedata.category(character).startswith("P")
-        )
+    """Return whether only Unicode punctuation or whitespace changed."""
 
     if original == current:
         return False
-    if without_punctuation(original) == without_punctuation(current):
-        return True
 
     def without_marks(text: str) -> str:
         return "".join(
@@ -320,16 +311,7 @@ def _is_punctuation_only_edit(original: str, current: str) -> bool:
             and not unicodedata.category(character).startswith("P")
         )
 
-    def punctuation(text: str) -> str:
-        return "".join(
-            character
-            for character in text
-            if unicodedata.category(character).startswith("P")
-        )
-
-    return without_marks(original) == without_marks(current) and punctuation(
-        original
-    ) != punctuation(current)
+    return without_marks(original) == without_marks(current)
 
 
 def record_finalized_text(
@@ -2022,10 +2004,8 @@ async def polish_text(
                 ),
                 context.cfg,
             )
-            # TODO: Re-enable duplicate-prefix removal only after it uses a
-            # pre-TSF-composition textbox snapshot. Capturing context after TSF
-            # inserts the current ASR text can remove the entire polished result
-            # and leave only newly added punctuation.
+            # Current-line prefix removal is handled by the conservative
+            # postprocessor; do not use the legacy arbitrary-overlap helper.
             return polished_text
 
         return text

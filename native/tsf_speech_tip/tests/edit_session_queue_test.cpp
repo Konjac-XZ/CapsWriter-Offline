@@ -7,6 +7,7 @@
 #include "edit_session_queue.h"
 #include "edit_session_policy.h"
 #include "edit_session_watchdog.h"
+#include "pipe_recovery_state.h"
 
 using caps_writer::tsf::EditSessionQueue;
 using caps_writer::tsf::EditSessionWatchdogState;
@@ -196,6 +197,49 @@ void TestCancellationEndsOnlyAfterTextAndSelectionRestore() {
           "failed restoration must never cross the cancellation boundary");
 }
 
+void TestReconnectRecoveryPrecedesNewWorkWithoutAbandoningOutstandingEdit() {
+    constexpr std::array<std::uint8_t, 16> old_session{1};
+    constexpr std::array<std::uint8_t, 16> new_session{2};
+    EditSessionQueue queue;
+    queue.Push(MakeFrame(Operation::Begin, old_session, 1));
+    Check(queue.StartNext().has_value(), "old BEGIN must become outstanding");
+    queue.Push(MakeFrame(Operation::Commit, old_session, 2));
+    queue.DiscardPending();
+    Check(queue.outstanding(), "disconnect must preserve outstanding ownership");
+    Check(queue.pending_size() == 0, "old pipe work must be discarded");
+    queue.Push(MakeFrame(Operation::Begin, new_session, 1));
+    Check(!queue.StartNext().has_value(), "reconnect must wait for late old BEGIN");
+    queue.Complete();
+    queue.PushRecovery(MakeFrame(Operation::Cancel, old_session, 2));
+    auto recovery = queue.StartNext();
+    Check(recovery.has_value() && recovery->header.session_id == old_session,
+          "recovery must cancel the old composition before new BEGIN");
+    queue.Complete();
+    auto next = queue.StartNext();
+    Check(next.has_value() && next->header.session_id == new_session,
+          "new work must resume after recovery");
+}
+
+void TestRecoveryRetriesActualCompositionWithoutBusyLoop() {
+    using caps_writer::tsf::PipeRecoveryAction;
+    caps_writer::tsf::PipeRecoveryState recovery;
+    recovery.Request();
+    Check(recovery.Poll(100, true, false, 1000) == PipeRecoveryAction::Wait,
+          "a late outstanding BEGIN must finish before recovery decides it is empty");
+    Check(recovery.Poll(101, false, true, 1000) == PipeRecoveryAction::Cancel,
+          "late BEGIN composition must be cancelled");
+    // Ordinary cancellation failure leaves the composition present.
+    Check(recovery.Poll(102, false, true, 1000) == PipeRecoveryAction::Wait,
+          "failed cancellation must not spin the edit queue");
+    Check(recovery.Poll(1100, false, true, 1000) == PipeRecoveryAction::Wait,
+          "new writes must remain blocked during cooldown");
+    Check(recovery.Poll(1101, false, true, 1000) == PipeRecoveryAction::Cancel,
+          "ordinary failure must retry the real composition after cooldown");
+    Check(recovery.Poll(1102, false, false, 1000) == PipeRecoveryAction::Ready,
+          "successful restoration must immediately release new work");
+    Check(!recovery.pending(), "recovery responsibility must end after restoration");
+}
+
 }  // namespace
 
 int main() {
@@ -207,5 +251,7 @@ int main() {
     TestWatchdogMakesLateCallbacksStale();
     TestAbandonDrainsPendingFrames();
     TestCancellationEndsOnlyAfterTextAndSelectionRestore();
+    TestReconnectRecoveryPrecedesNewWorkWithoutAbandoningOutstandingEdit();
+    TestRecoveryRetriesActualCompositionWithoutBusyLoop();
     return 0;
 }

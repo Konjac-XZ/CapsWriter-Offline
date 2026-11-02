@@ -26,7 +26,7 @@ from src.tsf_ipc.windows_pipe import (
 )
 
 
-def main(pipe_name: str) -> None:
+def main(pipe_name: str, *, exit_on_ping: bool = False) -> None:
     client_api = WindowsNamedPipeBroker(pipe_name)
     client_api._configure_winapi()
     deadline = time.monotonic() + 3.0
@@ -78,11 +78,13 @@ def main(pipe_name: str) -> None:
                 ),
             ):
                 raise OSError("failed to write ACK")
-            if request.operation == Operation.BEGIN:
+            if request.operation == (
+                Operation.PING if exit_on_ping else Operation.BEGIN
+            ):
                 break
     finally:
         client_api._kernel32.CloseHandle(handle)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], exit_on_ping="--exit-on-ping" in sys.argv[2:])

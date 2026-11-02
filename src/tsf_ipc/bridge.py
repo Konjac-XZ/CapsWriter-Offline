@@ -22,6 +22,7 @@ from .host_processor import (
 )
 from .context_snapshot import TsfContextSnapshot, decode_context_snapshot
 from .protocol import (
+    SAFE_CONTEXT_REJECTIONS,
     CompositionStyle,
     Frame,
     Operation,
@@ -105,6 +106,8 @@ class TsfSpeechTipBridge:
         self._broker = broker or WindowsNamedPipeBroker()
         self._processor_registry = processor_registry or DEFAULT_HOST_PROCESSOR_REGISTRY
         self._state: _CompositionState | None = None
+        self._lifecycle_epoch = 0
+        self._acquisition_uncertain = False
         self._lock = asyncio.Lock()
         self._rollback_confirmed_tasks: set[str] = set()
         self._rollback_failed_tasks: set[str] = set()
@@ -735,6 +738,7 @@ class TsfSpeechTipBridge:
         return self._broker.startup_error
 
     def stop(self) -> None:
+        self._lifecycle_epoch += 1
         if self._active_tracked_session_id is not None:
             self._stop_tracking(
                 self._active_tracked_session_id, reason="bridge_stopped"
@@ -742,6 +746,7 @@ class TsfSpeechTipBridge:
         else:
             self._cancel_tracking_rebases()
         self._broker.stop()
+        self._retire_disconnected_composition()
 
     async def wait_until_stopped(self) -> None:
         """Expose the accept-thread lifetime to the runtime supervisor."""
@@ -780,12 +785,51 @@ class TsfSpeechTipBridge:
         }
 
     def owns_task(self, task_id: str | None) -> bool:
+        self._retire_disconnected_composition()
         return bool(
             task_id
             and self._state is not None
             and self._state.task_id == task_id
             and self._state.captured
         )
+
+    def _retire_disconnected_composition(self) -> None:
+        """Release a dead connection without claiming its text was rolled back.
+
+        A missing ACK alone is not proof of disconnect. Only the broker's exact
+        connection identity permits retiring ownership, so a transient timeout
+        on a live composition still blocks unsafe replacement.
+        """
+        state = self._state
+        has_client = getattr(self._broker, "has_client", None)
+        if (
+            state is None
+            or not state.client_handle
+            or has_client is None
+            or has_client(state.client_handle)
+        ):
+            return
+        if state.captured:
+            self._acquisition_uncertain = True
+            self._rollback_confirmed_tasks.discard(state.task_id)
+            self._rollback_failed_tasks.add(state.task_id)
+        self._state = None
+        log_event(
+            _LOGGER,
+            "WARNING",
+            "tsf.composition_connection_lost",
+            "TSF 会话连接已失效，已解除对后续任务的占用",
+            task_id=state.task_id,
+            session_id=str(state.session_id),
+            connection_id=state.client_handle,
+            host_process_id=state.host.process_id,
+            host_process_name=state.host.process_name,
+            rollback_confirmed=False,
+        )
+
+    def _composition_is_current(self, state: _CompositionState) -> bool:
+        self._retire_disconnected_composition()
+        return self._state is state and state.captured
 
     def take_committed_session_id(self, task_id: str | None) -> str | None:
         if task_id is None:
@@ -824,6 +868,7 @@ class TsfSpeechTipBridge:
         timeout: float | None = None,
         client_handle: int = 0,
         client_kind: str | None = None,
+        accept_rejection: bool = False,
     ) -> BrokerReply | None:
         started = time.monotonic()
         clients_before = getattr(self._broker, "client_count", None)
@@ -853,29 +898,45 @@ class TsfSpeechTipBridge:
             )
             return None
         ack_frame = ack.frame if ack is not None else None
-        applied = bool(
+        valid_ack = bool(
             ack_frame
             and ack_frame.is_ack
             and ack_frame.acknowledged_operation == int(frame.operation)
             and ack_frame.session_id == frame.session_id
             and ack_frame.revision == frame.revision
+        )
+        applied = (
+            valid_ack
+            and ack_frame is not None
             and ack_frame.status == int(Status.APPLIED)
         )
         if ack is None:
-            result = "no_clients" if clients_before == 0 else "timeout_or_disconnect"
+            has_client = getattr(self._broker, "has_client", None)
+            if (
+                client_handle
+                and has_client is not None
+                and not has_client(client_handle)
+            ):
+                result = "target_disconnected"
+            else:
+                result = (
+                    "no_clients" if clients_before == 0 else "timeout_or_disconnect"
+                )
         elif ack_frame is None or not ack_frame.is_ack:
             result = "invalid_response"
         else:
             result = self._status_name(ack_frame.status)
         self._log_request_result(frame, started, result, clients_before)
-        return ack if applied else None
+        return ack if applied or (accept_rejection and valid_ack) else None
 
     async def _acquire_applied(
-        self, frame: Frame, *, timeout: float
+        self, frame: Frame, *, timeout: float, accept_rejection: bool = False
     ) -> BrokerReply | None:
         acquire = getattr(self._broker, "acquire", None)
         if acquire is None:
-            return await self._request_applied(frame, timeout=timeout)
+            return await self._request_applied(
+                frame, timeout=timeout, accept_rejection=accept_rejection
+            )
         started = time.monotonic()
         clients_before = getattr(self._broker, "client_count", None)
         try:
@@ -898,13 +959,16 @@ class TsfSpeechTipBridge:
             and reply_frame.acknowledged_operation == int(frame.operation)
             and reply_frame.session_id == frame.session_id
             and reply_frame.revision == frame.revision
-            and reply_frame.status == int(Status.APPLIED)
         ):
             return None
         self._log_request_result(
-            frame, started, Status.APPLIED.name.lower(), clients_before
+            frame, started, self._status_name(reply_frame.status), clients_before
         )
-        return reply
+        return (
+            reply
+            if accept_rejection or reply_frame.status == int(Status.APPLIED)
+            else None
+        )
 
     async def query_context(self) -> TsfContextSnapshot | None:
         if not self.enabled:
@@ -1125,30 +1189,39 @@ class TsfSpeechTipBridge:
         if not self.enabled:
             return False
         async with self._lock:
+            lifecycle_epoch = self._lifecycle_epoch
+            self._retire_disconnected_composition()
+            if task_id in self._rollback_failed_tasks and (
+                self._state is None or self._state.task_id == task_id
+            ):
+                return False
             if self._state is not None and self._state.task_id == task_id:
-                if not self._state.captured:
+                state = self._state
+                if not state.captured:
                     return False
-                if self._state.defer_final:
+                if state.defer_final:
                     return False
                 if (
-                    self._state.processor.process_revision(text, style)
+                    state.processor.process_revision(text, style)
                     is RevisionDecision.DEFER_FINAL
                 ):
-                    return await self._defer_to_final(self._state)
-                self._state.revision += 1
+                    return await self._defer_to_final(state)
+                state.revision += 1
                 applied = await self._request_applied(
                     Frame(
                         Operation.REVISE,
-                        self._state.session_id,
-                        self._state.revision,
+                        state.session_id,
+                        state.revision,
                         text,
                         status=style,
                     ),
-                    client_handle=self._state.client_handle,
+                    client_handle=state.client_handle,
                 )
+                if not self._composition_is_current(state):
+                    return False
                 if applied:
-                    self._state.style = style
-                    self._state.text = text
+                    state.style = style
+                    state.text = text
                 return applied is not None
 
             # Once a new speech task starts, no later edit event may revise the
@@ -1160,17 +1233,25 @@ class TsfSpeechTipBridge:
                 )
 
             if self._state is not None and self._state.captured:
-                self._state.revision += 1
+                previous = self._state
+                previous.revision += 1
                 cancelled = await self._request_applied(
                     Frame(
                         Operation.CANCEL,
-                        self._state.session_id,
-                        self._state.revision,
+                        previous.session_id,
+                        previous.revision,
                     ),
-                    client_handle=self._state.client_handle,
+                    client_handle=previous.client_handle,
                 )
-                if not cancelled:
-                    return False
+                if cancelled:
+                    if self._state is previous:
+                        self._state = None
+                    self._rollback_failed_tasks.discard(previous.task_id)
+                else:
+                    self._retire_disconnected_composition()
+                    if self._state is not None:
+                        self._rollback_failed_tasks.add(task_id)
+                        return False
 
             self._rollback_confirmed_tasks.discard(task_id)
             self._rollback_failed_tasks.discard(task_id)
@@ -1180,12 +1261,32 @@ class TsfSpeechTipBridge:
                 await self._acquire_applied(
                     Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1),
                     timeout=self._context_timeout(),
+                    accept_rejection=True,
                 )
                 if acquire is not None
                 else None
             )
-            if acquire is not None and selected is None:
+            if lifecycle_epoch != self._lifecycle_epoch:
+                self._rollback_failed_tasks.add(task_id)
                 return False
+            if acquire is not None:
+                if selected is None:
+                    # No response while a native client exists can mean that
+                    # its old composition is still behind the recovery barrier.
+                    # A recent unconfirmed disconnect also keeps this uncertain
+                    # during the gap before that client reconnects.
+                    if (
+                        self._acquisition_uncertain
+                        or getattr(self._broker, "client_count", None) != 0
+                    ):
+                        self._rollback_failed_tasks.add(task_id)
+                    return False
+                if selected.frame.status != int(Status.APPLIED):
+                    if selected.frame.status not in SAFE_CONTEXT_REJECTIONS:
+                        self._rollback_failed_tasks.add(task_id)
+                    else:
+                        self._acquisition_uncertain = False
+                    return False
             host = HostApplication(
                 selected.process_id if selected is not None else 0,
                 selected.process_name if selected is not None else None,
@@ -1194,12 +1295,13 @@ class TsfSpeechTipBridge:
                 task_id,
                 session_id,
                 1,
-                False,
+                True,
                 style,
                 host,
                 self._processor_registry.resolve(host),
                 text,
                 selected.client_handle if selected is not None else 0,
+                defer_final=True,
             )
             self._state = state
             reply = await self._request_applied(
@@ -1211,9 +1313,16 @@ class TsfSpeechTipBridge:
                     status=style,
                 ),
                 client_handle=state.client_handle,
+                accept_rejection=True,
             )
-            state.captured = reply is not None
-            if reply is not None:
+            if not self._composition_is_current(state):
+                return False
+            begin_applied = reply is not None and reply.frame.status == int(
+                Status.APPLIED
+            )
+            state.defer_final = not begin_applied
+            if begin_applied and reply is not None:
+                self._acquisition_uncertain = False
                 state.client_handle = reply.client_handle or state.client_handle
                 state.host = HostApplication(reply.process_id, reply.process_name)
                 state.processor = self._processor_registry.resolve(state.host)
@@ -1230,15 +1339,32 @@ class TsfSpeechTipBridge:
                     is RevisionDecision.DEFER_FINAL
                 ):
                     return await self._defer_to_final(state)
-            if not state.captured:
+            if not begin_applied:
                 # A foreground edit session can finish just after our timeout.
                 # Queue a higher revision cancel so a late BEGIN cannot coexist
                 # with the legacy keyboard/paste fallback.
                 state.revision += 1
-                await self._request_applied(
+                cancelled = await self._request_applied(
                     Frame(Operation.CANCEL, state.session_id, state.revision),
                     client_handle=state.client_handle,
                 )
+                if cancelled:
+                    self._rollback_failed_tasks.discard(task_id)
+                safe_rejection = (
+                    reply is not None and reply.frame.status in SAFE_CONTEXT_REJECTIONS
+                )
+                state.captured = not cancelled and not safe_rejection
+                if not cancelled and not safe_rejection:
+                    # An unacknowledged BEGIN may already have changed text.
+                    # Retain uncertain ownership until verified cancellation or
+                    # exact-connection retirement; never authorize a paste.
+                    state.captured = True
+                if self._state is not state:
+                    if not cancelled and not safe_rejection:
+                        self._rollback_failed_tasks.add(task_id)
+                    return False
+                self._retire_disconnected_composition()
+                return False
             return state.captured
 
     async def _defer_to_final(self, state: _CompositionState) -> bool:
@@ -1257,14 +1383,19 @@ class TsfSpeechTipBridge:
             Frame(Operation.CANCEL, state.session_id, state.revision),
             client_handle=state.client_handle,
         )
-        if cancelled is not None:
+        if cancelled:
+            self._rollback_failed_tasks.discard(state.task_id)
+        if cancelled is not None and self._state is state:
             self._state = None
         return False
 
     async def commit(self, task_id: str, final_text: str | None = None) -> bool:
         async with self._lock:
+            self._retire_disconnected_composition()
             state = self._state
             if state is None or state.task_id != task_id or not state.captured:
+                return False
+            if state.defer_final:
                 return False
             if final_text is not None:
                 if state.defer_final:
@@ -1295,7 +1426,7 @@ class TsfSpeechTipBridge:
                     ),
                     client_handle=state.client_handle,
                 )
-                if not revised:
+                if not revised or not self._composition_is_current(state):
                     return False
                 state.text = final_text
             state.revision += 1
@@ -1317,13 +1448,16 @@ class TsfSpeechTipBridge:
             )
             if committed:
                 self._committed_sessions[task_id] = session_id
-                self._state = None
+                if self._state is state:
+                    self._state = None
+                self._rollback_failed_tasks.discard(task_id)
             else:
                 self._stop_tracking(session_id, reason="commit_failed")
             return committed is not None
 
     async def cancel(self, task_id: str | None = None) -> bool:
         async with self._lock:
+            self._retire_disconnected_composition()
             state = self._state
             if state is None or (task_id is not None and state.task_id != task_id):
                 return False
@@ -1333,8 +1467,10 @@ class TsfSpeechTipBridge:
                     Frame(Operation.CANCEL, state.session_id, state.revision),
                     client_handle=state.client_handle,
                 )
-                if cancelled:
+                if cancelled and self._state is state:
                     self._state = None
+                if cancelled:
+                    self._rollback_failed_tasks.discard(state.task_id)
                 return cancelled is not None
             self._state = None
             return False

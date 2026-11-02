@@ -46,6 +46,17 @@ class Status(IntEnum):
     EDIT_SESSION_TIMEOUT = 8
 
 
+# These QUERY_CONTEXT/BEGIN refusals explicitly precede any text write.
+# Other negative statuses or silence may describe an unresolved composition.
+SAFE_CONTEXT_REJECTIONS = frozenset(
+    {
+        int(Status.IGNORED_NOT_FOREGROUND),
+        int(Status.NO_CONTEXT),
+        int(Status.INVALID_FRAME),
+    }
+)
+
+
 class CompositionStyle(IntEnum):
     """Visual state carried in the request header's status field.
 

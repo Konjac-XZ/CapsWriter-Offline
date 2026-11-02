@@ -41,8 +41,8 @@ def _event() -> CorrectionEvent:
     return CorrectionEvent(
         id=1,
         session_id="session-1",
-        asr_text="Type Script",
-        committed_text="Type Script",
+        asr_text="Type Skript",
+        committed_text="Type Skript",
         corrected_text="TypeScript",
         event_revision=2,
         processed_revision=0,
@@ -62,7 +62,7 @@ def _response(event_id: int, revision: int) -> str:
                     "classification": "rule",
                     "rule": {
                         "preferred_value": "TypeScript",
-                        "avoid_values": ["Type Script"],
+                        "avoid_values": ["Type Skript"],
                         "keywords": [],
                     },
                 }
@@ -171,7 +171,7 @@ def test_reflection_payload_includes_asr_only_for_source_diagnosis():
     assert payload[0]["asr_text"] == "Type Strip"
     assert payload[0]["polish_textbox_context"] == "已有段落<|caret|>"
     assert payload[0]["polish_history_context"] == ["更早的上屏", "最近的上屏"]
-    assert payload[0]["committed_text"] == "Type Script"
+    assert payload[0]["committed_text"] == "Type Skript"
     assert payload[0]["corrected_text"] == "TypeScript"
     prompt = messages[0]["content"]
     assert "唯一直接证据是 committed_text 到 corrected_text" in prompt
@@ -223,8 +223,19 @@ def test_reflection_reasoning_settings_support_both_litellm_forms() -> None:
     ) == (None, None, "invalid_reasoning_effort")
 
 
-def test_reflection_response_discards_punctuation_only_edit():
-    event = replace(_event(), committed_text="你好，世界", corrected_text="你好。世界")
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("你好，世界", "你好。世界"),
+        ("你好世界", "你好 世界"),
+        ("hello world", "helloworld"),
+        ("你好世界", "你好\t世界"),
+        ("你好世界", "你好\r\n世界"),
+        ("你好，世界", "你好\n\t世界。"),
+    ],
+)
+def test_reflection_response_discards_punctuation_only_edit(before, after):
+    event = replace(_event(), committed_text=before, corrected_text=after)
     payload = json.loads(_response(event.id, event.event_revision))
 
     outcomes = parse_reflection_response(json.dumps(payload), [event])
@@ -241,7 +252,7 @@ def test_reflection_response_discards_punctuation_only_edit():
             "在本轮任务当中，涉及到数学关系的表示应当自觉使用 LaTeX",
             True,
         ),
-        ("Type Script", "TypeScript", False),
+        ("Type Skript", "TypeScript", False),
         ("完整文本", "完整文本", False),
         ("完整文本", "", True),
     ],
@@ -389,8 +400,8 @@ def test_status_due_count_respects_configured_settle_delay(monkeypatch):
     )
     assert record_correction(
         session_id="session-still-settling",
-        asr_text="Type Script",
-        committed_text="Type Script",
+        asr_text="Type Skript",
+        committed_text="Type Skript",
         corrected_text="TypeScript",
         observed_at=time.time(),
     )
@@ -484,8 +495,8 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
     monkeypatch.setattr(Cosmic, "transcribe_busy", True, raising=False)
     record_correction(
         session_id="session-1",
-        asr_text="Type Script",
-        committed_text="Type Script",
+        asr_text="Type Skript",
+        committed_text="Type Skript",
         corrected_text="TypeScript",
         observed_at=1,
     )
@@ -568,15 +579,15 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
 def test_suppressed_proposal_is_not_logged_as_learned(monkeypatch, caplog):
     rule_id = create_learned_rule(
         preferred_value="TypeScript",
-        avoid_values=("Type Script",),
+        avoid_values=("Type Skript",),
         keywords=(),
         status="active",
     )
     assert delete_learned_rule(rule_id)
     assert record_correction(
         session_id="session-suppressed",
-        asr_text="Type Script",
-        committed_text="Type Script",
+        asr_text="Type Skript",
+        committed_text="Type Skript",
         corrected_text="TypeScript",
         observed_at=1,
     )
@@ -770,8 +781,8 @@ def test_process_batch_builds_reflection_request_by_model(
 ):
     record_correction(
         session_id="session-1",
-        asr_text="Type Script",
-        committed_text="Type Script",
+        asr_text="Type Skript",
+        committed_text="Type Skript",
         corrected_text="TypeScript",
         observed_at=1,
     )

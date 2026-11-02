@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
 project(CapsWriterSpeechTip LANGUAGES CXX)
 
+# An in-process TIP cannot control which MSVCP140.dll the host loaded first.
+# Keep the STL and its mutex implementation together, including in tests.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 add_library(CapsWriterSpeechTip SHARED
     CapsWriterSpeechTip.def
     src/diagnostic_log.cpp
@@ -25,6 +29,23 @@ set_target_properties(CapsWriterSpeechTip PROPERTIES
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(HostPolicyTest tests/host_policy_test.cpp)
+    target_compile_features(HostPolicyTest PRIVATE cxx_std_20)
+    target_include_directories(HostPolicyTest PRIVATE src)
+    target_compile_definitions(HostPolicyTest PRIVATE UNICODE _UNICODE)
+    target_link_libraries(HostPolicyTest PRIVATE advapi32 ole32)
+    set_target_properties(HostPolicyTest PROPERTIES OUTPUT_NAME HPScan)
+    add_test(NAME HostPolicyTest
+        COMMAND HostPolicyTest $<TARGET_FILE:CapsWriterSpeechTip>)
+    add_executable(RuntimeCompatibilityTest tests/host_policy_test.cpp)
+    target_compile_features(RuntimeCompatibilityTest PRIVATE cxx_std_20)
+    target_include_directories(RuntimeCompatibilityTest PRIVATE src)
+    target_compile_definitions(RuntimeCompatibilityTest PRIVATE
+        UNICODE _UNICODE CAPSW_TEST_ALLOWED_HOST)
+    target_link_libraries(RuntimeCompatibilityTest PRIVATE advapi32 ole32)
+    add_test(NAME RuntimeCompatibilityTest
+        COMMAND RuntimeCompatibilityTest $<TARGET_FILE:CapsWriterSpeechTip>)
+
     add_executable(DiagnosticLogTest
         src/diagnostic_log.cpp
         tests/diagnostic_log_test.cpp

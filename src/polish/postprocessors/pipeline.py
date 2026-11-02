@@ -10,6 +10,9 @@ from src.polish.postprocessors.contracts import (
     PolishPostprocessContext,
     PolishPostprocessor,
 )
+from src.polish.postprocessors.duplicate_current_line_prefix import (
+    DUPLICATE_CURRENT_LINE_PREFIX_POSTPROCESSOR,
+)
 from src.polish.postprocessors.duplicate_sentence_end_punctuation import (
     DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR,
 )
@@ -19,6 +22,7 @@ from src.polish.postprocessors.smart_quotes import SMART_QUOTES_POSTPROCESSOR
 _LOGGER = logging.getLogger("capswriter.polish.postprocessors")
 
 DEFAULT_POLISH_POSTPROCESSORS: tuple[PolishPostprocessor, ...] = (
+    DUPLICATE_CURRENT_LINE_PREFIX_POSTPROCESSOR,
     SMART_QUOTES_POSTPROCESSOR,
     DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR,
 )

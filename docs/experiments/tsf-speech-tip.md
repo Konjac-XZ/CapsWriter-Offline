@@ -1,5 +1,27 @@
 # TSF Speech TIP composition experiment
 
+## Host compatibility and process blacklist
+
+The x86 and x64 TIPs statically link the MSVC runtime (`/MT`, `/MTd` in
+Debug). In-process hosts can preload an old private `MSVCP140.dll`; a TIP built
+with modern constexpr `std::mutex` initialization must not call that runtime's
+older mutex implementation. No HP runtime files need to be replaced.
+
+`HPScan.exe` is always excluded. Additional executable basenames can be listed
+in the `REG_MULTI_SZ` value `blocked_processes` under
+`HKEY_CURRENT_USER\Software\CapsWriter-Offline\TSF` (64-bit registry view for
+both TIP architectures). For example, use entries `LegacyApp.exe` and
+`AnotherApp.exe`, one per line in Registry Editor. Matching is exact and case
+insensitive; paths and wildcards are not supported. Changes apply to the next
+COM class-factory request; restart the target application to discard an already
+active TIP. Remove the value to clear custom exclusions; HP Scan stays excluded.
+
+The blacklist rejects `DllGetClassObject` before constructing a class factory,
+text service, logger, hooks, or IPC worker. Windows may still map the DLL and
+execute CRT initialization; this is an activation blacklist, not a Windows
+loader exclusion. Blacklisted apps cannot use CapsWriter's TSF composition.
+`HostPolicyTest` runs as `HPScan.exe` to test the real exported rejection path.
+
 This experiment replaces simulated typing/paste with a real TSF composition only
 while LLM polishing is enabled. ASR and LLM producers send **full text**, not
 append-only deltas. The native text service owns the composition range until the

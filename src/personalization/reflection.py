@@ -682,7 +682,7 @@ def _build_reflection_messages(
         "同一事件可返回多条独立 rule，其余分类仅返回一项。"
         "rule 用于明确、安全、可复用的拼写、术语、大小写、措辞或格式纠正。"
         "content_revision 用于新增或改变事实、观点、解释、例子或实质内容。"
-        "discard 用于无实质差异、偶然机械编辑，尤其是单纯标点变化。"
+        "discard 用于无实质差异、偶然机械编辑，尤其是单纯标点变化或空白变化（空格、制表符、换行）。"
         "ambiguous 用于作用域或意图不清的编辑。\\n\\n"
         "规则的 preferred_value 应尽量短，同时保留必需的语义锚点。"
         "avoid_values 是与首选内容结构对齐的原表达；两者应指向同一对象。"
@@ -833,12 +833,12 @@ def _parse_rule(value: object) -> RuleProposal:
 
 def _punctuation_only_edit(before: str, after: str) -> bool:
     def content(value: str) -> str:
-        without_punctuation = "".join(
+        return "".join(
             character
             for character in value
-            if not unicodedata.category(character).startswith("P")
+            if not character.isspace()
+            and not unicodedata.category(character).startswith("P")
         )
-        return " ".join(without_punctuation.split())
 
     return before != after and content(before) == content(after)
 

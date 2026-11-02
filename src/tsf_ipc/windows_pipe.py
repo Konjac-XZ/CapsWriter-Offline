@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import itertools
 import logging
 import platform
 import queue
@@ -19,6 +20,7 @@ from src.polish.active_textbox_state import (
 
 from .protocol import (
     HEADER,
+    SAFE_CONTEXT_REJECTIONS,
     Frame,
     Operation,
     Status,
@@ -93,6 +95,7 @@ class OVERLAPPED(ctypes.Structure):
 @dataclass(slots=True)
 class _PipeClient:
     handle: int
+    connection_id: int = 0
     process_id: int = 0
     process_name: str | None = None
     client_kind: str = "tsf"
@@ -104,12 +107,19 @@ class _PipeClient:
     stop_event: int = 0
     service_thread: threading.Thread | None = None
 
+    def __post_init__(self) -> None:
+        # Explicit ids are allocated by the accept loop. Keep hand-built clients
+        # usable in transport tests without requiring a real Windows HANDLE.
+        if not self.connection_id:
+            self.connection_id = self.handle
+
 
 @dataclass(slots=True)
 class _PendingRequest:
     future: asyncio.Future[BrokerReply | None]
     client_handles: set[int]
     last_negative_ack: BrokerReply | None = None
+    unconfirmed_disconnect: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +142,9 @@ class WindowsNamedPipeBroker:
         self._startup_error: Exception | None = None
         self._accept_thread: threading.Thread | None = None
         self._clients: dict[int, _PipeClient] = {}
+        # Public client_handle values are connection ids, never reusable OS
+        # HANDLEs. Keep the sequence across stop/start of this broker instance.
+        self._connection_ids = itertools.count(1)
         self._clients_lock = threading.Lock()
         self._pending: dict[tuple[uuid.UUID, int, int], list[_PendingRequest]] = {}
         self._pending_lock = threading.Lock()
@@ -146,6 +159,11 @@ class WindowsNamedPipeBroker:
     def client_count(self) -> int:
         with self._clients_lock:
             return len(self._clients)
+
+    def has_client(self, client_handle: int) -> bool:
+        """Whether this exact connection is still registered."""
+        with self._clients_lock:
+            return client_handle in self._clients
 
     @property
     def client_snapshots(self) -> tuple[dict[str, object], ...]:
@@ -227,7 +245,7 @@ class WindowsNamedPipeBroker:
         with self._clients_lock:
             clients = list(self._clients.values())
         for client in clients:
-            self._remove_client(client.handle)
+            self._remove_client(client.connection_id)
         for client in clients:
             if client.service_thread is not None:
                 client.service_thread.join(timeout=1.0)
@@ -261,14 +279,14 @@ class WindowsNamedPipeBroker:
             clients = [
                 client
                 for client in self._clients.values()
-                if (client_handle is None or client.handle == client_handle)
+                if (client_handle is None or client.connection_id == client_handle)
                 and (client_kind is None or client.client_kind == client_kind)
             ]
             if not clients:
                 return None
             pending = _PendingRequest(
                 future=future,
-                client_handles={client.handle for client in clients},
+                client_handles={client.connection_id for client in clients},
             )
             with self._pending_lock:
                 self._pending.setdefault(key, []).append(pending)
@@ -278,7 +296,7 @@ class WindowsNamedPipeBroker:
                 self._enqueue_frame(client, frame, encoded)
                 sent += 1
             except queue.Full:
-                self._remove_client(client.handle)
+                self._remove_client(client.connection_id)
         if sent == 0:
             self._remove_pending(key, pending)
             return None
@@ -299,7 +317,7 @@ class WindowsNamedPipeBroker:
         """Request every matching client concurrently and retain all replies."""
         with self._clients_lock:
             handles = tuple(
-                client.handle
+                client.connection_id
                 for client in self._clients.values()
                 if client_kind is None or client.client_kind == client_kind
             )
@@ -400,7 +418,7 @@ class WindowsNamedPipeBroker:
                 self._enqueue_frame(client, frame, encoded, coalesce_revisions=True)
                 sent += 1
             except queue.Full:
-                self._remove_client(client.handle)
+                self._remove_client(client.connection_id)
         return sent
 
     def _enqueue_frame(
@@ -683,11 +701,12 @@ class WindowsNamedPipeBroker:
                     raise ctypes.WinError(ctypes.get_last_error())
                 client = _PipeClient(
                     int(handle),
+                    connection_id=next(self._connection_ids),
                     outgoing_event=int(outgoing_event),
                     stop_event=int(stop_event),
                 )
                 with self._clients_lock:
-                    self._clients[client.handle] = client
+                    self._clients[client.connection_id] = client
                 self._notify_client_change()
                 service_thread = threading.Thread(
                     target=self._service_client,
@@ -710,7 +729,7 @@ class WindowsNamedPipeBroker:
                 self._kernel32.CloseHandle(read_event)
             if write_event:
                 self._kernel32.CloseHandle(write_event)
-            self._remove_client(client.handle)
+            self._remove_client(client.connection_id)
             self._kernel32.CloseHandle(client.handle)
             self._kernel32.CloseHandle(client.outgoing_event)
             self._kernel32.CloseHandle(client.stop_event)
@@ -735,15 +754,16 @@ class WindowsNamedPipeBroker:
                     client.client_kind = frame.text or "tsf"
                     trace(
                         _LOGGER,
-                        "TIP connected pid=%d process=%s kind=%s handle=%d clients=%d",
+                        "TIP connected pid=%d process=%s kind=%s handle=%d connection=%d clients=%d",
                         client.process_id,
                         client.process_name or "unknown",
                         client.client_kind,
                         client.handle,
+                        client.connection_id,
                         self.client_count,
                     )
                 elif frame.is_ack:
-                    self._resolve_ack(client.handle, frame)
+                    self._resolve_ack(client.connection_id, frame)
                 else:
                     if frame.operation == int(Operation.EDIT_SESSION_WATCHDOG):
                         _LOGGER.warning(
@@ -763,7 +783,7 @@ class WindowsNamedPipeBroker:
                 client.handle,
             )
         finally:
-            self._remove_client(client.handle)
+            self._remove_client(client.connection_id)
             self._kernel32.CancelIoEx(client.handle, None)
             self._kernel32.CloseHandle(read_event)
             self._kernel32.CloseHandle(write_event)
@@ -814,9 +834,23 @@ class WindowsNamedPipeBroker:
                     completions.append((request.future, reply))
                     continue
                 request.client_handles.discard(client_handle)
-                request.last_negative_ack = reply
+                # A background TIP's harmless refusal cannot erase evidence
+                # that the foreground TIP is still recovering a composition.
+                if (
+                    request.last_negative_ack is None
+                    or frame.status not in SAFE_CONTEXT_REJECTIONS
+                    or request.last_negative_ack.frame.status in SAFE_CONTEXT_REJECTIONS
+                ):
+                    request.last_negative_ack = reply
                 if not request.client_handles:
-                    completions.append((request.future, request.last_negative_ack))
+                    completions.append(
+                        (
+                            request.future,
+                            None
+                            if request.unconfirmed_disconnect
+                            else request.last_negative_ack,
+                        )
+                    )
         if not completions or self._loop is None:
             return
         for future, result in completions:
@@ -884,9 +918,10 @@ class WindowsNamedPipeBroker:
             self._notify_client_change()
             trace(
                 _LOGGER,
-                "TIP disconnected pid=%d handle=%d",
+                "TIP disconnected pid=%d handle=%d connection=%d",
                 client.process_id,
                 client.handle,
+                client.connection_id,
             )
             try:
                 client.outgoing.put_nowait(None)
@@ -917,6 +952,7 @@ class WindowsNamedPipeBroker:
                 for request in requests:
                     if handle not in request.client_handles:
                         continue
+                    request.unconfirmed_disconnect = True
                     request.client_handles.discard(handle)
                     if not request.client_handles:
                         completions.append(request.future)

@@ -20,12 +20,14 @@
 #include <utility>
 
 #include "edit_session_queue.h"
+#include "host_policy.h"
 #include "edit_session_policy.h"
 #include "display_attributes.h"
 #include "edit_record_policy.h"
 #include "context_snapshot.h"
 #include "diagnostic_log.h"
 #include "edit_session_watchdog.h"
+#include "pipe_recovery_state.h"
 #include "notepadpp_scintilla_adapter.h"
 #include "outgoing_frame_queue.h"
 #include "protocol.h"
@@ -75,8 +77,10 @@ constexpr UINT kPipeFrameMessage = WM_APP + 0x341;
 constexpr UINT kPumpEditQueueMessage = WM_APP + 0x342;
 constexpr UINT kForegroundChangedMessage = WM_APP + 0x343;
 constexpr UINT kProcessScintillaEventsMessage = WM_APP + 0x344;
+constexpr UINT kPipeDisconnectedMessage = WM_APP + 0x345;
 constexpr UINT_PTR kEditSessionWatchdogTimer = 1;
 constexpr UINT_PTR kScintillaTrackingTimer = 2;
+constexpr UINT_PTR kPipeRecoveryTimer = 3;
 constexpr UINT kEditSessionWatchdogTimeoutMs = 750;
 constexpr UINT kScintillaTrackingPollMs = 250;
 constexpr UINT kScintillaTrackingHealthCheckMs = 2000;
@@ -989,6 +993,16 @@ private:
             }
             return 0;
         }
+        if (message == kPipeDisconnectedMessage) {
+            if (service != nullptr) {
+                service->edit_queue_.DiscardPending();
+                service->pipe_recovery_.Request();
+                if (!service->edit_session_quarantined_) {
+                    service->DispatchNextEdit();
+                }
+            }
+            return 0;
+        }
         if (message == kForegroundChangedMessage) {
             if (service != nullptr) {
                 service->HandleForegroundChanged();
@@ -1004,6 +1018,12 @@ private:
         if (message == WM_TIMER && wparam == kEditSessionWatchdogTimer) {
             if (service != nullptr) {
                 service->HandleEditSessionTimeout();
+            }
+            return 0;
+        }
+        if (message == WM_TIMER && wparam == kPipeRecoveryTimer) {
+            if (service != nullptr) {
+                service->DispatchNextEdit();
             }
             return 0;
         }
@@ -1362,7 +1382,7 @@ private:
         cancel.header.operation = static_cast<std::uint16_t>(Operation::Cancel);
         cancel.header.session_id = active_session_;
         cancel.header.revision = last_revision_ + 1;
-        edit_queue_.Push(std::move(cancel));
+        edit_queue_.PushRecovery(std::move(cancel));
     }
 
     void RecoverEditSessionQueue() {
@@ -1370,7 +1390,7 @@ private:
         saw_background_since_timeout_ = false;
         quarantine_retry_after_ = 0;
         SafeRelease(quarantined_context_);
-        EnqueueRecoveryCancel();
+        pipe_recovery_.Request();
     }
 
     bool TryRecoverEditSessionQueue() {
@@ -1413,6 +1433,10 @@ private:
         edit_session_quarantined_ = false;
         saw_background_since_timeout_ = false;
         quarantine_retry_after_ = 0;
+        pipe_recovery_.Reset();
+        if (dispatch_window_ != nullptr) {
+            KillTimer(dispatch_window_, kPipeRecoveryTimer);
+        }
     }
 
     void QueueEdit(Frame frame) {
@@ -1459,7 +1483,31 @@ private:
     }
 
     void DispatchNextEdit() {
-        while (auto next = edit_queue_.StartNext()) {
+        for (;;) {
+            if (pipe_recovery_.pending() && !edit_queue_.outstanding()) {
+                if (edit_session_quarantined_ && !TryRecoverEditSessionQueue()) {
+                    return;
+                }
+                const auto action = pipe_recovery_.Poll(
+                    GetTickCount64(), false, composition_ != nullptr,
+                    kEditSessionRetryCooldownMs);
+                if (action == caps_writer::tsf::PipeRecoveryAction::Ready) {
+                    KillTimer(dispatch_window_, kPipeRecoveryTimer);
+                } else if (action == caps_writer::tsf::PipeRecoveryAction::Wait) {
+                    return;
+                } else {
+                    // A normal failed CANCEL (not just a watchdog timeout) must
+                    // keep the old session as the recovery target. Retry with a
+                    // bounded timer; never let a new BEGIN bypass the old text.
+                    SetTimer(dispatch_window_, kPipeRecoveryTimer,
+                             static_cast<UINT>(kEditSessionRetryCooldownMs), nullptr);
+                    EnqueueRecoveryCancel();
+                }
+            }
+            auto next = edit_queue_.StartNext();
+            if (!next.has_value()) {
+                return;
+            }
             Frame frame = std::move(*next);
             const auto operation = static_cast<Operation>(frame.header.operation);
             ITfContext* context = nullptr;
@@ -3910,6 +3958,11 @@ private:
             CloseHandle(read_event);
             CloseHandle(connected_pipe);
             ClearOutgoing();
+            // TSF objects belong to the activation thread. Post the recovery
+            // boundary before this pipe thread can post replacement-pipe frames.
+            // A late outstanding BEGIN is allowed to complete, then its actual
+            // session is cancelled ahead of all new work by DispatchNextEdit.
+            PostMessageW(dispatch_window_, kPipeDisconnectedMessage, 0, 0);
             WaitForPipeWake(retry_delay_ms);
         }
         connected_.store(false);
@@ -4114,6 +4167,7 @@ private:
     std::atomic<bool> stop_pipe_{false};
     std::atomic<bool> connected_{false};
     std::atomic<bool> restart_pipe_{false};
+    caps_writer::tsf::PipeRecoveryState pipe_recovery_;
     HANDLE pipe_wake_event_ = nullptr;
     HWINEVENTHOOK foreground_hook_ = nullptr;
     std::mutex outgoing_mutex_;
@@ -4414,7 +4468,7 @@ HRESULT SetTsfRegistration(bool install) {
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void*) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_instance = instance;
-        DisableThreadLibraryCalls(instance);
+        // Static CRT requires thread attach/detach notifications.
     }
     return TRUE;
 }
@@ -4422,7 +4476,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void*) {
 STDAPI DllCanUnloadNow() {
     const bool unloadable =
         g_object_count.load() == 0 && g_lock_count.load() == 0;
-    if (unloadable) {
+    if (unloadable && !caps_writer::IsHostBlocked()) {
         // DllCanUnloadNow is invoked outside loader lock and is the last safe
         // opportunity to close the lazy session. DllMain remains side-effect free.
         caps_writer::diagnostics::NativeDiagnosticSink().Close();
@@ -4434,6 +4488,9 @@ STDAPI DllGetClassObject(
     REFCLSID clsid,
     REFIID iid,
     void** object) {
+    if (object == nullptr) return E_POINTER;
+    *object = nullptr;
+    if (caps_writer::IsHostBlocked()) return CLASS_E_CLASSNOTAVAILABLE;
     if (clsid != kTextServiceClsid) {
         return CLASS_E_CLASSNOTAVAILABLE;
     }

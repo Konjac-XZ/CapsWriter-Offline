@@ -43,6 +43,12 @@ public:
         return next;
     }
 
+    // Recovery must precede frames received on a replacement pipe, while the
+    // currently outstanding edit session retains its ownership until completion.
+    void PushRecovery(Frame frame) { pending_.push_front(std::move(frame)); }
+
+    void DiscardPending() noexcept { pending_.clear(); }
+
     void Complete() noexcept { outstanding_ = false; }
 
     std::deque<Frame> AbandonAndDrain() noexcept {

@@ -19,6 +19,9 @@ from src.polish.postprocessors import (
 from src.polish.postprocessors.duplicate_sentence_end_punctuation import (
     DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR,
 )
+from src.polish.postprocessors.duplicate_current_line_prefix import (
+    DUPLICATE_CURRENT_LINE_PREFIX_POSTPROCESSOR,
+)
 from src.polish.postprocessors.smart_quotes import SMART_QUOTES_POSTPROCESSOR
 from src.polish.providers.base import PolishCompletionResult
 from src.polish.textbox_context import TextBoxContext
@@ -169,6 +172,7 @@ def test_smart_quotes_is_the_first_configurable_builtin(config, expected):
 
 def test_sentence_end_deduplication_is_the_second_builtin():
     assert DEFAULT_POLISH_POSTPROCESSORS == (
+        DUPLICATE_CURRENT_LINE_PREFIX_POSTPROCESSOR,
         SMART_QUOTES_POSTPROCESSOR,
         DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR,
     )
