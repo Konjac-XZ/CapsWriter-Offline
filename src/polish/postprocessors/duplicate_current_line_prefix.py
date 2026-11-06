@@ -42,8 +42,20 @@ class DuplicateCurrentLinePrefixPostprocessor:
             and len(before.encode("utf-16-le")) // 2 >= _TSF_PREFIX_LIMIT
         ):
             return text  # The capture may begin partway through this line.
-        prefix = before[line_start:]
-        if not prefix.strip() or not text.startswith(prefix):
+        line = before[line_start:]
+        if not line.strip():
+            return text
+        # Prefer the complete line, then ignore indentation, and finally allow
+        # the returned text to omit whitespace at the end of the captured line.
+        prefix = next(
+            (
+                candidate
+                for candidate in (line, line.lstrip(), line.strip())
+                if candidate and text.startswith(candidate)
+            ),
+            None,
+        )
+        if prefix is None:
             return text
         remaining = text[len(prefix) :]
         if not remaining.strip():

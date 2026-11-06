@@ -47,6 +47,10 @@ def _run(text: str, captured: TextBoxContext | None) -> str:
         ("😀\n1. ", 5, "1. 内容", "内容"),
         ("1. ", 3, "1. 1. 内容", "1. 内容"),
         ("“标题”", 4, "“标题”内容", "内容"),
+        ("  1. ", 5, "1. 内容", "内容"),
+        ("\t标题：", 4, "标题：内容", "内容"),
+        ("  标题： ", 6, "标题：内容", "内容"),
+        ("  1. ", 5, "  1. 内容", "内容"),
     ],
 )
 def test_exact_current_line_prefix_is_removed(existing, caret, incoming, expected):
@@ -66,8 +70,8 @@ def test_exact_current_line_prefix_is_removed(existing, caret, incoming, expecte
         ("1. ", -1, "1. 内容"),
         ("1. ", 99, "1. 内容"),
         ("1. ", 3, "１. 内容"),  # No character/whitespace normalization.
-        (" 1. ", 4, "1. 内容"),
-        ("1.\t", 3, "1. 内容"),
+        ("  标题", 4, "标题"),  # Equal after trimming, not a strict prefix.
+        ("  标题", 4, "标题 \n"),  # No meaningful result would remain.
         ("1. ", 3, "内容"),
         pytest.param("x" * 4096, 4096, "x" * 4096 + "内容", id="truncated-ascii"),
         pytest.param("😀" * 2048, 2048, "😀" * 2048 + "内容", id="truncated-utf16"),
