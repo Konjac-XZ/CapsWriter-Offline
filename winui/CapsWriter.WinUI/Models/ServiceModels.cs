@@ -311,6 +311,9 @@ public sealed class RuleConflictResult
 
 public sealed class RuleConflictState
 {
+    [JsonPropertyName("reasons")]
+    public List<string> Reasons { get; init; } = [];
+
     [JsonPropertyName("new_rule")]
     public LearnedRuleState NewRule { get; init; } = new();
 

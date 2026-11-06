@@ -9,6 +9,7 @@ from src.personalization.store import (
     RuleConflictEdit,
     RuleProposal,
     ReflectionOutcome,
+    _describe_rule_conflict,
     apply_reflection_outcomes,
     clear_personalization_data,
     create_learned_rule,
@@ -40,6 +41,54 @@ def _proposal() -> RuleProposal:
         avoid_values=("Type Script",),
         keywords=("TypeScript", "Type Script", "前端"),
     )
+
+
+@pytest.mark.parametrize(
+    ("new_preferred", "new_avoid", "old_preferred", "old_avoid", "count"),
+    [
+        ("Fuzzer", ["Father"], "MBFuzzer", ["Fuzzer"], 1),
+        ("Alpha", ["Beta"], "Beta", ["typo"], 1),
+        ("Alpha", ["Beta"], "Beta", ["Alpha"], 2),
+        ("ＦＯＯ", ["other"], "Bar", ["foo"], 1),
+        ("Foo  Bar", [], "Other", ["foo bar"], 1),
+        ("Foo，Bar", [], "Other", ["foo,bar"], 1),
+        ("Alpha", ["shared"], "Beta", ["shared"], 0),
+        ("Alpha", ["Beta suffix"], "Beta", ["Alpha suffix"], 0),
+        ("Alpha", ["typo"], "Alpha", ["other typo"], 0),
+    ],
+)
+def test_conflict_reasons_cover_both_directions_and_normalization(
+    new_preferred, new_avoid, old_preferred, old_avoid, count
+):
+    reasons = _describe_rule_conflict(
+        new_preferred, new_avoid, old_preferred, old_avoid
+    )
+    assert len(reasons) == count
+    for reason in reasons:
+        assert new_preferred in reason
+        assert old_preferred in reason
+
+
+def test_conflict_response_explains_every_opposing_rule():
+    for preferred in ("Alpha", "Beta"):
+        create_learned_rule(
+            preferred_value=preferred,
+            avoid_values=["Gamma"],
+            keywords=["shared trigger"],
+            status="active",
+        )
+    create_learned_rule(
+        preferred_value="Gamma",
+        avoid_values=["Alpha", "Beta"],
+        keywords=["different trigger"],
+        status="active",
+    )
+    conflict = get_pending_rule_conflicts()[0]
+    reasons = cast(list[str], conflict["reasons"])
+    assert len(reasons) == 4
+    assert len(cast(list, conflict["old_rules"])) == 2
+    assert any("当前规则首选“Alpha”" in reason for reason in reasons)
+    assert any("当前规则首选“Beta”" in reason for reason in reasons)
 
 
 def _reflect_rule(session_id: str, proposal: RuleProposal, observed_at: float) -> int:

@@ -33,7 +33,7 @@ def bool_from_env(name: str, default: bool = False) -> bool:
 
 
 def use_sdk() -> bool:
-    return bool_from_env("DASHSCOPE_USE_SDK", True)
+    return ps_get_bool("use_sdk", env="DASHSCOPE_USE_SDK", default=True)
 
 
 def should_reuse_http_client() -> bool:

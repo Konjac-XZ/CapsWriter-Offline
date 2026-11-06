@@ -672,8 +672,6 @@ def _find_conflicting_active_rules(
     preferred_value: str,
     avoid_values: Sequence[str],
 ) -> list[tuple[int, bool]]:
-    preferred_normalized = normalize_match_text(preferred_value)
-    avoid_normalized = {normalize_match_text(value) for value in avoid_values}
     rows = database.execute(
         "SELECT id, preferred_value, avoid_values_json, manual_override "
         "FROM learned_rules WHERE status = 'active' AND id <> ?",
@@ -681,19 +679,15 @@ def _find_conflicting_active_rules(
     ).fetchall()
     conflicts: list[tuple[int, bool]] = []
     for row in rows:
-        existing_preferred = normalize_match_text(str(row["preferred_value"]))
         try:
             existing_avoid_raw = json.loads(str(row["avoid_values_json"]))
         except json.JSONDecodeError:
             existing_avoid_raw = []
-        existing_avoid = {
-            normalize_match_text(str(value))
-            for value in existing_avoid_raw
-            if isinstance(value, str)
-        }
-        if (
-            existing_preferred in avoid_normalized
-            or preferred_normalized in existing_avoid
+        existing_avoid = [
+            value for value in existing_avoid_raw if isinstance(value, str)
+        ]
+        if _describe_rule_conflict(
+            preferred_value, avoid_values, str(row["preferred_value"]), existing_avoid
         ):
             conflicts.append((int(row["id"]), bool(row["manual_override"])))
     return conflicts
@@ -1629,6 +1623,36 @@ def save_rule_conflict_edits(
         database.commit()
 
 
+def _describe_rule_conflict(
+    new_preferred: str,
+    new_avoid: Sequence[str],
+    old_preferred: str,
+    old_avoid: Sequence[str],
+) -> list[str]:
+    reasons: list[str] = []
+
+    def normalization_note(preferred: str, avoided: str) -> str:
+        return (
+            "（按统一大小写、标点和空白后的内容匹配）" if preferred != avoided else ""
+        )
+
+    for value in old_avoid:
+        if normalize_match_text(new_preferred) == normalize_match_text(value):
+            reasons.append(
+                f"新规则首选“{new_preferred}”，"
+                f"但当前规则“{old_preferred}”将“{value}”列为避免内容"
+                f"{normalization_note(new_preferred, value)}。"
+            )
+    for value in new_avoid:
+        if normalize_match_text(old_preferred) == normalize_match_text(value):
+            reasons.append(
+                f"当前规则首选“{old_preferred}”，"
+                f"但新规则“{new_preferred}”将“{value}”列为避免内容"
+                f"{normalization_note(old_preferred, value)}。"
+            )
+    return list(dict.fromkeys(reasons))
+
+
 def get_pending_rule_conflicts() -> list[dict[str, object]]:
     """Return pending rules and the active rules they directly reverse."""
     with state_db.connection() as database:
@@ -1656,6 +1680,16 @@ def get_pending_rule_conflicts() -> list[dict[str, object]]:
             ).fetchall()
             results.append(
                 {
+                    "reasons": [
+                        reason
+                        for item in active
+                        for reason in _describe_rule_conflict(
+                            str(row["preferred_value"]),
+                            avoid,
+                            str(item["preferred_value"]),
+                            json.loads(str(item["avoid_values_json"])),
+                        )
+                    ],
                     "new_rule": {
                         "id": int(row["id"]),
                         "preferred_value": str(row["preferred_value"]),

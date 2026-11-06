@@ -230,7 +230,7 @@ public sealed partial class ReflectionPage : Page
                 {
                     break;
                 }
-                Grid comparison = new() { ColumnSpacing = 12, MinWidth = 620 };
+                Grid comparison = new() { ColumnSpacing = 12, MinWidth = 440 };
                 comparison.ColumnDefinitions.Add(new ColumnDefinition());
                 comparison.ColumnDefinitions.Add(new ColumnDefinition());
                 StackPanel oldPanel = new() { Spacing = 12 };
@@ -257,7 +257,22 @@ public sealed partial class ReflectionPage : Page
                     TextWrapping = TextWrapping.Wrap,
                     Visibility = Visibility.Collapsed,
                 };
-                StackPanel content = new() { Spacing = 12 };
+                StackPanel content = new() { Spacing = 12, MaxWidth = 620 };
+                content.Children.Add(new InfoBar
+                {
+                    IsOpen = true,
+                    IsClosable = false,
+                    Severity = InfoBarSeverity.Informational,
+                    Title = "冲突原因",
+                    Content = new TextBlock
+                    {
+                        Text = string.Join(Environment.NewLine, conflict.Reasons)
+                            + Environment.NewLine
+                            + "同一内容不能同时作为首选和避免内容；检索触发词不参与冲突判定。",
+                        TextWrapping = TextWrapping.Wrap,
+                        IsTextSelectionEnabled = true,
+                    },
+                });
                 content.Children.Add(comparison);
                 content.Children.Add(saveEditsButton);
                 content.Children.Add(editError);
