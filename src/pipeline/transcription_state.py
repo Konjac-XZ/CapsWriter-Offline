@@ -138,6 +138,7 @@ class TranscriptionTaskMachine:
         polish_warmup_task: asyncio.Task[Any] | None = None,
         recording_stopped_at: float | None = None,
         audio_duration_seconds: float | None = None,
+        submitted_audio_duration_seconds: float | None = None,
     ) -> bool:
         async with self._lock:
             if self.terminal:
@@ -161,6 +162,7 @@ class TranscriptionTaskMachine:
                     timing=result.timing,
                     recording_stopped_at=recording_stopped_at,
                     audio_duration_seconds=audio_duration_seconds,
+                    submitted_audio_duration_seconds=submitted_audio_duration_seconds,
                     first_text_at=(
                         self._first_revision_at
                         if self._first_revision_at is not None

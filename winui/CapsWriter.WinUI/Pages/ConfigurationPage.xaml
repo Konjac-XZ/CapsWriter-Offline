@@ -112,7 +112,9 @@
                         <Setter Target="LexiconEditor.IsExpanded" Value="False" />
                         <Setter Target="TranslationPromptEditor.IsExpanded" Value="False" />
                         <Setter Target="AsrPromptBox.MinHeight" Value="150" />
+                        <Setter Target="AsrPromptBox.Height" Value="Auto" />
                         <Setter Target="LlmPromptBox.Height" Value="Auto" />
+                        <Setter Target="LexiconBox.Height" Value="Auto" />
                         <Setter Target="TranslationPromptBox.Height" Value="Auto" />
                     </VisualState.Setters>
                 </VisualState>
@@ -143,7 +145,9 @@
                         <Setter Target="LexiconEditor.IsExpanded" Value="True" />
                         <Setter Target="TranslationPromptEditor.IsExpanded" Value="True" />
                         <Setter Target="AsrPromptBox.MinHeight" Value="220" />
+                        <Setter Target="AsrPromptBox.Height" Value="520" />
                         <Setter Target="LlmPromptBox.Height" Value="520" />
+                        <Setter Target="LexiconBox.Height" Value="520" />
                         <Setter Target="TranslationPromptBox.Height" Value="520" />
                     </VisualState.Setters>
                 </VisualState>
@@ -256,7 +260,7 @@
                             <TextBlock x:Name="AsrPromptTitle" Style="{StaticResource SubtitleTextBlockStyle}" Text="ASR Prompt" />
                         </Expander.Header>
                         <Grid Margin="18,8,18,18">
-                            <TextBox x:Name="AsrPromptBox" AcceptsReturn="True" MinHeight="150" MaxHeight="520" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="AsrPromptBox_TextChanged" TextWrapping="Wrap" />
+                            <TextBox x:Name="AsrPromptBox" AcceptsReturn="True" MinHeight="150" MaxHeight="520" ScrollViewer.VerticalScrollBarVisibility="Auto" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="AsrPromptBox_TextChanged" TextWrapping="Wrap" />
                         </Grid>
                     </Expander>
                 </Border>
@@ -267,7 +271,7 @@
                             <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="LLM Polishing Prompt" />
                         </Expander.Header>
                         <Grid Margin="18,8,18,18">
-                            <TextBox x:Name="LlmPromptBox" AcceptsReturn="True" MinHeight="220" MaxHeight="520" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="LlmPromptBox_TextChanged" TextWrapping="Wrap" />
+                            <TextBox x:Name="LlmPromptBox" AcceptsReturn="True" MinHeight="220" MaxHeight="520" ScrollViewer.VerticalScrollBarVisibility="Auto" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="LlmPromptBox_TextChanged" TextWrapping="Wrap" />
                         </Grid>
                     </Expander>
                 </Border>
@@ -278,7 +282,7 @@
                             <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="User Dictionary" />
                         </Expander.Header>
                         <Grid Margin="18,8,18,18">
-                            <TextBox x:Name="LexiconBox" AcceptsReturn="True" MinHeight="220" MaxHeight="520" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="LexiconBox_TextChanged" TextWrapping="NoWrap" />
+                            <TextBox x:Name="LexiconBox" AcceptsReturn="True" MinHeight="220" MaxHeight="520" ScrollViewer.VerticalScrollBarVisibility="Auto" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="LexiconBox_TextChanged" TextWrapping="NoWrap" />
                         </Grid>
                     </Expander>
                 </Border>
@@ -288,7 +292,7 @@
                             <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="LLM Translation Prompt" />
                         </Expander.Header>
                         <Grid Margin="18,8,18,18">
-                            <TextBox x:Name="TranslationPromptBox" AcceptsReturn="True" MinHeight="220" MaxHeight="520" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="TranslationPromptBox_TextChanged" TextWrapping="Wrap" />
+                            <TextBox x:Name="TranslationPromptBox" AcceptsReturn="True" MinHeight="220" MaxHeight="520" ScrollViewer.VerticalScrollBarVisibility="Auto" CopyingToClipboard="EditableTextBox_CopyingToClipboard" CuttingToClipboard="EditableTextBox_CuttingToClipboard" FontFamily="Cascadia Mono, Consolas" LostFocus="EditableTextBox_LostFocus" TextChanged="TranslationPromptBox_TextChanged" TextWrapping="Wrap" />
                         </Grid>
                     </Expander>
                 </Border>

@@ -33,6 +33,9 @@ public sealed class ServiceSnapshot
     [JsonPropertyName("daily_audio_duration_seconds")]
     public double? DailyAudioDurationSeconds { get; init; }
 
+    [JsonPropertyName("daily_submitted_audio_duration_seconds")]
+    public double? DailySubmittedAudioDurationSeconds { get; init; }
+
     [JsonPropertyName("daily_input_density")]
     public double? DailyInputDensity { get; init; }
 

@@ -49,6 +49,7 @@ class TranscriptionFinalEvent(TranscriptionEventBase):
     first_text_at: float | None = None
     polish_prefetch_task: asyncio.Task[Any] | None = None
     polish_warmup_task: asyncio.Task[Any] | None = None
+    submitted_audio_duration_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if not self.text.strip():

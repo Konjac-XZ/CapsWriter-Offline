@@ -241,10 +241,10 @@ public sealed partial class HomePage : Page
             ApplyRealtimeToggleState(active);
             SetDailyInputCount(snapshot.DailyInputCount);
             DailyDurationText.Text = FormatDuration(snapshot.DailyAudioDurationSeconds);
+            DailySubmittedDurationText.Text = FormatDuration(snapshot.DailySubmittedAudioDurationSeconds);
             DailyDensityText.Text = FormatDensity(snapshot.DailyInputDensity);
             AverageLevelText.Text = FormatAudioLevel(snapshot.LatestAudioLevels.AverageDbfs);
             PeakLevelText.Text = FormatAudioLevel(snapshot.LatestAudioLevels.PeakDbfs);
-            TranscriptionSpeedText.Text = FormatRatio(snapshot.LatestRequestMetrics.TranscriptionSpeedRatio);
             TranscriptionTtftText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.TranscriptionTtftMs);
             PolishElapsedText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.PolishElapsedMs);
             PolishTtftText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.PolishTtftMs);
@@ -637,11 +637,6 @@ public sealed partial class HomePage : Page
     private static string FormatDensity(double? density) =>
         density is double value && double.IsFinite(value) && value >= 0
             ? $"{value.ToString("F1", CultureInfo.InvariantCulture)} 字/min"
-            : "N/A";
-
-    private static string FormatRatio(double? ratio) =>
-        ratio is double value && double.IsFinite(value) && value >= 0
-            ? $"{value.ToString("F1", CultureInfo.InvariantCulture)}x"
             : "N/A";
 
     private static string FormatMilliseconds(double? milliseconds) =>

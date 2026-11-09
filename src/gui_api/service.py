@@ -15,7 +15,7 @@ from src.audio.stream import (
     set_input_device,
 )
 from src.audio.retry_cache import get_latest_audio_levels
-from src.infra.daily_input_stats import get_today_input_stats
+from src.infra.daily_input_stats import get_today_input_usage
 from src.infra.finalized_history import load_finalized_history
 from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import (
@@ -46,6 +46,7 @@ from src.personalization.reflection import (
 from src.personalization.store import (
     RuleConflictEdit,
     clear_personalization_data,
+    discard_pending_corrections,
     create_learned_rule,
     delete_learned_rule,
     get_learned_rules_snapshot,
@@ -152,7 +153,7 @@ def build_service_snapshot() -> dict[str, object]:
     active_model, models = _model_snapshot()
     bridge = get_tsf_speech_tip_bridge()
     audio_levels = get_latest_audio_levels()
-    daily_stats = get_today_input_stats()
+    daily_stats = get_today_input_usage()
     daily_input_count = daily_stats[0] if daily_stats is not None else 0
     daily_audio_duration = daily_stats[1] if daily_stats is not None else None
     return {
@@ -169,6 +170,9 @@ def build_service_snapshot() -> dict[str, object]:
         "active_input_device_name": get_active_input_device_name(),
         "daily_input_count": daily_input_count,
         "daily_audio_duration_seconds": daily_audio_duration,
+        "daily_submitted_audio_duration_seconds": (
+            daily_stats[2] if daily_stats is not None else None
+        ),
         "daily_input_density": (
             daily_input_count * 60 / daily_audio_duration
             if daily_audio_duration is not None and daily_audio_duration > 0
@@ -237,6 +241,8 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         )
     if command == "start_personalization_learning":
         return request_manual_reflection()
+    if command == "discard_pending_corrections":
+        return await asyncio.to_thread(discard_pending_corrections)
     if command == "get_rule_conflicts":
         return {"items": await asyncio.to_thread(get_pending_rule_conflicts)}
     if command == "save_rule_conflict_edits":

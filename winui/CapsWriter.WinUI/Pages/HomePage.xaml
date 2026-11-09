@@ -204,12 +204,12 @@
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
-                            <RowDefinition Height="16" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="16" />
                             <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="16" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
@@ -218,16 +218,16 @@
                         <TextBlock x:Name="DailyInputText" Grid.Column="1" Text="0 字" />
                         <TextBlock Grid.Row="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日总时长" />
                         <TextBlock x:Name="DailyDurationText" Grid.Row="1" Grid.Column="1" Text="0:00" />
-                        <TextBlock Grid.Row="2" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日密度" />
-                        <TextBlock x:Name="DailyDensityText" Grid.Row="2" Grid.Column="1" Text="N/A" />
-                        <TextBlock Grid.Row="4" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="麦克风" />
-                        <TextBlock x:Name="CurrentMicrophoneText" Grid.Row="4" Grid.Column="1" Text="等待连接" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                        <TextBlock Grid.Row="5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="最近平均电平" />
-                        <TextBlock x:Name="AverageLevelText" Grid.Row="5" Grid.Column="1" Text="N/A" />
-                        <TextBlock Grid.Row="6" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="最近峰值电平" />
-                        <TextBlock x:Name="PeakLevelText" Grid.Row="6" Grid.Column="1" Text="N/A" />
-                        <TextBlock Grid.Row="8" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="转录速度" />
-                        <TextBlock x:Name="TranscriptionSpeedText" Grid.Row="8" Grid.Column="1" Text="N/A" />
+                        <TextBlock Grid.Row="2" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="裁剪后时长" />
+                        <TextBlock x:Name="DailySubmittedDurationText" Grid.Row="2" Grid.Column="1" Text="0:00" />
+                        <TextBlock Grid.Row="3" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日密度" />
+                        <TextBlock x:Name="DailyDensityText" Grid.Row="3" Grid.Column="1" Text="N/A" />
+                        <TextBlock Grid.Row="5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="麦克风" />
+                        <TextBlock x:Name="CurrentMicrophoneText" Grid.Row="5" Grid.Column="1" Text="等待连接" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                        <TextBlock Grid.Row="6" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="最近平均电平" />
+                        <TextBlock x:Name="AverageLevelText" Grid.Row="6" Grid.Column="1" Text="N/A" />
+                        <TextBlock Grid.Row="7" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="最近峰值电平" />
+                        <TextBlock x:Name="PeakLevelText" Grid.Row="7" Grid.Column="1" Text="N/A" />
                         <TextBlock Grid.Row="9" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="转录 TTFT" />
                         <TextBlock x:Name="TranscriptionTtftText" Grid.Row="9" Grid.Column="1" Text="N/A" />
                         <TextBlock Grid.Row="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="润色耗时" />

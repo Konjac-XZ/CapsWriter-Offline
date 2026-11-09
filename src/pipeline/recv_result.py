@@ -512,6 +512,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     count = record_input_characters(
         text,
         audio_duration_seconds=event.audio_duration_seconds or 0.0,
+        submitted_audio_duration_seconds=event.submitted_audio_duration_seconds,
         log_interval=Config.daily_input_log_interval,
     )
     if count is not None:

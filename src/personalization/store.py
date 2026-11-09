@@ -460,10 +460,26 @@ def mark_correction_failure(
     with state_db.connection() as database:
         database.executemany(
             "UPDATE correction_events SET attempt_count = ?, next_attempt_at = ?, "
-            "lease_until = 0, last_error = ? WHERE id = ? AND event_revision = ?",
+            "lease_until = 0, last_error = ? WHERE id = ? AND event_revision = ? "
+            "AND processed_revision < event_revision",
             rows,
         )
         database.commit()
+
+
+def discard_pending_corrections() -> dict[str, int]:
+    """Acknowledge all pending revisions, including leased ones, without learning."""
+    with state_db.connection() as database:
+        database.execute("BEGIN IMMEDIATE")
+        cursor = database.execute(
+            "UPDATE correction_events SET processed_revision = event_revision, "
+            "attempt_count = 0, next_attempt_at = 0, lease_until = 0, last_error = NULL "
+            "WHERE processed_revision < event_revision"
+        )
+        discarded = cursor.rowcount
+        database.commit()
+    _LOGGER.info("用户忽略全部待处理修正：%s 条", discarded)
+    return {"discarded": discarded}
 
 
 def apply_reflection_outcomes(
@@ -497,10 +513,14 @@ def apply_reflection_outcomes(
         database.execute("BEGIN IMMEDIATE")
         for key, event in event_by_key.items():
             row = database.execute(
-                "SELECT event_revision FROM correction_events WHERE id = ?",
+                "SELECT event_revision, processed_revision FROM correction_events WHERE id = ?",
                 (event.id,),
             ).fetchone()
-            if row is None or int(row["event_revision"]) != event.event_revision:
+            if (
+                row is None
+                or int(row["event_revision"]) != event.event_revision
+                or int(row["processed_revision"]) >= event.event_revision
+            ):
                 stale += 1
                 continue
 

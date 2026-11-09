@@ -22,6 +22,7 @@ public sealed partial class ReflectionPage : Page
     private bool _loadingRules;
     private bool _mutatingRules;
     private bool _startingLearning;
+    private bool _discardingCorrections;
     private bool _pageLoaded;
     private double _lastAppliedReflectionCompletion = double.MinValue;
     private double? _pendingReflectionCompletion;
@@ -429,9 +430,44 @@ public sealed partial class ReflectionPage : Page
 
     private void UpdateStartLearningButtonState(ReflectionState? state)
     {
+        DiscardCorrectionsButton.IsEnabled = !_discardingCorrections
+            && (state?.Storage?.Corrections.Pending ?? 0) > 0;
         StartLearningButton.IsEnabled = !_startingLearning
+            && !_discardingCorrections
             && state?.Enabled is true
             && !string.Equals(state.Phase, "processing", StringComparison.Ordinal);
+    }
+
+    private async void DiscardCorrections_Click(object sender, RoutedEventArgs e)
+    {
+        if (_discardingCorrections)
+        {
+            return;
+        }
+        _discardingCorrections = true;
+        UpdateStartLearningButtonState(_client.LastSnapshot?.Reflection);
+        try
+        {
+            await _client.DiscardPendingCorrectionsAsync();
+        }
+        catch (Exception exception)
+        {
+            string eventId = _client.ReportLocalException(
+                "personalization.discard_corrections_failed", "忽略待处理修正失败", exception);
+            ContentDialog error = new()
+            {
+                XamlRoot = XamlRoot,
+                Title = "忽略待处理修正失败",
+                Content = $"操作失败（事件 {eventId}）",
+                CloseButtonText = "关闭",
+            };
+            await error.ShowAsync();
+        }
+        finally
+        {
+            _discardingCorrections = false;
+            UpdateStartLearningButtonState(_client.LastSnapshot?.Reflection);
+        }
     }
 
     private async void ClearPersonalization_Click(object sender, RoutedEventArgs e)

@@ -10,6 +10,18 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
                 <!-- Other merged dictionaries here -->
             </ResourceDictionary.MergedDictionaries>
+            <Style x:Key="ProofreadingDisabledTextBoxStyle" TargetType="TextBox">
+                <Setter Property="IsSpellCheckEnabled" Value="False" />
+                <Setter Property="IsTextPredictionEnabled" Value="False" />
+            </Style>
+            <Style TargetType="TextBox" BasedOn="{StaticResource ProofreadingDisabledTextBoxStyle}" />
+            <Style TargetType="AutoSuggestBox">
+                <Setter Property="TextBoxStyle" Value="{StaticResource ProofreadingDisabledTextBoxStyle}" />
+            </Style>
+            <Style TargetType="RichEditBox">
+                <Setter Property="IsSpellCheckEnabled" Value="False" />
+                <Setter Property="IsTextPredictionEnabled" Value="False" />
+            </Style>
             <Style
                 x:Key="CompactIconButtonStyle"
                 BasedOn="{StaticResource SubtleButtonStyle}"

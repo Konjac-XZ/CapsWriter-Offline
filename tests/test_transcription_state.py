@@ -30,6 +30,7 @@ def test_task_machine_emits_revisions_then_exactly_one_terminal():
             TranscriptionResult.success("one two", TranscriptionTiming(now, now, now)),
             recording_stopped_at=now,
             audio_duration_seconds=2.5,
+            submitted_audio_duration_seconds=1.5,
         )
         assert not await machine.emit_result(
             TranscriptionResult.empty(TranscriptionTiming(now, now, now))
@@ -39,6 +40,7 @@ def test_task_machine_emits_revisions_then_exactly_one_terminal():
         assert isinstance(final, TranscriptionFinalEvent)
         assert final.recording_stopped_at == now
         assert final.audio_duration_seconds == 2.5
+        assert final.submitted_audio_duration_seconds == 1.5
         assert final.first_text_at == 10.5
         assert queue.empty()
         assert machine.state is TranscriptionTaskState.SUCCEEDED

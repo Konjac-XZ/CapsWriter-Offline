@@ -192,9 +192,12 @@ def test_final_commit_gates_history_stats_and_completion_sound(monkeypatch):
     bridge = FakeBridge()
     bridge.owned = "task"
     recorded: list[Any] = []
+    stats: list[dict[str, Any]] = []
     monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: False)
     monkeypatch.setattr(
-        pipeline, "record_input_characters", lambda *_args, **_kwargs: 3
+        pipeline,
+        "record_input_characters",
+        lambda *_args, **kwargs: stats.append(kwargs) or 3,
     )
     monkeypatch.setattr(
         pipeline, "record_finalized_text", lambda *args, **kwargs: recorded.append(args)
@@ -213,11 +216,15 @@ def test_final_commit_gates_history_stats_and_completion_sound(monkeypatch):
             task_id="task",
             timing=TranscriptionTiming(now - 1, now, now),
             text="final text",
+            audio_duration_seconds=6.0,
+            submitted_audio_duration_seconds=1.0,
         ),
         bridge,
     )
     assert bridge.commits == [("task", "final text")]
     assert recorded and played == [True]
+    assert stats[0]["audio_duration_seconds"] == 6.0
+    assert stats[0]["submitted_audio_duration_seconds"] == 1.0
 
 
 @pytest.mark.parametrize("failure", [False, True])

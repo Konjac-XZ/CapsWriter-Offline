@@ -174,6 +174,12 @@ def test_successful_live_session_does_not_run_detection(setup_recording):
     submit.assert_not_called()
     encoder.assert_awaited_once()
     archive.assert_called_once()
+    events = []
+    while not Cosmic.queue_out.empty():
+        events.append(Cosmic.queue_out.get_nowait())
+    final = events[-1]
+    assert final.audio_duration_seconds == 6.0
+    assert final.submitted_audio_duration_seconds == 6.0
 
 
 def test_live_failure_uses_shortened_file_fallback(setup_recording):
@@ -279,6 +285,26 @@ def test_retry_decode_failure_or_disabled_trimming_still_submits(
     encoder.assert_not_called()
 
 
+def test_retry_without_trimming_measures_original_duration(
+    monkeypatch, tmp_path, setup_recording
+):
+    audio, bound, _, encoder, _, submit, detector = setup_recording
+    from src.provider.provider_config import provider_manager
+
+    path = tmp_path / "original.mp3"
+    path.write_bytes(b"retry original")
+    monkeypatch.setattr(Config, "trim_long_pauses", False)
+    monkeypatch.setattr(send_audio, "get_latest_audio_path", lambda: path)
+    monkeypatch.setattr(send_audio, "decode_recording", lambda _: audio)
+    monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
+    asyncio.run(send_audio.retry_latest_audio())
+    assert submit.call_args.kwargs["duration"] == 6.0
+    assert submit.call_args.kwargs["preprocessing"] is None
+    assert submit.call_args.kwargs["payload_buf"].getvalue() == b"retry original"
+    detector.assert_not_called()
+    encoder.assert_not_called()
+
+
 def test_explicit_retry_saves_shortened_sibling_and_preserves_full(
     monkeypatch, tmp_path, setup_recording
 ):
@@ -367,3 +393,6 @@ def test_submission_preserves_provider_metadata_and_full_duration(
         "submitted_duration_seconds": 1.0
     }
     assert machine.emit_result.call_args.kwargs["audio_duration_seconds"] == 6.0
+    assert (
+        machine.emit_result.call_args.kwargs["submitted_audio_duration_seconds"] == 1.0
+    )

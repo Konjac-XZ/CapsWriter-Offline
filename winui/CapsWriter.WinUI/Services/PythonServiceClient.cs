@@ -455,6 +455,10 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         CancellationToken cancellationToken = default) =>
         SendCommandAsync("start_personalization_learning", null, cancellationToken);
 
+    public Task<JsonElement> DiscardPendingCorrectionsAsync(
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync("discard_pending_corrections", null, cancellationToken);
+
     public async Task<TsfDllInspectionResult> InspectTsfDllVersionsAsync(
         CancellationToken cancellationToken = default)
     {

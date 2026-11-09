@@ -18,7 +18,7 @@ from src.infra.runtime_logging import application_data_directory
 
 STATE_DIRECTORY_NAME = "State"
 DATABASE_FILE_NAME = "capswriter.db"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 _schema_lock = threading.Lock()
 _initialized_paths: set[Path] = set()
 
@@ -202,6 +202,14 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             database,
             "daily_input_stats",
             "audio_duration_seconds",
+            "REAL NOT NULL DEFAULT 0",
+        )
+        # Earlier versions did not retain the submitted duration. Preserve the
+        # original totals and start this independent counter at zero.
+        _ensure_column(
+            database,
+            "daily_input_stats",
+            "submitted_audio_duration_seconds",
             "REAL NOT NULL DEFAULT 0",
         )
         _ensure_column(

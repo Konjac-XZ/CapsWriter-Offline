@@ -49,7 +49,7 @@ class _ProviderManager:
 
 def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     monkeypatch.setattr(service, "provider_manager", _ProviderManager())
-    monkeypatch.setattr(service, "get_today_input_stats", lambda: (1234, 120.0))
+    monkeypatch.setattr(service, "get_today_input_usage", lambda: (1234, 120.0, 85.0))
     monkeypatch.setattr(service, "get_latest_audio_levels", lambda: (-30.2, -4.2))
     monkeypatch.setattr(
         service.Cosmic,
@@ -98,6 +98,7 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     assert models[0]["input_mode"] == "live_audio"
     assert snapshot["daily_input_count"] == 1234
     assert snapshot["daily_audio_duration_seconds"] == 120.0
+    assert snapshot["daily_submitted_audio_duration_seconds"] == 85.0
     assert snapshot["daily_input_density"] == 617.0
     assert snapshot["latest_audio_levels"] == {
         "average_dbfs": -30.2,
@@ -395,6 +396,15 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
                 {"rule_id": 7, "reviewed": "true"},
             )
         )
+
+
+def test_discard_pending_corrections_command(monkeypatch):
+    monkeypatch.setattr(
+        service, "discard_pending_corrections", lambda: {"discarded": 7}
+    )
+    assert asyncio.run(
+        service._dispatch_command("discard_pending_corrections", {})
+    ) == {"discarded": 7}
 
 
 def test_rule_conflict_commands_are_dispatched(monkeypatch):

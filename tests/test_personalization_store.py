@@ -14,6 +14,7 @@ from src.personalization.store import (
     clear_personalization_data,
     create_learned_rule,
     delete_learned_rule,
+    discard_pending_corrections,
     get_learned_rules_snapshot,
     get_pending_rule_conflicts,
     get_reflection_store_snapshot,
@@ -1177,6 +1178,57 @@ def test_rule_requires_valid_trigger_even_when_avoidance_is_empty():
     )
     assert result == (1, 0, 0)
     assert get_learned_rules_snapshot()["total"] == 0
+
+
+def test_discard_pending_corrections_blocks_late_results_and_preserves_history():
+    _reflect_rule("already-learned", _proposal(), 1)
+    for index in range(3):
+        record_correction(
+            session_id=f"pending-{index}",
+            asr_text="原文",
+            committed_text="原文",
+            corrected_text="修改",
+            observed_at=10 + index,
+        )
+    leased = lease_due_corrections(now=20, settle_seconds=0, batch_size=2)
+    assert len(leased) == 2
+    mark_correction_failure(leased[:1], "TimeoutError", now=20)
+
+    assert discard_pending_corrections() == {"discarded": 3}
+    assert discard_pending_corrections() == {"discarded": 0}
+    corrections = cast(
+        dict[str, int], get_reflection_store_snapshot(now=21)["corrections"]
+    )
+    assert corrections["pending"] == 0
+    assert lease_due_corrections(now=1000, settle_seconds=0) == []
+    outcomes = [
+        ReflectionOutcome(event.id, event.event_revision, "rule", _proposal())
+        for event in leased
+    ]
+    assert apply_reflection_outcomes(leased, outcomes, now=22) == (0, 2, 0)
+    mark_correction_failure(leased, "LateFailure", now=23)
+    with state_db.connection() as database:
+        assert (
+            database.execute("SELECT COUNT(*) FROM correction_events").fetchone()[0]
+            == 4
+        )
+        assert database.execute("SELECT COUNT(*) FROM learned_rules").fetchone()[0] == 1
+        assert (
+            database.execute(
+                "SELECT COUNT(*) FROM correction_events WHERE attempt_count <> 0 "
+                "OR next_attempt_at <> 0 OR lease_until <> 0 OR last_error IS NOT NULL"
+            ).fetchone()[0]
+            == 0
+        )
+
+    record_correction(
+        session_id="pending-0",
+        asr_text="原文",
+        committed_text="原文",
+        corrected_text="新的修改",
+        observed_at=30,
+    )
+    assert len(lease_due_corrections(now=40, settle_seconds=0)) == 1
 
 
 def test_changed_event_revision_cannot_acknowledge_or_store_stale_result():

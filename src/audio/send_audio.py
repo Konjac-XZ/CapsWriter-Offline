@@ -6,7 +6,7 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 from pathlib import Path
 
 import numpy as np
@@ -550,6 +550,11 @@ async def _submit_payload(
         polish_warmup_task=polish_warmup_task if context_task_attached else None,
         recording_stopped_at=record_stop,
         audio_duration_seconds=duration,
+        submitted_audio_duration_seconds=(
+            cast(float, preprocessing["submitted_duration_seconds"])
+            if preprocessing is not None
+            else duration
+        ),
     )
     if context_task_attached:
         Cosmic.active_context_prefetch_task = None
@@ -917,6 +922,7 @@ async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
                             realtime_result,
                             recording_stopped_at=record_stop,
                             audio_duration_seconds=duration,
+                            submitted_audio_duration_seconds=duration,
                             polish_prefetch_task=(
                                 polish_prefetch_task
                                 if realtime_result.text
@@ -1130,6 +1136,19 @@ async def retry_latest_audio() -> None:
         duration = 0.0
         encode_ms = 0.0
         payload_sr = payload_ch = None
+        if not trim_enabled:
+            try:
+                audio = await asyncio.to_thread(decode_recording, latest_path)
+                duration = len(audio) / 48000
+            except Exception as exc:
+                log_exception(
+                    logger,
+                    "WARNING",
+                    "transcription.retry_duration_failed",
+                    "读取重试录音时长失败，仍提交完整录音",
+                    exc,
+                    task_id=task_id,
+                )
         if trim_enabled:
             try:
                 audio = await asyncio.to_thread(decode_recording, latest_path)
