@@ -52,7 +52,10 @@ if _bootstrap_error is not None:
 from src.infra.cosmic import Cosmic
 
 from src.pipeline.recv_result import recv_result
-from src.keyboard.shortcut_handler import abandon_current_task, bond_shortcut
+from src.keyboard.shortcut_handler import (
+    bond_shortcut,
+    request_abandon_current_task,
+)
 from src.audio.control_requests import (
     ABANDON_REQUEST_PATH,
     CLEAR_HISTORY_REQUEST_PATH,
@@ -235,7 +238,7 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                         claim_abandon_request(abandon_request_id),
                         RequestClaimState.CLAIMED,
                     ):
-                        abandon_current_task()
+                        request_abandon_current_task()
 
                 clear_request_id = _request_id(read_clear_history_request())
                 if (

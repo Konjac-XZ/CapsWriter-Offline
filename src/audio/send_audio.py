@@ -34,6 +34,7 @@ from src.audio.retry_cache import (
 from src.audio.write_file import write_file
 from src.audio.silence import DetectionStatus, PreparedAudio, prepare_audio
 from src.audio.recording_decode import decode_recording
+from src.audio.recording import capture_lock
 from src.infra.config import config as Config
 from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import log_event, log_exception
@@ -1110,6 +1111,9 @@ async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
 
 async def retry_latest_audio() -> None:
     task_id = str(uuid.uuid1())
+    with capture_lock:
+        Cosmic.recording_owner = task_id
+        Cosmic.abandon_requested = False
     machine = TranscriptionTaskMachine(task_id, Cosmic.queue_out)
     await machine.begin()
     get_tsf_speech_tip_bridge().reset_route_log()

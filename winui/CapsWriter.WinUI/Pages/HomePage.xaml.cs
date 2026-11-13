@@ -246,7 +246,6 @@ public sealed partial class HomePage : Page
             AverageLevelText.Text = FormatAudioLevel(snapshot.LatestAudioLevels.AverageDbfs);
             PeakLevelText.Text = FormatAudioLevel(snapshot.LatestAudioLevels.PeakDbfs);
             TranscriptionTtftText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.TranscriptionTtftMs);
-            PolishElapsedText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.PolishElapsedMs);
             PolishTtftText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.PolishTtftMs);
 
             if (!_constraintDirty && SessionConstraintBox.FocusState == FocusState.Unfocused)

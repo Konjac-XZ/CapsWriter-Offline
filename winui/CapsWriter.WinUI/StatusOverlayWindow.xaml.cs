@@ -77,7 +77,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         _toastTimer.Tick += (_, _) =>
         {
             _toastTimer.Stop();
-            AppWindow.Hide();
+            HideOverlay();
         };
 
         OverlappedPresenter presenter = OverlappedPresenter.CreateForContextMenu();
@@ -259,17 +259,11 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     public void ShowToast(string message, bool enabled)
     {
         _toastTimer.Stop();
-        StateText.Text = message;
-        StateText.HorizontalAlignment = HorizontalAlignment.Center;
-        StateText.TextAlignment = TextAlignment.Center;
-        StatusPane.Background = enabled ? _retrievingBackground : _polishingBackground;
-        LevelFill.Visibility = Visibility.Collapsed;
-        ElapsedText.Visibility = Visibility.Collapsed;
-        AbandonPane.Visibility = Visibility.Collapsed;
-        OverlayRoot.Width = 202;
-        AppWindow.Resize(new SizeInt32(202, OverlayHeight));
+        SolidColorBrush background = enabled ? _retrievingBackground : _polishingBackground;
+        ConfigureIndicator(message, background);
         MoveToCursorDisplay();
         AppWindow.Show(false);
+        ShowOtherDisplayOverlays(background, message);
         _toastTimer.Start();
     }
 
@@ -353,7 +347,9 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         ShowOtherDisplayOverlays(stateBackground);
     }
 
-    private void ShowOtherDisplayOverlays(SolidColorBrush stateBackground)
+    private void ShowOtherDisplayOverlays(
+        SolidColorBrush stateBackground,
+        string message = "CapsWriter 工作中")
     {
         GetCursorPos(out Point cursor);
         IntPtr cursorMonitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
@@ -377,7 +373,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             {
                 _otherDisplayOverlays.Add(new StatusOverlayWindow(_client, subscribeToStatus: false));
             }
-            _otherDisplayOverlays[i].ShowWorkingIndicator(otherDisplays[i], stateBackground);
+            _otherDisplayOverlays[i].ShowWorkingIndicator(otherDisplays[i], stateBackground, message);
         }
         for (int i = otherDisplays.Count; i < _otherDisplayOverlays.Count; i++)
         {
@@ -385,9 +381,16 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
     }
 
-    private void ShowWorkingIndicator(Rect bounds, SolidColorBrush stateBackground)
+    private void ShowWorkingIndicator(Rect bounds, SolidColorBrush stateBackground, string message)
     {
-        StateText.Text = "CapsWriter 工作中";
+        ConfigureIndicator(message, stateBackground);
+        MoveToDisplay(bounds);
+        AppWindow.Show(false);
+    }
+
+    private void ConfigureIndicator(string message, SolidColorBrush stateBackground)
+    {
+        StateText.Text = message;
         StatusPane.Background = stateBackground;
         StateText.HorizontalAlignment = HorizontalAlignment.Center;
         StateText.TextAlignment = TextAlignment.Center;
@@ -396,8 +399,6 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         AbandonPane.Visibility = Visibility.Collapsed;
         OverlayRoot.Width = 202;
         AppWindow.Resize(new SizeInt32(202, OverlayHeight));
-        MoveToDisplay(bounds);
-        AppWindow.Show(false);
     }
 
     private void SetClippingWarning(bool clipping)

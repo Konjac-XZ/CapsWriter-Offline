@@ -1,20 +1,31 @@
-def audio_playering_app_name():
+from collections.abc import Collection
+
+
+def audio_playering_app_name(
+    excluded_process_names: Collection[str] = (),
+) -> str | None:
     from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
 
+    excluded = {name.casefold() for name in excluded_process_names}
     sessions = AudioUtilities.GetAllSessions()
     for session in sessions:
-        if session.Process:
-            try:
-                process_name = session.Process.name()
-                meter = session._ctl.QueryInterface(IAudioMeterInformation)
-                peak_value = meter.GetPeakValue()
-            except Exception:
+        try:
+            # Ignore inactive sessions and our own feedback/keep-alive session
+            # before querying its meter. A silent render stream is still active.
+            if session.State != 1:
                 continue
-            if peak_value > 0:  # 如果峰值电平大于 0，表示正在播放音频
-                # print(f"Process Name: {process_name}, Peak Value: {peak_value}")
+            process = session.Process
+            if process is None:
+                continue
+            process_name = process.name()
+            if process_name.casefold() in excluded:
+                continue
+            meter = session._ctl.QueryInterface(IAudioMeterInformation)
+            if meter.GetPeakValue() > 0:
                 return process_name
-    else:
-        return None
+        except Exception:
+            continue
+    return None
 
 
 def pause_other_audio():

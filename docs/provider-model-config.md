@@ -135,6 +135,12 @@ incremental HTTP/SSE output is not a WebSocket Realtime transcription session.
 
 ## OpenAI current and legacy transcription models
 
+For a new checkout, copy the tracked [official OpenAI template](examples/openai.yaml)
+to `config/providers/openai.yaml` (create the directory if needed). Existing local
+configurations should be compared and updated deliberately, without overwriting
+personal settings. The template reads `OPENAI_API_KEY` and does not select a model
+over an existing valid selection.
+
 Keep the current OpenAI transcription family and the older GPT-4o model in
 separate provider groups so the model selector makes the protocol generation
 explicit:
@@ -172,11 +178,19 @@ models:
 
 `gpt-transcribe` uploads a completed file to `/v1/audio/transcriptions` and may
 stream `transcript.text.delta` events while that file is processed.
-`gpt-live-transcribe` opens `/v1/realtime` over WebSocket, sends 24 kHz mono
+The visible `OpenAI` provider uses the official `https://api.openai.com/v1`
+endpoint and reads `OPENAI_API_KEY`; adding it does not change the active model.
+`gpt-live-transcribe` opens `/v1/realtime?intent=transcription` over WebSocket
+(without a URL `model` parameter), sends 24 kHz mono
 PCM16 chunks with `input_audio_buffer.append`, and commits the turn with
 `input_audio_buffer.commit`. Both models receive free-form context as `prompt`,
 user lexicon terms as `keywords`, and the configured language list as
 `languages`; neither request includes the legacy singular `language` field.
+Live sessions use `session.update` with `type: transcription` and disable
+server turn detection; releasing the recording key commits the audio turn.
+
+Official references: [Realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
+and [File transcription](https://developers.openai.com/api/docs/guides/speech-to-text).
 
 The older provider uses `name: OpenAI Legacy` and exposes only
 `gpt-4o-transcribe` in file-upload mode. The two provider files may share the

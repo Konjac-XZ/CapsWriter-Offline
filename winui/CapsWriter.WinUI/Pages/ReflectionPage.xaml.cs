@@ -265,14 +265,9 @@ public sealed partial class ReflectionPage : Page
                     IsClosable = false,
                     Severity = InfoBarSeverity.Informational,
                     Title = "冲突原因",
-                    Content = new TextBlock
-                    {
-                        Text = string.Join(Environment.NewLine, conflict.Reasons)
-                            + Environment.NewLine
-                            + "同一内容不能同时作为首选和避免内容；检索触发词不参与冲突判定。",
-                        TextWrapping = TextWrapping.Wrap,
-                        IsTextSelectionEnabled = true,
-                    },
+                    Message = string.Join(Environment.NewLine, conflict.Reasons)
+                        + Environment.NewLine
+                        + "同一内容不能同时作为首选和避免内容；检索触发词不参与冲突判定。",
                 });
                 content.Children.Add(comparison);
                 content.Children.Add(saveEditsButton);

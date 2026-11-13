@@ -419,32 +419,38 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         path = get_latest_playback_path()
         return {"path": str(path) if path is not None else None}
     if command == "abandon_current":
-        from src.keyboard.shortcut_handler import abandon_current_task
+        from src.keyboard.shortcut_handler import request_abandon_current_task
 
-        abandon_current_task()
-        return {"accepted": True}
+        request_abandon_current_task()
+        return {"accepted": True, "queued": True}
     if command == "toggle_recording":
         from src.keyboard.shortcut_handler import (
             finish_task,
             launch_task,
             native_record_shortcut_matches,
+            queue_recording_action,
         )
 
         shortcut = str(payload.get("shortcut", ""))
         if not native_record_shortcut_matches(shortcut):
             return {"accepted": False, "recording": bool(Cosmic.on)}
 
-        if Cosmic.on:
-            finish_task()
-        else:
-            from src.transcribe.events import RecordingMode
+        def toggle() -> None:
+            if Cosmic.on:
+                finish_task()
+            else:
+                from src.transcribe.events import RecordingMode
 
-            launch_task(
-                RecordingMode.TRANSLATE
-                if shortcut.casefold() == "f16"
-                else RecordingMode.POLISH
-            )
-        return {"accepted": True, "recording": bool(Cosmic.on)}
+                launch_task(
+                    RecordingMode.TRANSLATE
+                    if shortcut.casefold() == "f16"
+                    else RecordingMode.POLISH
+                )
+
+        # Acknowledge queue acceptance immediately so the stdin owner can read
+        # a following abandon command while Core Audio restoration is slow.
+        queue_recording_action(toggle)
+        return {"accepted": True, "queued": True}
     if command == "clear_history":
         from src.polish.llm_polish import clear_finalized_history
 

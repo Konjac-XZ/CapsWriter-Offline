@@ -80,6 +80,45 @@ def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
     ]
 
 
+def test_listening_feedback_precedes_slow_playback_detection(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        shortcut_handler, "_has_unfinished_nonrecording_task", lambda: False
+    )
+    monkeypatch.setattr(shortcut_handler.Config, "play_start_music", False)
+    monkeypatch.setattr(shortcut_handler.Config, "mute_other_audio", False)
+    monkeypatch.setattr(shortcut_handler.Config, "pause_other_audio", True)
+    monkeypatch.setattr(shortcut_handler, "unpause_needed", False)
+    monkeypatch.setattr(Cosmic, "loop", object())
+    monkeypatch.setattr("src.audio.recording.begin_recording", lambda _time: None)
+    monkeypatch.setattr(shortcut_handler, "stream_start", lambda: True)
+    monkeypatch.setattr(shortcut_handler.status, "start", lambda: None)
+    monkeypatch.setattr(
+        shortcut_handler, "_emit_status_overlay", lambda *_args: calls.append("overlay")
+    )
+    monkeypatch.setattr(
+        shortcut_handler,
+        "audio_playering_app_name",
+        lambda excluded: calls.append(("scan", excluded)) or "music.exe",
+    )
+    monkeypatch.setattr(
+        shortcut_handler.keyboard, "send", lambda _key: calls.append("pause")
+    )
+
+    def submit(coroutine, _loop, **_kwargs):
+        coroutine.close()
+
+    monkeypatch.setattr(shortcut_handler, "submit_coroutine_threadsafe", submit)
+    shortcut_handler.launch_task()
+
+    assert calls == [
+        "overlay",
+        ("scan", shortcut_handler._FEEDBACK_AUDIO_PROCESS_NAMES),
+        "pause",
+    ]
+    assert shortcut_handler.unpause_needed
+
+
 def test_launch_does_not_overlap_unfinished_audio_consumer(monkeypatch) -> None:
     previous_on = Cosmic.on
     previous_active_task_id = Cosmic.active_task_id
@@ -147,6 +186,9 @@ def test_escape_hook_suppresses_only_the_press_that_cancels(monkeypatch) -> None
     monkeypatch.setattr(shortcut_handler.keyboard, "hook_key", hook_key)
     monkeypatch.setattr(shortcut_handler.Config, "toggle_textbox_context_shortcut", "")
     monkeypatch.setattr(shortcut_handler, "abandon_current_task", abandon)
+    monkeypatch.setattr(
+        shortcut_handler, "request_abandon_current_task", lambda: abandon()
+    )
     monkeypatch.setattr(shortcut_handler, "gui_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(shortcut_handler, "escape_abort_pressed", False)
     monkeypatch.setattr(Cosmic, "on", True)
@@ -172,6 +214,9 @@ def test_escape_hook_suppresses_only_the_press_that_cancels(monkeypatch) -> None
 def test_escape_cancels_after_recording_stops(monkeypatch, stage: str) -> None:
     abandon = Mock()
     monkeypatch.setattr(shortcut_handler, "abandon_current_task", abandon)
+    monkeypatch.setattr(
+        shortcut_handler, "request_abandon_current_task", lambda: abandon()
+    )
     monkeypatch.setattr(shortcut_handler, "gui_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(shortcut_handler, "escape_abort_pressed", False)
     monkeypatch.setattr(Cosmic, "on", False)
@@ -336,6 +381,10 @@ def test_other_hotkey_finishes_original_recording_mode(monkeypatch) -> None:
 
 
 def test_recording_shortcut_worker_preserves_event_order(monkeypatch) -> None:
+    monkeypatch.setattr(
+        shortcut_handler.comtypes, "CoInitializeEx", lambda _flags: None
+    )
+    monkeypatch.setattr(shortcut_handler.comtypes, "CoUninitialize", lambda: None)
     events = [
         (
             RecordingMode.POLISH,

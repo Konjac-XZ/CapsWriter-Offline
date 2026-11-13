@@ -81,6 +81,7 @@ internal sealed class ScreenGlowOverlay : IDisposable
             _edges.Add(new EdgeSurface(info.Monitor, 0, height - depth, width, depth, scale));
             _edges.Add(new EdgeSurface(info.Monitor, 0, depth, depth, height - 2 * depth, scale));
             _edges.Add(new EdgeSurface(info.Monitor, width - depth, depth, depth, height - 2 * depth, scale));
+            foreach (EdgeSurface edge in _edges) edge.SetWidth(_settings.Current.Width);
         }
         catch
         {
@@ -88,7 +89,6 @@ internal sealed class ScreenGlowOverlay : IDisposable
             throw;
         }
         _visible = true;
-        foreach (EdgeSurface edge in _edges) edge.SetWidth(_settings.Current.Width);
         _level = 0;
         _opacity = 0;
         _fadeProgress = 0;
@@ -159,25 +159,30 @@ internal sealed class ScreenGlowOverlay : IDisposable
                           current.G + (target.G - current.G) * stageBlend,
                           current.B + (target.B - current.B) * stageBlend);
         }
-        for (int i = 0; i < _palette.Length; i++)
+        // Preserve the color-state integration above on every tick, but only
+        // build the palette when its pixels will actually be consumed.
+        bool refreshPixels = _lastPaletteTimestamp == 0
+            || Stopwatch.GetElapsedTime(_lastPaletteTimestamp, now).TotalMilliseconds >= 33;
+        if (refreshPixels)
         {
-            double position = (i / (double)_palette.Length + time * 0.075) * _colors.Length;
-            int index = (int)position;
-            double blend = position - index;
-            blend = blend * blend * (3 - 2 * blend);
-            var a = _colors[index % _colors.Length];
-            var b = _colors[(index + 1) % _colors.Length];
-            int r = (int)(a.R + (b.R - a.R) * blend);
-            int g = (int)(a.G + (b.G - a.G) * blend);
-            int blue = (int)(a.B + (b.B - a.B) * blend);
-            _palette[i] = (r << 16) | (g << 8) | blue;
+            for (int i = 0; i < _palette.Length; i++)
+            {
+                double position = (i / (double)_palette.Length + time * 0.075) * _colors.Length;
+                int index = (int)position;
+                double blend = position - index;
+                blend = blend * blend * (3 - 2 * blend);
+                var a = _colors[index % _colors.Length];
+                var b = _colors[(index + 1) % _colors.Length];
+                int r = (int)(a.R + (b.R - a.R) * blend);
+                int g = (int)(a.G + (b.G - a.G) * blend);
+                int blue = (int)(a.B + (b.B - a.B) * blend);
+                _palette[i] = (r << 16) | (g << 8) | blue;
+            }
         }
         double intensity = _opacity * settings.Brightness / 100
             * Math.Clamp(0.88 + 0.16 * _level + 0.1 * Math.Sin(time * 2.4), 0, 1);
         // Color textures update at 30 Hz; native surface opacity updates at 60 Hz.
         // Fading does not need to regenerate and copy every pixel each frame.
-        bool refreshPixels = _lastPaletteTimestamp == 0
-            || Stopwatch.GetElapsedTime(_lastPaletteTimestamp, now).TotalMilliseconds >= 33;
         if (refreshPixels) _lastPaletteTimestamp = now;
         foreach (EdgeSurface edge in _edges)
         {
@@ -213,8 +218,11 @@ internal sealed class ScreenGlowOverlay : IDisposable
         private nint _bits;
         private readonly NativePoint _position;
         private readonly NativeSize _size;
-        private readonly int[] _pixels;
-        private readonly byte[] _alpha;
+        private int[] _pixels;
+        private ScreenGlowPixels.Bounds _contentBounds;
+        private byte? _submittedAlpha;
+        private bool _pixelsDirty = true;
+        private byte[] _alpha;
         private readonly ushort[] _colorIndices;
         private readonly float[] _horizontalDistances;
         private readonly float[] _verticalDistances;
@@ -224,6 +232,7 @@ internal sealed class ScreenGlowOverlay : IDisposable
         {
             _position = new() { X = bounds.Left + x, Y = bounds.Top + y };
             _size = new() { Width = width, Height = height };
+            _contentBounds = new(0, 0, width, height);
             _pixels = new int[width * height];
             _alpha = new byte[_pixels.Length];
             _colorIndices = new ushort[_pixels.Length];
@@ -277,15 +286,47 @@ internal sealed class ScreenGlowOverlay : IDisposable
         public void SetWidth(double width)
         {
             if (_width == width) return;
-            _width = width;
-            for (int i = 0; i < _alpha.Length; i++)
+            byte[] alpha = new byte[_alpha.Length];
+            for (int i = 0; i < alpha.Length; i++)
             {
                 double horizontal = SoftFalloff(_horizontalDistances[i], width);
                 double vertical = SoftFalloff(_verticalDistances[i], width);
                 // Blend neighboring edges continuously instead of making a
                 // sharp diagonal join using the nearest edge's distance.
-                _alpha[i] = (byte)(255 * (1 - (1 - horizontal) * (1 - vertical)));
+                alpha[i] = (byte)(255 * (1 - (1 - horizontal) * (1 - vertical)));
             }
+            ScreenGlowPixels.Bounds bounds = ScreenGlowPixels.FindBounds(alpha, _size.Width, _size.Height);
+            if (bounds.Width != _contentBounds.Width || bounds.Height != _contentBounds.Height)
+            {
+                // Allocate before replacing the selected bitmap. No intermediate
+                // blank window is presented, and the HWND/z-order stay intact.
+                int[] pixels = new int[bounds.Width * bounds.Height];
+                BitmapInfo info = new()
+                {
+                    Size = 40, Width = bounds.Width, Height = -bounds.Height, Planes = 1, BitCount = 32,
+                };
+                nint bitmap = CreateDIBSection(_dc, ref info, 0, out nint bits, 0, 0);
+                if (bitmap == 0 || bits == 0)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (bitmap != 0) DeleteObject(bitmap);
+                    throw new Win32Exception(error);
+                }
+                nint previous = SelectObject(_dc, bitmap);
+                if (previous == 0 || previous == new nint(-1))
+                {
+                    DeleteObject(bitmap);
+                    throw new InvalidOperationException("Could not select the screen glow bitmap into its device context.");
+                }
+                DeleteObject(_bitmap);
+                _bitmap = bitmap;
+                _bits = bits;
+                _pixels = pixels;
+            }
+            _alpha = alpha;
+            _width = width;
+            _contentBounds = bounds;
+            _pixelsDirty = true;
         }
 
         private static double SoftFalloff(double distance, double width)
@@ -302,28 +343,26 @@ internal sealed class ScreenGlowOverlay : IDisposable
 
         public void Draw(int[] palette, double intensity, bool refreshPixels)
         {
-            if (refreshPixels)
+            if (refreshPixels || _pixelsDirty)
             {
-                for (int i = 0; i < _pixels.Length; i++)
-                {
-                    if (_alpha[i] == 0)
-                    {
-                        _pixels[i] = 0;
-                        continue;
-                    }
-                    int alpha = _alpha[i];
-                    int color = palette[_colorIndices[i]];
-                    int r = ((color >> 16) & 255) * alpha / 255;
-                    int g = ((color >> 8) & 255) * alpha / 255;
-                    int b = (color & 255) * alpha / 255;
-                    _pixels[i] = (alpha << 24) | (r << 16) | (g << 8) | b;
-                }
+                ScreenGlowPixels.Fill(_pixels, _alpha, _colorIndices, _size.Width, _contentBounds, palette);
                 Marshal.Copy(_pixels, 0, _bits, _pixels.Length);
+                _pixelsDirty = true;
             }
-            NativePoint position = _position, source = default;
-            NativeSize size = _size;
+            NativePoint position = new()
+            {
+                X = _position.X + _contentBounds.X, Y = _position.Y + _contentBounds.Y,
+            }, source = default;
+            NativeSize size = new() { Width = _contentBounds.Width, Height = _contentBounds.Height };
             BlendFunction blend = new() { SourceConstantAlpha = (byte)Math.Clamp(intensity * 255, 0, 255), AlphaFormat = 1 };
-            UpdateLayeredWindow(_window, 0, ref position, ref size, _dc, ref source, 0, ref blend, 2);
+            if (_pixelsDirty || _submittedAlpha != blend.SourceConstantAlpha)
+            {
+                if (UpdateLayeredWindow(_window, 0, ref position, ref size, _dc, ref source, 0, ref blend, 2))
+                {
+                    _submittedAlpha = blend.SourceConstantAlpha;
+                    _pixelsDirty = false;
+                }
+            }
             SetWindowPos(_window, new nint(-1), 0, 0, 0, 0, 0x0053);
         }
 

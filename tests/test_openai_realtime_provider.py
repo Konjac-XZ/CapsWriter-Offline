@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -71,7 +72,7 @@ def _resolved_model(
 def test_realtime_url_derives_from_openai_compatible_http_base() -> None:
     assert (
         openai_ws.build_realtime_url("https://api.openai.com", "gpt-live-transcribe")
-        == "wss://api.openai.com/v1/realtime?model=gpt-live-transcribe"
+        == "wss://api.openai.com/v1/realtime?intent=transcription"
     )
     assert openai_ws.build_realtime_url(
         "https://gateway.example/openai/v1", "gpt-live-transcribe"
@@ -87,9 +88,58 @@ def test_normal_gpt_transcribe_realtime_path_has_no_oaipro_adjustments() -> None
 
     with use_resolved_model(model):
         assert openai_ws.get_realtime_url() == (
-            "wss://api.openai.com/v1/realtime?model=gpt-transcribe"
+            "wss://api.openai.com/v1/realtime?intent=transcription"
         )
         assert openai_ws.get_delay() == "low"
+
+
+def test_official_transcription_url_removes_conversation_model() -> None:
+    assert (
+        openai_ws.build_realtime_url(
+            "https://api.openai.com/v1/realtime?model=wrong&tenant=one",
+            "gpt-live-transcribe",
+        )
+        == "wss://api.openai.com/v1/realtime?tenant=one&intent=transcription"
+    )
+
+
+def test_official_catalog_exposes_both_models_without_selecting_them(tmp_path) -> None:
+    config_dir = tmp_path / "providers"
+    config_dir.mkdir()
+    existing = {
+        "name": "Existing",
+        "type": "openai",
+        "models": {"existing": {"modes": {"file_upload": {}}}},
+    }
+    (config_dir / "existing.yaml").write_text(
+        yaml.safe_dump(existing), encoding="utf-8"
+    )
+    manager = ProviderManager(config_dir, state_path=tmp_path / "state.yaml")
+    selected = ModelRef("existing", "existing")
+    assert manager.set_active_model(selected)
+    state_before = manager.state_path.read_bytes()
+    template = Path(__file__).resolve().parents[1] / "docs" / "examples" / "openai.yaml"
+    (config_dir / "openai.yaml").write_bytes(template.read_bytes())
+    manager.load_providers()
+    models = {item["ref"].key: item for item in manager.list_models()}
+    assert models["openai/gpt-transcribe"]["input_modes"] == {InputMode.FILE_UPLOAD}
+    assert models["openai/gpt-live-transcribe"]["input_modes"] == {InputMode.LIVE_AUDIO}
+    official = manager.get_provider("openai")
+    assert official is not None
+    assert official.settings["base_url"] == "https://api.openai.com/v1"
+    assert official.settings["api_key"] == "${OPENAI_API_KEY}"
+    for model_id, name in (
+        ("gpt-transcribe", "GPT Transcribe"),
+        ("gpt-live-transcribe", "GPT Live Transcribe"),
+    ):
+        item = models[f"openai/{model_id}"]
+        assert item["name"] == name
+        assert item["provider_name"] == "OpenAI"
+        assert manager.resolve_model(item["ref"]).upstream_model == model_id
+    assert manager.get_active_model_ref() == selected
+    assert manager.state_path.read_bytes() == state_before
+    reloaded = ProviderManager(config_dir, state_path=manager.state_path)
+    assert reloaded.get_active_model_ref() == selected
 
 
 def test_gpt_transcribe_file_request_uses_current_context_fields(
@@ -321,7 +371,7 @@ def test_gpt_live_transcribe_uses_realtime_transcription_session(
     result = asyncio.run(run_session())
 
     assert connect_call["url"] == (
-        "wss://api.openai.com/v1/realtime?model=gpt-live-transcribe"
+        "wss://api.openai.com/v1/realtime?intent=transcription"
     )
     assert connect_call["extra_headers"] == {"Authorization": "Bearer test-key"}
     assert fake_websocket.sent[0] == {

@@ -212,7 +212,6 @@
                             <RowDefinition Height="16" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日输入" />
                         <TextBlock x:Name="DailyInputText" Grid.Column="1" Text="0 字" />
@@ -230,10 +229,8 @@
                         <TextBlock x:Name="PeakLevelText" Grid.Row="7" Grid.Column="1" Text="N/A" />
                         <TextBlock Grid.Row="9" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="转录 TTFT" />
                         <TextBlock x:Name="TranscriptionTtftText" Grid.Row="9" Grid.Column="1" Text="N/A" />
-                        <TextBlock Grid.Row="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="润色耗时" />
-                        <TextBlock x:Name="PolishElapsedText" Grid.Row="10" Grid.Column="1" Text="N/A" />
-                        <TextBlock Grid.Row="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="润色 TTFT" />
-                        <TextBlock x:Name="PolishTtftText" Grid.Row="11" Grid.Column="1" Text="N/A" />
+                        <TextBlock Grid.Row="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="润色 TTFT" />
+                        <TextBlock x:Name="PolishTtftText" Grid.Row="10" Grid.Column="1" Text="N/A" />
                     </Grid>
                 </StackPanel>
             </Border>

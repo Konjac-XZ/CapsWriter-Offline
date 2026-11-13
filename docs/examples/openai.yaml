@@ -1,0 +1,38 @@
+schema_version: 2
+name: OpenAI
+type: openai
+description: Official OpenAI file and live transcription models
+enabled: false
+hidden: false
+settings:
+  api_key: ${OPENAI_API_KEY}
+  base_url: https://api.openai.com/v1
+  dump_request_json: false
+  http2: true
+  openai_omit_response_format: true
+  realtime_chunk_ms: 100
+  realtime_emit_deltas: true
+  realtime_timeout_seconds: 30
+  reuse_http_client: true
+  sample_rate: 44100
+  stream: true
+models:
+  gpt-transcribe:
+    name: GPT Transcribe
+    upstream_model: gpt-transcribe
+    incremental_output: true
+    default_mode: file_upload
+    settings:
+      languages: [zh-cn, en]
+    modes:
+      file_upload: {}
+  gpt-live-transcribe:
+    name: GPT Live Transcribe
+    upstream_model: gpt-live-transcribe
+    incremental_output: true
+    default_mode: live_audio
+    settings:
+      delay: low
+      languages: [zh-cn, en]
+    modes:
+      live_audio: {}

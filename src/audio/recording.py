@@ -22,6 +22,7 @@ def begin_recording(time_start: float) -> None:
         if Cosmic.loop is None:
             return
         _recording_id = uuid.uuid4().hex
+        Cosmic.recording_owner = _recording_id
         Cosmic.loop.call_soon_threadsafe(
             Cosmic.queue_in.put_nowait,
             {

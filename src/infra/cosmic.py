@@ -18,6 +18,7 @@ class Cosmic:
     transcribe_subtitles = False
     builtin_microphone_warning_shown = False
     first_audio_seen = False
+    recording_owner: str | None = None
     vision_context: dict[str, Any] = {}
     vision_context_task: Task[None] | None = None
     vision_context_last_error: str | None = None

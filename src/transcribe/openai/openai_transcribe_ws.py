@@ -106,7 +106,12 @@ def build_realtime_url(base_url: str, model: str) -> str:
         realtime_path = f"{path}/v1/realtime"
 
     query = dict(parse_qsl(parts.query, keep_blank_values=True))
-    query.setdefault("model", model)
+    if parts.hostname == "api.openai.com":
+        # Official transcription sessions must not use the conversation route.
+        query.pop("model", None)
+        query["intent"] = "transcription"
+    else:
+        query.setdefault("model", model)
     return urlunsplit(
         (
             _websocket_scheme(parts.scheme or "https"),
