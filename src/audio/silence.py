@@ -5,6 +5,8 @@ See docs/licenses/silero-vad.txt for the upstream MIT license.
 """
 
 import math
+import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Sequence
@@ -43,6 +45,11 @@ class PreparedAudio:
     submitted_duration_seconds: float
     processing_ms: float
     error: str | None = None
+    trimmed_duration_seconds: float = 0.0
+    long_pause_ms: int = LONG_PAUSE_MS
+    speech_pad_ms: int = SPEECH_PAD_MS
+    boundary_silence_ms: int = BOUNDARY_SILENCE_MS
+    auto_speed: float = 1.0
 
     @property
     def changed(self) -> bool:
@@ -59,8 +66,11 @@ class PreparedAudio:
             "preprocessing_ms": round(self.processing_ms, 1),
             "speech_threshold": SPEECH_THRESHOLD,
             "exit_threshold": EXIT_THRESHOLD,
-            "long_pause_ms": LONG_PAUSE_MS,
-            "speech_pad_ms": SPEECH_PAD_MS,
+            "long_pause_ms": self.long_pause_ms,
+            "speech_pad_ms": self.speech_pad_ms,
+            "boundary_silence_ms": self.boundary_silence_ms,
+            "auto_speed": self.auto_speed,
+            "trimmed_duration_seconds": self.trimmed_duration_seconds,
             "error": self.error,
         }
 
@@ -118,13 +128,15 @@ def speech_probabilities(audio_16k: np.ndarray) -> list[float]:
 
 
 def speech_ranges(
-    probabilities: Sequence[float], sample_count: int
+    probabilities: Sequence[float],
+    sample_count: int,
+    boundary_silence_ms: int = BOUNDARY_SILENCE_MS,
 ) -> list[tuple[int, int]]:
     """Upstream hysteresis without a minimum speech length or forced splits."""
     ranges: list[tuple[int, int]] = []
     start: int | None = None
     pending_end: int | None = None
-    min_silence = VAD_SAMPLE_RATE * BOUNDARY_SILENCE_MS // 1000
+    min_silence = VAD_SAMPLE_RATE * boundary_silence_ms // 1000
     for index, probability in enumerate(probabilities):
         position = index * FRAME_SAMPLES
         if position >= sample_count:
@@ -148,7 +160,11 @@ def speech_ranges(
 
 
 def retained_ranges(
-    speech: Sequence[tuple[int, int]], sample_count: int, sample_rate: int
+    speech: Sequence[tuple[int, int]],
+    sample_count: int,
+    sample_rate: int,
+    long_pause_ms: int = LONG_PAUSE_MS,
+    speech_pad_ms: int = SPEECH_PAD_MS,
 ) -> tuple[tuple[int, int], ...]:
     """Keep all short gaps and 150 ms on each side of a removed long gap."""
     if not speech:
@@ -164,12 +180,12 @@ def retained_ranges(
             merged.append((start, end))
     if not merged:
         return ((0, sample_count),) if sample_count else ()
-    minimum = math.ceil(sample_rate * LONG_PAUSE_MS / 1000)
-    pad = math.ceil(sample_rate * SPEECH_PAD_MS / 1000)
+    minimum = math.ceil(sample_rate * long_pause_ms / 1000)
+    pad = math.ceil(sample_rate * speech_pad_ms / 1000)
     cursor = merged[0][0] - pad if merged[0][0] >= minimum else 0
     kept: list[tuple[int, int]] = []
     for (_, previous_end), (next_start, _) in zip(merged, merged[1:]):
-        if next_start - previous_end >= minimum:
+        if next_start - previous_end >= minimum and next_start - previous_end > 2 * pad:
             kept.append((cursor, previous_end + pad))
             cursor = next_start - pad
     end = merged[-1][1]
@@ -178,7 +194,14 @@ def retained_ranges(
 
 
 def prepare_audio(
-    audio: np.ndarray, sample_rate: int, *, trim_enabled: bool
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    trim_enabled: bool,
+    long_pause_ms: int = LONG_PAUSE_MS,
+    speech_pad_ms: int = SPEECH_PAD_MS,
+    boundary_silence_ms: int = BOUNDARY_SILENCE_MS,
+    auto_speed: float = 1.0,
 ) -> PreparedAudio:
     """No downloads, no mutation, and fail open if local detection cannot run."""
     started = time.perf_counter()
@@ -193,7 +216,7 @@ def prepare_audio(
     try:
         analysis = resample_audio(mono_float32(audio), sample_rate, VAD_SAMPLE_RATE)
         probabilities = speech_probabilities(analysis) if len(analysis) else []
-        detected = speech_ranges(probabilities, len(analysis))
+        detected = speech_ranges(probabilities, len(analysis), boundary_silence_ms)
         status = DetectionStatus.SPEECH if detected else DetectionStatus.NO_SPEECH
         if detected and trim_enabled:
             mapped = [
@@ -203,12 +226,20 @@ def prepare_audio(
                 )
                 for start, end in detected
             ]
-            kept = retained_ranges(mapped, count, sample_rate)
+            kept = retained_ranges(
+                mapped, count, sample_rate, long_pause_ms, speech_pad_ms
+            )
             if kept != ((0, count),):
                 output = np.concatenate([audio[start:end] for start, end in kept])
     except Exception as exc:
         status = DetectionStatus.UNAVAILABLE
         error = f"{type(exc).__name__}: {exc}"
+    trimmed_duration = len(output) / sample_rate
+    if auto_speed > 1.0 and len(output):
+        try:
+            output = accelerate_audio(output, sample_rate, auto_speed)
+        except Exception as exc:
+            error = f"{error + '; ' if error else ''}Acceleration failed: {type(exc).__name__}: {exc}"
     return PreparedAudio(
         status,
         output,
@@ -218,4 +249,49 @@ def prepare_audio(
         len(output) / sample_rate,
         (time.perf_counter() - started) * 1000,
         error,
+        trimmed_duration,
+        long_pause_ms,
+        speech_pad_ms,
+        boundary_silence_ms,
+        auto_speed,
     )
+
+
+def accelerate_audio(audio: np.ndarray, sample_rate: int, speed: float) -> np.ndarray:
+    """Shorten the upload copy with FFmpeg's pitch-preserving tempo filter."""
+    executable = shutil.which("ffmpeg")
+    if executable is None:
+        raise RuntimeError("FFmpeg is required for automatic acceleration")
+    channels = audio.shape[1] if audio.ndim == 2 else 1
+    result = subprocess.run(
+        [
+            executable,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(channels),
+            "-i",
+            "pipe:0",
+            "-af",
+            f"atempo={speed:.2f}",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ],
+        input=np.asarray(audio, dtype="<f4").tobytes(),
+        capture_output=True,
+        timeout=120,
+        check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    output = np.frombuffer(result.stdout, dtype="<f4").copy()
+    if channels > 1:
+        output = output.reshape(-1, channels)
+    if not len(output) or len(output) >= len(audio) or not np.isfinite(output).all():
+        raise ValueError("Invalid accelerated audio output")
+    return output

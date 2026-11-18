@@ -465,6 +465,18 @@ public sealed class TsfLoadedDllState
 
 public sealed class ConfigurationState
 {
+    [JsonPropertyName("long_pause_ms")]
+    public int LongPauseMs { get; init; } = 1000;
+
+    [JsonPropertyName("speech_pad_ms")]
+    public int SpeechPadMs { get; init; } = 150;
+
+    [JsonPropertyName("boundary_silence_ms")]
+    public int BoundarySilenceMs { get; init; } = 100;
+
+    [JsonPropertyName("auto_speed")]
+    public double AutoSpeed { get; init; } = 1.0;
+
     [JsonPropertyName("trim_long_pauses")]
     public bool TrimLongPauses { get; init; } = true;
 
@@ -537,17 +549,6 @@ public sealed class LogEntry
     // the UI thread when the item enters the ListView.
     public Brush Foreground => BrushForEvent(Level, Event);
     public string DisplayTime => Timestamp.ToString("HH:mm:ss");
-
-    public static LogEntry Local(
-        string level,
-        string eventName,
-        string text,
-        string? eventId = null) => new(
-            DateTimeOffset.Now,
-            level,
-            eventName,
-            eventId ?? Guid.NewGuid().ToString(),
-            text);
 
     private static string NormalizeLevel(string? value)
     {

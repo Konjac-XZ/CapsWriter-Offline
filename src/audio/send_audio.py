@@ -33,7 +33,7 @@ from src.audio.retry_cache import (
 )
 from src.audio.write_file import write_file
 from src.audio.silence import DetectionStatus, PreparedAudio, prepare_audio
-from src.audio.recording_decode import decode_recording
+from src.audio.recording_decode import decode_recording, payload_duration_seconds
 from src.audio.recording import capture_lock
 from src.infra.config import config as Config
 from src.infra.gui_output import gui_event
@@ -71,6 +71,10 @@ EncodedAudio = tuple[bytes, str, float, int, int]
 @dataclass
 class RecordingOptions:
     trim_long_pauses: bool
+    long_pause_ms: int = 1000
+    speech_pad_ms: int = 150
+    boundary_silence_ms: int = 100
+    auto_speed: float = 1.0
 
 
 def _request_abandoned(task_id: str) -> bool:
@@ -264,9 +268,18 @@ async def _prepare_file_upload(
     *,
     trim_enabled: bool,
     task_id: str,
+    options: RecordingOptions | None = None,
 ) -> tuple[EncodedAudio, PreparedAudio]:
+    options = options or RecordingOptions(trim_enabled)
     analysis = await asyncio.to_thread(
-        prepare_audio, audio, 48000, trim_enabled=trim_enabled
+        prepare_audio,
+        audio,
+        48000,
+        trim_enabled=trim_enabled,
+        long_pause_ms=options.long_pause_ms,
+        speech_pad_ms=options.speech_pad_ms,
+        boundary_silence_ms=options.boundary_silence_ms,
+        auto_speed=options.auto_speed,
     )
     logger.debug(
         "Upload audio preprocessing task_id=%s details=%s",
@@ -278,12 +291,19 @@ async def _prepare_file_upload(
             logger,
             "WARNING",
             "transcription.silence_detection_unavailable",
-            "本地语音检测不可用，上传完整录音",
+            "本地语音检测不可用，跳过静音裁剪",
             task_id=task_id,
             audio_preprocessing=analysis.diagnostics(),
         )
+    if analysis.error and "Acceleration failed:" in analysis.error:
+        logger.warning(
+            "音频倍速失败，保留裁剪结果 task_id=%s error=%s", task_id, analysis.error
+        )
     if not analysis.changed or _request_abandoned(task_id):
         return original, analysis
+    accelerated = (
+        analysis.submitted_duration_seconds < analysis.trimmed_duration_seconds
+    )
     try:
         processed, sample_rate = preprocess_audio(analysis.audio)
         buffer, mime, elapsed, rate, channels = await make_audio_payload(
@@ -292,6 +312,10 @@ async def _prepare_file_upload(
         payload = _payload_bytes(buffer)
         if not payload:
             raise ValueError("Shortened audio encoder returned an empty payload")
+        actual_duration = await asyncio.to_thread(
+            payload_duration_seconds, payload, mime
+        )
+        analysis = replace(analysis, submitted_duration_seconds=actual_duration)
     except Exception as exc:
         log_exception(
             logger,
@@ -309,22 +333,36 @@ async def _prepare_file_upload(
             error=f"Encoding failed: {type(exc).__name__}: {exc}",
         )
     original_seconds = analysis.original_duration_seconds
-    submitted_seconds = analysis.submitted_duration_seconds
+    submitted_seconds = analysis.trimmed_duration_seconds
     removed_seconds = original_seconds - submitted_seconds
     removed_percent = removed_seconds / original_seconds * 100
-    log_event(
-        logger,
-        "INFO",
-        "transcription.silence_trimmed",
-        f"静音裁剪：{original_seconds:.2f} 秒 → {submitted_seconds:.2f} 秒，"
-        f"减少 {removed_seconds:.2f} 秒（{removed_percent:.1f}%）",
-        task_id=task_id,
-        original_duration_seconds=round(original_seconds, 3),
-        submitted_duration_seconds=round(submitted_seconds, 3),
-        removed_duration_seconds=round(removed_seconds, 3),
-        removed_percent=round(removed_percent, 1),
-        preprocessing_ms=round(analysis.processing_ms, 1),
-    )
+    if removed_seconds > 0:
+        log_event(
+            logger,
+            "INFO",
+            "transcription.silence_trimmed",
+            f"静音裁剪：{original_seconds:.2f} 秒 → {submitted_seconds:.2f} 秒，"
+            f"减少 {removed_seconds:.2f} 秒（{removed_percent:.1f}%）",
+            task_id=task_id,
+            original_duration_seconds=round(original_seconds, 3),
+            submitted_duration_seconds=round(submitted_seconds, 3),
+            removed_duration_seconds=round(removed_seconds, 3),
+            removed_percent=round(removed_percent, 1),
+            preprocessing_ms=round(analysis.processing_ms, 1),
+        )
+    if accelerated:
+        log_event(
+            logger,
+            "INFO",
+            "transcription.audio_accelerated",
+            f"音频倍速：{analysis.trimmed_duration_seconds:.2f} 秒 → "
+            f"{analysis.submitted_duration_seconds:.2f} 秒，减少 "
+            f"{analysis.trimmed_duration_seconds - analysis.submitted_duration_seconds:.2f} 秒",
+            task_id=task_id,
+            auto_speed=analysis.auto_speed,
+            original_duration_seconds=round(analysis.trimmed_duration_seconds, 3),
+            submitted_duration_seconds=round(analysis.submitted_duration_seconds, 3),
+        )
     return (payload, mime, elapsed, rate, channels), analysis
 
 
@@ -762,6 +800,16 @@ async def _gather_audio_once(
                     options.trim_long_pauses = bool(
                         task.get("trim_long_pauses", Config.trim_long_pauses)
                     )
+                    options.long_pause_ms = task.get(
+                        "long_pause_ms", Config.long_pause_ms
+                    )
+                    options.speech_pad_ms = task.get(
+                        "speech_pad_ms", Config.speech_pad_ms
+                    )
+                    options.boundary_silence_ms = task.get(
+                        "boundary_silence_ms", Config.boundary_silence_ms
+                    )
+                    options.auto_speed = task.get("auto_speed", Config.auto_speed)
                 started = True
                 resolved_model, streaming_session = await _open_recording_session(
                     task_id, time_start, machine
@@ -967,6 +1015,7 @@ async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
                 original_payload,
                 trim_enabled=options.trim_long_pauses,
                 task_id=task_id,
+                options=options,
             )
             (
                 payload_bytes,
@@ -1124,7 +1173,18 @@ async def retry_latest_audio() -> None:
 
     try:
         Cosmic.transcribe_busy = True
-        trim_enabled = Config.trim_long_pauses
+        from src.infra.config import ClientConfig, postprocessing_snapshot
+
+        settings = ClientConfig.model_validate(postprocessing_snapshot())
+        retry_options = RecordingOptions(
+            settings.trim_long_pauses,
+            settings.long_pause_ms,
+            settings.speech_pad_ms,
+            settings.boundary_silence_ms,
+            settings.auto_speed,
+        )
+        trim_enabled = retry_options.trim_long_pauses
+        process_enabled = trim_enabled or retry_options.auto_speed > 1.0
         payload_bytes = await asyncio.to_thread(latest_path.read_bytes)
         if not payload_bytes:
             logger.warning("最近录音缓存为空，无法重试")
@@ -1140,7 +1200,7 @@ async def retry_latest_audio() -> None:
         duration = 0.0
         encode_ms = 0.0
         payload_sr = payload_ch = None
-        if not trim_enabled:
+        if not process_enabled:
             try:
                 audio = await asyncio.to_thread(decode_recording, latest_path)
                 duration = len(audio) / 48000
@@ -1153,15 +1213,16 @@ async def retry_latest_audio() -> None:
                     exc,
                     task_id=task_id,
                 )
-        if trim_enabled:
+        if process_enabled:
             try:
                 audio = await asyncio.to_thread(decode_recording, latest_path)
                 with use_resolved_model(resolved_model):
                     prepared, analysis = await _prepare_file_upload(
                         audio,
                         (payload_bytes, payload_mime, 0.0, 48000, 1),
-                        trim_enabled=True,
+                        trim_enabled=trim_enabled,
                         task_id=task_id,
+                        options=retry_options,
                     )
                 payload_bytes, payload_mime, encode_ms, payload_sr, payload_ch = (
                     prepared

@@ -134,6 +134,12 @@ public sealed partial class HomePage : Page
 
     private void AddLogEntry(LogEntry entry)
     {
+        // Recheck on the UI thread in case the threshold changed while this
+        // entry was waiting in DispatcherQueue.
+        if (!_client.IsGuiLogEnabled(entry.Level))
+        {
+            return;
+        }
         if (LogEntries.Count >= 500)
         {
             LogEntries.RemoveAt(0);
@@ -739,10 +745,10 @@ public sealed partial class HomePage : Page
         try
         {
             await _client.RetryLatestAsync();
-            AddLogEntry(LogEntry.Local(
+            _client.ReportLocalLog(
+                "已开始重试最近一次录音",
                 "INFO",
-                "transcription.retry_submitted",
-                "已开始重试最近一次录音"));
+                "transcription.retry_submitted");
         }
         catch (Exception exception)
         {

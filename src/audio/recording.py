@@ -4,7 +4,7 @@ import threading
 import uuid
 
 from src.infra.cosmic import Cosmic
-from src.infra.config import config as Config
+from src.infra.config import postprocessing_snapshot
 
 
 capture_lock = threading.RLock()
@@ -29,7 +29,7 @@ def begin_recording(time_start: float) -> None:
                 "type": "begin",
                 "time": time_start,
                 "recording_id": _recording_id,
-                "trim_long_pauses": Config.trim_long_pauses,
+                **postprocessing_snapshot(),
             },
         )
         Cosmic.first_audio_seen = False

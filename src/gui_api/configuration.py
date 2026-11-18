@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import time
 
-from src.infra.runtime_logging import trace
-from src.infra.config import config as Config, save_trim_long_pauses
+from src.infra.runtime_logging import log_event, trace
+from src.infra.config import postprocessing_snapshot, save_trim_long_pauses
 from src.polish.context_settings import (
     get_active_textbox_state_enabled,
     get_history_context_enabled,
@@ -35,7 +36,35 @@ from .lexicon import get_lexicon_editor_text
 _LOGGER = logging.getLogger("capswriter.gui_api.configuration")
 
 
-def get_configuration_snapshot() -> dict[str, object]:
+def get_configuration_snapshot(*, request_id: str | None = None) -> dict[str, object]:
+    started = time.perf_counter()
+    log_event(
+        _LOGGER,
+        logging.DEBUG,
+        "configuration.snapshot_started",
+        "开始读取配置快照",
+        forward_to_gui=False,
+        request_id=request_id,
+    )
+    succeeded = False
+    try:
+        snapshot = _read_configuration_snapshot()
+        succeeded = True
+        return snapshot
+    finally:
+        log_event(
+            _LOGGER,
+            logging.DEBUG,
+            "configuration.snapshot_finished",
+            "配置快照读取结束",
+            forward_to_gui=False,
+            request_id=request_id,
+            elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
+            succeeded=succeeded,
+        )
+
+
+def _read_configuration_snapshot() -> dict[str, object]:
     active = provider_manager.get_active_model()
     provider_id = active.ref.provider_id if active is not None else None
     return {
@@ -46,7 +75,7 @@ def get_configuration_snapshot() -> dict[str, object]:
         "translation_prompt": get_translation_prompt_text(),
         "llm_model": get_polish_model_name(),
         "llm_enabled": is_llm_polish_enabled(),
-        "trim_long_pauses": Config.trim_long_pauses,
+        **postprocessing_snapshot(),
         "history_context_enabled": get_history_context_enabled(default=False),
         "textbox_context_enabled": get_textbox_context_enabled(default=False),
         "active_textbox_state_enabled": get_active_textbox_state_enabled(default=False),

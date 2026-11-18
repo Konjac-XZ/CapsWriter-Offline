@@ -6,6 +6,8 @@ import logging
 import os
 import sys
 import threading
+import time
+from datetime import datetime, timezone
 from typing import Any, cast
 
 from src.infra.cosmic import Cosmic
@@ -22,6 +24,7 @@ from src.infra.runtime_logging import (
     get_runtime_file_log_level,
     get_runtime_gui_log_level,
     get_runtime_log_level,
+    log_event,
     set_runtime_file_log_level,
     set_runtime_gui_log_level,
     set_runtime_log_level,
@@ -217,7 +220,18 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         await asyncio.to_thread(write_session_constraint, text)
         return {"session_constraint": await asyncio.to_thread(read_session_constraint)}
     if command == "get_configuration":
-        return await asyncio.to_thread(get_configuration_snapshot)
+        return await asyncio.to_thread(
+            get_configuration_snapshot, request_id=payload.get("request_id")
+        )
+    if command == "set_recording_postprocessing":
+        from src.infra.config import save_postprocessing
+
+        settings = {
+            key: value
+            for key, value in payload.items()
+            if key not in {"protocol_version", "request_id", "command"}
+        }
+        return await asyncio.to_thread(save_postprocessing, settings)
     if command == "set_trim_long_pauses":
         from src.gui_api.configuration import update_trim_long_pauses
 
@@ -466,12 +480,19 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
         return
     gui_event("protocol_hello", protocol_version=GUI_PROTOCOL_VERSION)
     loop = asyncio.get_running_loop()
-    lines: asyncio.Queue[str | None] = asyncio.Queue()
+    lines: asyncio.Queue[tuple[str, float, str] | None] = asyncio.Queue()
 
     def read_stdin() -> None:
         try:
             for line in sys.stdin:
-                loop.call_soon_threadsafe(lines.put_nowait, line)
+                # Capture receipt before scheduling on the event loop, without
+                # writing logs from the stdin reader or contending for stdout.
+                received = (
+                    line,
+                    time.perf_counter(),
+                    datetime.now(timezone.utc).isoformat(),
+                )
+                loop.call_soon_threadsafe(lines.put_nowait, received)
         finally:
             loop.call_soon_threadsafe(lines.put_nowait, None)
 
@@ -481,15 +502,18 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
         daemon=True,
     ).start()
     while True:
-        line = await lines.get()
-        if line is None:
+        received = await lines.get()
+        if received is None:
             raise RuntimeError("WinUI owner channel closed without graceful shutdown")
+        line, received_at, received_utc = received
         # Protocol v2 is UTF-8 without BOM. Tolerate a BOM on the first
         # redirected stdin line so one malformed client write cannot hang.
         line = line.lstrip("\ufeff").strip()
         if not line.startswith(COMMAND_MARKER):
             continue
         request_id: object = None
+        command = ""
+        dispatch_started: float | None = None
         try:
             payload = json.loads(line[len(COMMAND_MARKER) :])
             if not isinstance(payload, dict):
@@ -500,7 +524,34 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
                     f"unsupported GUI protocol version: {payload.get('protocol_version')}"
                 )
             command = str(payload.get("command", ""))
+            dispatch_started = time.perf_counter()
+            log_event(
+                _LOGGER,
+                logging.DEBUG if command == "get_configuration" else "TRACE",
+                "gui.command_started",
+                "开始处理 GUI 命令",
+                forward_to_gui=False,
+                request_id=request_id,
+                command=command,
+                stdin_received_at=received_utc,
+                queue_wait_ms=round((dispatch_started - received_at) * 1000, 3),
+                queued_commands=lines.qsize(),
+            )
             result = await _dispatch_command(command, payload)
+            dispatch_finished = time.perf_counter()
+            dispatch_ms = (dispatch_finished - dispatch_started) * 1000
+            log_event(
+                _LOGGER,
+                logging.DEBUG
+                if command == "get_configuration" or dispatch_ms >= 1000
+                else "TRACE",
+                "gui.command_finished",
+                "GUI 命令处理完成",
+                forward_to_gui=False,
+                request_id=request_id,
+                command=command,
+                dispatch_ms=round(dispatch_ms, 3),
+            )
             gui_event(
                 "command_result",
                 protocol_version=GUI_PROTOCOL_VERSION,
@@ -509,12 +560,36 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
                 ok=True,
                 result=result,
             )
+            log_event(
+                _LOGGER,
+                logging.DEBUG if command == "get_configuration" else "TRACE",
+                "gui.command_response_emitted",
+                "GUI 命令结果写入结束",
+                forward_to_gui=False,
+                request_id=request_id,
+                command=command,
+                response_write_ms=round(
+                    (time.perf_counter() - dispatch_finished) * 1000, 3
+                ),
+                total_ms=round((time.perf_counter() - received_at) * 1000, 3),
+            )
             if command == "shutdown":
                 if shutdown_event is None:
                     return
                 shutdown_event.set()
                 await asyncio.Future()
         except Exception as exc:  # noqa: BLE001 - report command failures to the GUI
+            log_event(
+                _LOGGER,
+                logging.DEBUG if command == "get_configuration" else "TRACE",
+                "gui.command_failed",
+                "GUI 命令处理失败",
+                forward_to_gui=False,
+                request_id=request_id,
+                command=command,
+                total_ms=round((time.perf_counter() - received_at) * 1000, 3),
+                error_type=type(exc).__name__,
+            )
             gui_event(
                 "command_result",
                 protocol_version=GUI_PROTOCOL_VERSION,

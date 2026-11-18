@@ -42,6 +42,10 @@ class ClientConfig(BaseModel):
     toggle_textbox_context_shortcut: str = ""
     threshold: float = 0.0
     trim_long_pauses: bool = True
+    long_pause_ms: int = Field(default=1000, ge=500, le=10000)
+    speech_pad_ms: int = Field(default=150, ge=0, le=250)
+    boundary_silence_ms: int = Field(default=100, ge=32, le=500)
+    auto_speed: float = Field(default=1.0, ge=1.0, le=1.5, multiple_of=0.05)
     paste: bool = False
     restore_clipboard_after_paste: bool = False
     tsf_speech_tip_enabled: bool = False
@@ -81,10 +85,28 @@ _LOGGER = logging.getLogger("capswriter.config")
 _write_lock = threading.Lock()
 
 
+POSTPROCESSING_KEYS = (
+    "trim_long_pauses",
+    "long_pause_ms",
+    "speech_pad_ms",
+    "boundary_silence_ms",
+    "auto_speed",
+)
+
+
+def postprocessing_snapshot() -> dict[str, object]:
+    with _write_lock:
+        return {key: getattr(config, key) for key in POSTPROCESSING_KEYS}
+
+
 def save_trim_long_pauses(enabled: bool) -> bool:
+    return bool(save_postprocessing({"trim_long_pauses": enabled})["trim_long_pauses"])
+
+
+def save_postprocessing(values: dict[str, object]) -> dict[str, object]:
     """Atomically update one TOML key before changing the effective configuration."""
-    if type(enabled) is not bool:
-        raise ValueError("enabled must be a boolean")
+    if not values or values.keys() - set(POSTPROCESSING_KEYS):
+        raise ValueError("Unsupported recording postprocessing setting")
     with _write_lock:
         with config_toml_path.open(encoding="utf-8", newline="") as file:
             original = file.read()
@@ -92,7 +114,9 @@ def save_trim_long_pauses(enabled: bool) -> bool:
         client = document.get("client")
         if not isinstance(client, Table):
             raise ValueError("config.toml must contain a [client] table")
-        client["trim_long_pauses"] = enabled
+        validated = _parse_client_config({**dict(client), **values})
+        for key in values:
+            client[key] = getattr(validated, key)
         updated = tomlkit.dumps(document)
         parsed = _parse_client_config(tomllib.loads(updated)["client"])
         temporary: Path | None = None
@@ -119,8 +143,9 @@ def save_trim_long_pauses(enabled: bool) -> bool:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-        config.trim_long_pauses = parsed.trim_long_pauses
-        return config.trim_long_pauses
+        for key in POSTPROCESSING_KEYS:
+            setattr(config, key, getattr(parsed, key))
+        return {key: getattr(config, key) for key in POSTPROCESSING_KEYS}
 
 
 def print_config():

@@ -11,7 +11,12 @@ threshold = 0.3
 # 录音时长低于此阈值时取消任务
 
 trim_long_pauses = true
-# 文件上传前将至少 1 秒的停顿缩短为 300 毫秒；完整录音仍保留，关闭此项仍检测无语音误触
+# 上传副本的静音裁剪开关；完整录音仍保留，关闭此项仍检测无语音误触
+long_pause_ms = 1000
+speech_pad_ms = 150
+boundary_silence_ms = 100
+auto_speed = 1.0
+# 裁剪后的上传副本倍速（1.0–1.5，步进 0.05）；1.0 不加速，依赖 FFmpeg 并保持音高
 
 paste = true
 # 是否以写入剪切板然后模拟 Ctrl-V 粘贴的方式输出结果

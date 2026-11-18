@@ -23,6 +23,9 @@ public sealed partial class SettingsPage : Page
     private bool _trimRequestInFlight;
     private bool _trimLongPauses = true;
     private bool _trimSettingLoaded;
+    private ConfigurationState _postprocessing = new();
+    private PostprocessingValues? _pendingPostprocessing;
+    private sealed record PostprocessingValues(bool Trim, int Pause, int Pad, int Boundary, double Speed);
 
     public SettingsPage()
     {
@@ -158,7 +161,7 @@ public sealed partial class SettingsPage : Page
             {
                 GuiLogLevelComboBox.IsEnabled = false;
                 FileLogLevelComboBox.IsEnabled = false;
-                TrimLongPausesToggle.IsEnabled = false;
+                PostprocessingControls.IsEnabled = false;
             }
         });
 
@@ -184,8 +187,13 @@ public sealed partial class SettingsPage : Page
     {
         _synchronizingTrim = true;
         TrimLongPausesToggle.IsOn = _trimLongPauses;
+        LongPauseBox.Value = _postprocessing.LongPauseMs;
+        SpeechPadBox.Value = _postprocessing.SpeechPadMs;
+        BoundarySilenceBox.Value = _postprocessing.BoundarySilenceMs;
+        AutoSpeedSlider.Value = _postprocessing.AutoSpeed;
+        UpdatePostprocessingLabels();
         _synchronizingTrim = false;
-        TrimLongPausesToggle.IsEnabled = _trimSettingLoaded && !_trimRequestInFlight && _client.IsRunning;
+        PostprocessingControls.IsEnabled = _trimSettingLoaded && !_trimRequestInFlight && _client.IsRunning;
     }
 
     private async Task RefreshTrimLongPausesAsync(bool showError)
@@ -193,15 +201,16 @@ public sealed partial class SettingsPage : Page
         if (_trimRequestInFlight) return;
         if (!_client.IsRunning)
         {
-            TrimLongPausesToggle.IsEnabled = false;
+            PostprocessingControls.IsEnabled = false;
             return;
         }
         _trimRequestInFlight = true;
-        TrimLongPausesToggle.IsEnabled = false;
+        PostprocessingControls.IsEnabled = false;
         try
         {
             ConfigurationState configuration = await _client.GetConfigurationAsync();
             _trimLongPauses = configuration.TrimLongPauses;
+            _postprocessing = configuration;
             _trimSettingLoaded = true;
         }
         catch (Exception exception)
@@ -219,17 +228,63 @@ public sealed partial class SettingsPage : Page
 
     private async void TrimLongPauses_Toggled(object sender, RoutedEventArgs e)
     {
-        if (_synchronizingTrim || _trimRequestInFlight) return;
+        if (_synchronizingTrim) return;
+        UpdatePostprocessingLabels();
+        await PersistPostprocessingAsync();
+    }
+
+    private async void Postprocessing_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (_synchronizingTrim) return;
+        UpdatePostprocessingLabels();
+        await PersistPostprocessingAsync();
+    }
+
+    private async void Postprocessing_NumberChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_synchronizingTrim || !double.IsFinite(args.NewValue)) return;
+        double rounded = Math.Clamp(Math.Round(args.NewValue, MidpointRounding.AwayFromZero), sender.Minimum, sender.Maximum);
+        if (sender.Value != rounded)
+        {
+            _synchronizingTrim = true;
+            sender.Value = rounded;
+            _synchronizingTrim = false;
+        }
+        await PersistPostprocessingAsync();
+    }
+
+    private void UpdatePostprocessingLabels()
+    {
+        AutoSpeedValue.Text = $"{AutoSpeedSlider.Value:0.##}×";
+        TrimParameterControls.IsEnabled = TrimLongPausesToggle.IsOn;
+    }
+
+    private async Task PersistPostprocessingAsync()
+    {
+        if (!_trimSettingLoaded || !_client.IsRunning) return;
+        _pendingPostprocessing = new(
+            TrimLongPausesToggle.IsOn, NumberValueOrConfirmed(LongPauseBox, _postprocessing.LongPauseMs),
+            NumberValueOrConfirmed(SpeechPadBox, _postprocessing.SpeechPadMs), NumberValueOrConfirmed(BoundarySilenceBox, _postprocessing.BoundarySilenceMs),
+            Math.Round(AutoSpeedSlider.Value, 2));
+        if (_trimRequestInFlight) return;
         _trimRequestInFlight = true;
-        TrimLongPausesToggle.IsEnabled = false;
         try
         {
-            _trimLongPauses = await _client.SetTrimLongPausesAsync(TrimLongPausesToggle.IsOn);
-        }
-        catch (Exception exception)
-        {
-            _client.ReportLocalException("settings.trim_save_failed", "保存缩短长停顿设置失败", exception);
-            ShowStatus("保存缩短长停顿设置失败", InfoBarSeverity.Error);
+            while (_pendingPostprocessing is { } requested)
+            {
+                _pendingPostprocessing = null;
+                try
+                {
+                    _postprocessing = await _client.SetRecordingPostprocessingAsync(
+                        requested.Trim, requested.Pause, requested.Pad, requested.Boundary, requested.Speed);
+                    _trimLongPauses = _postprocessing.TrimLongPauses;
+                }
+                catch (Exception exception)
+                {
+                    _client.ReportLocalException("settings.postprocessing_save_failed", "保存录音后处理设置失败", exception);
+                    ShowStatus("保存录音后处理设置失败", InfoBarSeverity.Error);
+                }
+            }
         }
         finally
         {
@@ -237,6 +292,9 @@ public sealed partial class SettingsPage : Page
             SynchronizeTrimLongPauses();
         }
     }
+
+    private static int NumberValueOrConfirmed(NumberBox box, int confirmed) =>
+        double.IsFinite(box.Value) ? (int)Math.Round(box.Value, MidpointRounding.AwayFromZero) : confirmed;
 
     private async Task RefreshLogLevelAsync(bool showError)
     {

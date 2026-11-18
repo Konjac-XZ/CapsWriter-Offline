@@ -52,6 +52,11 @@ def analysis(audio, status=DetectionStatus.SPEECH, shortened=False):
 
 @pytest.fixture
 def setup_recording(monkeypatch):
+    # Keep upload fixtures independent of settings changed in the running app.
+    monkeypatch.setattr(Config, "auto_speed", 1.0)
+    monkeypatch.setattr(Config, "long_pause_ms", 1000)
+    monkeypatch.setattr(Config, "speech_pad_ms", 150)
+    monkeypatch.setattr(Config, "boundary_silence_ms", 100)
     audio = np.zeros((48000 * 6, 1), dtype=np.float32)
     now = time.time()
     bound = model()
@@ -89,6 +94,7 @@ def setup_recording(monkeypatch):
     submit = AsyncMock(return_value=True)
     detector = Mock(return_value=analysis(audio))
     monkeypatch.setattr(send_audio, "make_audio_payload", encoder)
+    monkeypatch.setattr(send_audio, "payload_duration_seconds", lambda *_: 1.0)
     monkeypatch.setattr(send_audio, "write_recording_archive", archive)
     monkeypatch.setattr(send_audio, "_submit_payload", submit)
     monkeypatch.setattr(send_audio, "prepare_audio", detector)

@@ -163,10 +163,56 @@
             </Border>
 
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
-                <Grid>
-                    <TextBlock VerticalAlignment="Center" TextLineBounds="Tight" Style="{StaticResource SubtitleTextBlockStyle}" Text="缩短长停顿" />
-                    <ToggleSwitch x:Name="TrimLongPausesToggle" Width="44" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" IsEnabled="False" OnContent="" OffContent="" AutomationProperties.Name="缩短长停顿" Toggled="TrimLongPauses_Toggled" />
-                </Grid>
+                <StackPanel Spacing="12">
+                    <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="录音后处理" />
+                    <ContentControl x:Name="PostprocessingControls" IsEnabled="False" HorizontalContentAlignment="Stretch">
+                        <StackPanel Spacing="16">
+                            <Grid ColumnSpacing="24">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock VerticalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}" Text="缩短长停顿" />
+                                <ToggleSwitch x:Name="TrimLongPausesToggle" Grid.Column="1" MinWidth="44" VerticalAlignment="Center" OnContent="" OffContent="" AutomationProperties.Name="缩短长停顿" Toggled="TrimLongPauses_Toggled" />
+                            </Grid>
+                            <ContentControl x:Name="TrimParameterControls" HorizontalContentAlignment="Stretch">
+                                <Grid ColumnSpacing="24" RowSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="156" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <TextBlock VerticalAlignment="Center" Text="长停顿阈值" TextWrapping="Wrap" />
+                                    <NumberBox x:Name="LongPauseBox" Grid.Column="1" Minimum="500" Maximum="10000" SmallChange="100" LargeChange="500" Value="1000" SpinButtonPlacementMode="Compact" AutomationProperties.Name="长停顿阈值（毫秒）" ValueChanged="Postprocessing_NumberChanged" />
+                                    <TextBlock Grid.Row="1" VerticalAlignment="Center" Text="语音边缘保留" TextWrapping="Wrap" />
+                                    <NumberBox x:Name="SpeechPadBox" Grid.Row="1" Grid.Column="1" Minimum="0" Maximum="250" SmallChange="10" LargeChange="50" Value="150" SpinButtonPlacementMode="Compact" AutomationProperties.Name="语音边缘保留（毫秒）" ValueChanged="Postprocessing_NumberChanged" />
+                                    <TextBlock Grid.Row="2" VerticalAlignment="Center" Text="语音分段静音" TextWrapping="Wrap" />
+                                    <NumberBox x:Name="BoundarySilenceBox" Grid.Row="2" Grid.Column="1" Minimum="32" Maximum="500" SmallChange="10" LargeChange="50" Value="100" SpinButtonPlacementMode="Compact" AutomationProperties.Name="语音分段静音（毫秒）" ValueChanged="Postprocessing_NumberChanged" />
+                                </Grid>
+                            </ContentControl>
+                            <Border Height="1" Background="{ThemeResource CardStrokeColorDefaultBrush}" />
+                            <Grid ColumnSpacing="24">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock VerticalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}" Text="自动加速" />
+                                <Grid Grid.Column="1" ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="200" />
+                                        <ColumnDefinition Width="44" />
+                                    </Grid.ColumnDefinitions>
+                                    <Slider x:Name="AutoSpeedSlider" Minimum="1" Maximum="1.5" StepFrequency="0.05" Value="1" SnapsTo="StepValues" AutomationProperties.Name="自动加速" ValueChanged="Postprocessing_ValueChanged" />
+                                    <TextBlock x:Name="AutoSpeedValue" Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+                            </Grid>
+                        </StackPanel>
+                    </ContentControl>
+                </StackPanel>
             </Border>
         </StackPanel>
     </ScrollViewer>

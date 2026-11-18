@@ -64,7 +64,10 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public LoggingSessionEvent? CurrentCoreLoggingSession { get; private set; }
     public string? CurrentCoreSessionDirectory => CurrentCoreLoggingSession?.SessionDirectory;
 
-    public IReadOnlyList<LogEntry> RecentLogs => _logs.ToArray();
+    public IReadOnlyList<LogEntry> RecentLogs =>
+        _logs.Where(entry => IsGuiLogEnabled(entry.Level)).ToArray();
+
+    public bool IsGuiLogEnabled(string level) => GuiLogFilter.IsEnabled(level, _preferredGuiLogLevel);
 
     private void Diagnostics_HealthChanged(object? sender, LoggingSinkHealth health)
     {
@@ -82,8 +85,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public void ReportLocalLog(
         string text,
-        string level = "DEBUG",
-        string eventName = "winui.diagnostic")
+        string level,
+        string eventName)
     {
         DiagnosticLevel diagnosticLevel = level.ToUpperInvariant() switch
         {
@@ -228,9 +231,11 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         JsonElement result = await SendCommandAsync("get_log_levels", null, cancellationToken);
-        return (
-            ReadNamedLogLevel(result, "gui_level"),
-            ReadNamedLogLevel(result, "file_level"));
+        string guiLevel = ReadNamedLogLevel(result, "gui_level");
+        string fileLevel = ReadNamedLogLevel(result, "file_level");
+        _preferredGuiLogLevel = guiLevel;
+        _preferredFileLogLevel = fileLevel;
+        return (guiLevel, fileLevel);
     }
 
     public async Task<string> SetGuiLogLevelAsync(
@@ -301,6 +306,27 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public Task<JsonElement> SetInputDeviceAsync(string deviceId, CancellationToken cancellationToken = default) =>
         SendCommandAsync("set_input_device", new { device_id = deviceId }, cancellationToken);
 
+    public async Task<ConfigurationState> SetRecordingPostprocessingAsync(
+        bool trim, int longPauseMs, int speechPadMs, int boundarySilenceMs, double autoSpeed,
+        CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync("set_recording_postprocessing", new
+        {
+            trim_long_pauses = trim,
+            long_pause_ms = longPauseMs,
+            speech_pad_ms = speechPadMs,
+            boundary_silence_ms = boundarySilenceMs,
+            auto_speed = autoSpeed,
+        }, cancellationToken);
+        ConfigurationState confirmed = result.Deserialize<ConfigurationState>()
+            ?? throw new InvalidDataException("录音后处理设置确认失败");
+        if (confirmed.TrimLongPauses != trim || confirmed.LongPauseMs != longPauseMs
+            || confirmed.SpeechPadMs != speechPadMs || confirmed.BoundarySilenceMs != boundarySilenceMs
+            || Math.Abs(confirmed.AutoSpeed - autoSpeed) > 0.00001)
+            throw new InvalidDataException("录音后处理设置确认失败");
+        return confirmed;
+    }
+
     public async Task<bool> SetTrimLongPausesAsync(bool enabled, CancellationToken cancellationToken = default)
     {
         JsonElement result = await SendCommandAsync("set_trim_long_pauses", new { enabled }, cancellationToken);
@@ -313,9 +339,11 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         return confirmed.GetBoolean();
     }
 
-    public async Task<ConfigurationState> GetConfigurationAsync(CancellationToken cancellationToken = default)
+    public async Task<ConfigurationState> GetConfigurationAsync(
+        CancellationToken cancellationToken = default,
+        string? diagnosticRequestId = null)
     {
-        JsonElement result = await SendCommandAsync("get_configuration", null, cancellationToken);
+        JsonElement result = await SendCommandAsync("get_configuration", null, cancellationToken, diagnosticRequestId);
         return result.Deserialize<ConfigurationState>()
             ?? throw new InvalidDataException("Python 后端返回了无效配置");
     }
@@ -574,7 +602,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     private async Task<JsonElement> SendCommandAsync(
         string command,
         object? arguments,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? diagnosticRequestId = null)
     {
         Generation? generation = _generation;
         Process? process = generation?.Process;
@@ -583,7 +612,21 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             throw new InvalidOperationException("Python 后端尚未运行");
         }
 
-        string requestId = Guid.NewGuid().ToString("N");
+        string requestId = diagnosticRequestId ?? Guid.NewGuid().ToString("N");
+        bool traceTiming = command is "get_configuration" or "get_polish_history";
+        Stopwatch timing = Stopwatch.StartNew();
+        void LogTiming(string stage) => WinUiDiagnostics.Log(
+            command == "get_configuration" ? DiagnosticLevel.Debug : DiagnosticLevel.Trace,
+            $"backend.command_{stage}",
+            "GUI command timing",
+            fields: new Dictionary<string, object?>
+            {
+                ["request_id"] = requestId,
+                ["command"] = command,
+                ["elapsed_ms"] = timing.Elapsed.TotalMilliseconds,
+                ["generation_id"] = generation?.Id,
+                ["pending_count"] = _pending.Count,
+            });
         TaskCompletionSource<JsonElement> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pending.TryAdd(requestId, completion))
         {
@@ -613,15 +656,19 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         }
 
         string line = CommandMarker + JsonSerializer.Serialize(payload);
+        if (traceTiming) LogTiming("started");
         await _writeLock.WaitAsync(cancellationToken);
         try
         {
+            if (traceTiming) LogTiming("write_lock_acquired");
             await process.StandardInput.WriteLineAsync(line.AsMemory(), cancellationToken);
             await process.StandardInput.FlushAsync(cancellationToken);
+            if (traceTiming) LogTiming("sent");
         }
         catch
         {
             _pending.TryRemove(requestId, out _);
+            if (traceTiming) LogTiming("send_failed");
             throw;
         }
         finally
@@ -629,7 +676,17 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             _writeLock.Release();
         }
 
-        return await completion.Task;
+        try
+        {
+            JsonElement result = await completion.Task;
+            if (traceTiming) LogTiming("completed");
+            return result;
+        }
+        catch
+        {
+            if (traceTiming) LogTiming("failed");
+            throw;
+        }
     }
 
     private async Task ReadOutputAsync(
@@ -871,6 +928,20 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             return;
         }
         string? requestId = requestElement.GetString();
+        if (root.TryGetProperty("command", out JsonElement commandElement)
+            && commandElement.GetString() is "get_configuration" or "get_polish_history")
+        {
+            WinUiDiagnostics.Log(
+                commandElement.GetString() == "get_configuration" ? DiagnosticLevel.Debug : DiagnosticLevel.Trace,
+                "backend.command_result_received",
+                "GUI command result received",
+                fields: new Dictionary<string, object?>
+                {
+                    ["request_id"] = requestId,
+                    ["command"] = commandElement.GetString(),
+                    ["pending_count"] = _pending.Count,
+                });
+        }
         if (requestId is null || !_pending.TryRemove(requestId, out TaskCompletionSource<JsonElement>? completion))
         {
             return;
@@ -903,7 +974,10 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         IReadOnlyDictionary<string, JsonElement>? fields = null,
         DateTimeOffset? timestamp = null)
     {
-        if (string.IsNullOrWhiteSpace(text))
+        // This is the only GUI log ingress. Apply the local threshold even for
+        // backend frames: local diagnostics and in-flight frames cannot rely
+        // on the Python stdout filter. File diagnostics are written separately.
+        if (string.IsNullOrWhiteSpace(text) || !IsGuiLogEnabled(level))
         {
             return;
         }

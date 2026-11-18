@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
+using CapsWriter.Diagnostics;
 using CapsWriter_WinUI.Models;
 using CapsWriter_WinUI.Services;
 using Microsoft.UI.Dispatching;
@@ -97,23 +99,49 @@ public sealed partial class ConfigurationPage : Page
 
     private async Task LoadConfigurationAsync()
     {
+        string requestId = Guid.NewGuid().ToString("N");
+        Stopwatch timing = Stopwatch.StartNew();
+        double previousMs = 0;
+        void LogStage(string stage)
+        {
+            double elapsedMs = timing.Elapsed.TotalMilliseconds;
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Debug,
+                "configuration.load_stage",
+                "Configuration page load timing",
+                fields: new Dictionary<string, object?>
+                {
+                    ["request_id"] = requestId,
+                    ["stage"] = stage,
+                    ["elapsed_ms"] = elapsedMs,
+                    ["stage_ms"] = elapsedMs - previousMs,
+                });
+            previousMs = elapsedMs;
+        }
         try
         {
+            LogStage("started");
             _loading = true;
             StopEditorSaveTimers();
             ShowStatus("正在读取配置…", InfoBarSeverity.Informational, true);
-            ConfigurationState state = await _client.GetConfigurationAsync();
+            LogStage("requesting");
+            ConfigurationState state = await _client.GetConfigurationAsync(diagnosticRequestId: requestId);
+            LogStage("response_deserialized");
             _providerId = state.ProviderId;
             AsrPromptTitle.Text = "ASR Prompt";
             AsrPromptBox.Text = state.AsrPrompt;
+            LogStage("asr_prompt_applied");
             LlmPromptBox.Text = state.LlmPrompt;
+            LogStage("llm_prompt_applied");
             TranslationPromptBox.Text = state.TranslationPrompt;
+            LogStage("translation_prompt_applied");
             HistoryToggle.IsOn = state.HistoryContextEnabled;
             TextboxToggle.IsOn = state.TextboxContextEnabled;
             TextboxStateToggle.IsOn = state.ActiveTextboxStateEnabled;
             VscodeWorkspaceToggle.IsOn = state.VscodeWorkspaceContextEnabled;
             VisionToggle.IsOn = state.VisionContextEnabled;
             LexiconBox.Text = state.LexiconText;
+            LogStage("toggles_and_lexicon_applied");
             // TextBox can normalize multiline text (notably line endings). Use the
             // value read back from the control as the clean baseline so merely
             // loading the page cannot look like a user edit.
@@ -122,9 +150,11 @@ public sealed partial class ConfigurationPage : Page
             _savedTranslationPrompt = TranslationPromptBox.Text;
             _savedLexicon = LexiconBox.Text;
             StatusBar.IsOpen = false;
+            LogStage("completed");
         }
         catch (Exception exception)
         {
+            LogStage("failed");
             string eventId = _client.ReportLocalException(
                 "configuration.read_failed",
                 "读取配置失败",
