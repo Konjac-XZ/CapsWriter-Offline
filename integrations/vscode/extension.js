@@ -6,9 +6,11 @@ const vscode = require('vscode');
 const { ignoreDocumentEvent, rebaseRange } = require('./range');
 const {
   chunkSymbolRecords,
-  MAX_TARGETED_SYMBOLS,
+  collectTargetedSymbolResults,
+  createTargetedSymbolQueryPool,
   namingStyleProfile,
   normalizeSymbolRecords,
+  selectTargetedSymbolRecords,
   workspaceSymbolRecallQueries,
 } = require('./symbols');
 
@@ -62,9 +64,15 @@ let symbolRefreshRunning = false;
 let symbolRefreshQueued = false;
 let emptySymbolRefreshes = 0;
 let latestSymbolSnapshot;
+let activeTargetedLookups = 0;
+const planWorkspaceQueries = createTargetedSymbolQueryPool(
+  (query) => vscode.commands.executeCommand('vscode.executeWorkspaceSymbolProvider', query),
+);
 
 const EMPTY_SYMBOL_RETRY_MS = 5000;
 const MAX_EMPTY_SYMBOL_REFRESHES = 24;
+const MAX_CONCURRENT_TARGETED_LOOKUPS = 2;
+const WORKSPACE_QUERY_TIMEOUT_MS = 400;
 
 function encodeFrame(operation, session, revision, text = '', status = 0) {
   const payload = Buffer.from(text, 'utf16le');
@@ -434,6 +442,49 @@ function rebase(frame) {
   );
 }
 
+async function replyWorkspaceSymbolContext(frame) {
+  const connection = socket;
+  const snapshot = latestSymbolSnapshot;
+  if (!snapshot) {
+    reply(frame, STATUS.NO_CONTEXT);
+    return;
+  }
+  const editor = vscode.window.activeTextEditor;
+  const context = {
+    snapshot: snapshot.session.toString('hex'),
+    workspace_name: vscode.workspace.name,
+    workspace_folders: (vscode.workspace.workspaceFolders || [])
+      .map((folder) => folder.name)
+      .slice(0, 16),
+    remote_name: vscode.env.remoteName,
+    active_language: editor?.document.languageId,
+    symbol_count: snapshot.symbols,
+    active_uri: editor?.document.uri.toString(),
+    visible_uris: vscode.window.visibleTextEditors
+      .map((item) => item.document.uri.toString())
+      .slice(0, 64),
+    naming_styles: snapshot.namingStyles,
+    naming_style_profile: Object.fromEntries(snapshot.namingStyleProfile),
+  };
+  const plannedQueries = activeTargetedLookups < MAX_CONCURRENT_TARGETED_LOOKUPS
+    ? workspaceSymbolRecallQueries(frame.text, 12, snapshot.namingStyles)
+    : [];
+  if (plannedQueries.length) {
+    const timeout = Math.min(frame.status || WORKSPACE_QUERY_TIMEOUT_MS, WORKSPACE_QUERY_TIMEOUT_MS);
+    const requests = planWorkspaceQueries(plannedQueries, timeout);
+    const queries = [...requests.keys()];
+    activeTargetedLookups += 1;
+    try {
+      const results = await collectTargetedSymbolResults([...requests.values()], timeout);
+      context.symbols = selectTargetedSymbolRecords(queries, results);
+      context.recall_queries = queries;
+    } finally {
+      activeTargetedLookups -= 1;
+    }
+  }
+  if (socket === connection) reply(frame, STATUS.APPLIED, JSON.stringify(context));
+}
+
 async function handle(frame) {
   switch (frame.operation) {
     case OP.PING:
@@ -448,48 +499,10 @@ async function handle(frame) {
       );
       break;
     }
-    case OP.QUERY_WORKSPACE_SYMBOL_CONTEXT: {
-      if (!latestSymbolSnapshot) {
-        reply(frame, STATUS.NO_CONTEXT);
-        break;
-      }
-      const targetedSymbols = (
-        await Promise.all(
-          workspaceSymbolRecallQueries(frame.text, 12, latestSymbolSnapshot.namingStyles)
-            .map((query) => vscode.commands.executeCommand(
-            'vscode.executeWorkspaceSymbolProvider',
-            query,
-          ).catch(() => [])),
-        )
-      ).flat();
-      const targetedRecords = normalizeSymbolRecords(targetedSymbols, [])
-        .slice(0, MAX_TARGETED_SYMBOLS);
-      const editor = vscode.window.activeTextEditor;
-      reply(
-        frame,
-        STATUS.APPLIED,
-        JSON.stringify({
-          snapshot: latestSymbolSnapshot.session.toString('hex'),
-          workspace_name: vscode.workspace.name,
-          workspace_folders: (vscode.workspace.workspaceFolders || [])
-            .map((folder) => folder.name)
-            .slice(0, 16),
-          remote_name: vscode.env.remoteName,
-          active_language: editor?.document.languageId,
-          symbol_count: latestSymbolSnapshot.symbols,
-          active_uri: editor?.document.uri.toString(),
-          visible_uris: vscode.window.visibleTextEditors
-            .map((item) => item.document.uri.toString())
-            .slice(0, 64),
-          naming_styles: latestSymbolSnapshot.namingStyles,
-          naming_style_profile: Object.fromEntries(
-            latestSymbolSnapshot.namingStyleProfile,
-          ),
-          symbols: targetedRecords,
-        }),
-      );
+    case OP.QUERY_WORKSPACE_SYMBOL_CONTEXT:
+      // Workspace providers can be slow. Keep text edits on their own dispatch chain.
+      void replyWorkspaceSymbolContext(frame).catch(() => {});
       break;
-    }
     case OP.BEGIN:
       await begin(frame);
       break;

@@ -1751,6 +1751,7 @@ async def polish_text(
             WORKSPACE_SYMBOL_CACHE,
             format_workspace_symbol_message,
             has_latin_identifier_fragment,
+            workspace_symbol_recall_phrases,
         )
         from src.tsf_ipc import get_tsf_speech_tip_bridge
 
@@ -1766,22 +1767,36 @@ async def polish_text(
         if symbol_contexts and on_symbol_retrieval_start is not None:
             on_symbol_retrieval_start()
         symbol_matches = (
-            WORKSPACE_SYMBOL_CACHE.retrieve_many(text, symbol_contexts)
+            await asyncio.to_thread(
+                WORKSPACE_SYMBOL_CACHE.retrieve_many,
+                text,
+                symbol_contexts,
+                include_fuzzy=False,
+            )
             if symbol_contexts
             else []
         )
-        targeted_symbol_query = False
-        if symbol_contexts and not symbol_matches:
-            targeted_symbol_query = True
-            targeted_contexts = (
-                await get_tsf_speech_tip_bridge().query_workspace_symbol_contexts(text)
+        recall_phrases = (
+            await asyncio.to_thread(
+                workspace_symbol_recall_phrases, text, symbol_matches
             )
-            if targeted_contexts:
-                symbol_contexts = targeted_contexts
-                symbol_matches = WORKSPACE_SYMBOL_CACHE.retrieve_many(
-                    text,
-                    symbol_contexts,
+            if symbol_contexts
+            else ()
+        )
+        if recall_phrases:
+            targeted_contexts = (
+                await get_tsf_speech_tip_bridge().query_workspace_symbol_contexts(
+                    "\n".join(recall_phrases)
                 )
+            )
+            contexts_by_companion = {
+                item.companion_handle or item.snapshot_id: item
+                for item in (*symbol_contexts, *targeted_contexts)
+            }
+            symbol_contexts = tuple(contexts_by_companion.values())
+            symbol_matches = await asyncio.to_thread(
+                WORKSPACE_SYMBOL_CACHE.retrieve_many, text, symbol_contexts
+            )
         workspace_symbol_message = format_workspace_symbol_message(
             symbol_matches,
             symbol_contexts,
@@ -1789,15 +1804,26 @@ async def polish_text(
         symbol_log_args = (
             len(symbol_matches),
             workspace_symbol_message is not None,
-            targeted_symbol_query,
+            bool(recall_phrases),
             len(symbol_contexts),
             (time.perf_counter() - symbol_started) * 1000.0,
         )
         if workspace_symbol_message:
             _LOGGER.debug(
                 "Workspace symbol retrieval matched_phrases=%d attached=%s "
-                "targeted=%s companions=%d elapsed_ms=%.1f",
+                "targeted=%s companions=%d elapsed_ms=%.1f recall_phrases=%r "
+                "provider_queries=%r matches=%r",
                 *symbol_log_args,
+                recall_phrases,
+                [
+                    item.recall_queries
+                    for item in symbol_contexts
+                    if item.recall_queries
+                ],
+                [
+                    (match.kind, match.start, match.end, match.phrase, match.symbols)
+                    for match in symbol_matches
+                ],
             )
         else:
             trace(

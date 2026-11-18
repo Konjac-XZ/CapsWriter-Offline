@@ -390,6 +390,141 @@ def test_polish_text_skips_workspace_query_when_context_source_is_disabled(
     assert retrieval_started == []
 
 
+def test_polish_text_recalls_partial_workspace_match_and_keeps_other_companions(
+    monkeypatch,
+):
+    import uuid
+
+    from src.polish.workspace_symbols import WorkspaceSymbolContext
+
+    context = _request_context()
+    first_id, second_id = uuid.uuid4(), uuid.uuid4()
+    first = WorkspaceSymbolContext(
+        first_id,
+        workspace_name="previous workspace",
+        symbols=(("entry_write", 12, "file:///first.c"),),
+        companion_handle=1,
+    )
+    second = WorkspaceSymbolContext(
+        second_id,
+        symbols=(("dispatch_queue", 12, "file:///second.c"),),
+        companion_handle=2,
+    )
+    targeted = WorkspaceSymbolContext(
+        uuid.uuid4(),
+        workspace_name="current workspace",
+        symbols=(("entry_write_instance", 12, "file:///first.c"),),
+        recall_queries=("entry_write_instance",),
+        companion_handle=1,
+    )
+    queries = []
+    requests = []
+
+    class Bridge:
+        async def query_workspace_symbol_contexts(self, text=""):
+            queries.append(text)
+            return (targeted,) if text else (first, second)
+
+    class Provider:
+        async def complete(self, request, **_kwargs):
+            requests.append(request)
+            return PolishCompletionResult("完成", 200)
+
+    async def get_provider(_config):
+        return Provider()
+
+    async def no_preference(**_kwargs):
+        return None
+
+    monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
+    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
+    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", lambda text, *_: text)
+    monkeypatch.setattr(
+        "src.personalization.retrieval.retrieve_rule_message", no_preference
+    )
+    monkeypatch.setattr("src.tsf_ipc.get_tsf_speech_tip_bridge", lambda: Bridge())
+
+    result = asyncio.run(
+        llm_polish.polish_text(
+            "调用 dispatch queue，然后 entry write instance",
+            prepared_context=context,
+        )
+    )
+
+    assert result == "完成"
+    assert queries == ["", "entry write instance"]
+    reference = next(
+        message["content"]
+        for message in requests[0].messages
+        if message["content"].startswith("# VS Code 工程上下文")
+    )
+    assert "`dispatch_queue`" in reference
+    assert "`entry_write_instance`" in reference
+    assert "`entry_write`" not in reference
+    assert "current workspace" in reference
+    assert "previous workspace" not in reference
+
+
+@pytest.mark.parametrize(
+    ("spoken", "name", "targeted_query"),
+    [
+        ("调用 下划线v", "_v", None),
+        ("调用 v下划线", "v_", None),
+        ("调用 Disptcher", "Dispatcher", "Disptcher"),
+        ("调用 disptcher", "Dispatcher", "disptcher"),
+        ("看一下 Disptcher 的调用", "Dispatcher", "Disptcher"),
+        ("Disptcher", "Dispatcher", "Disptcher"),
+    ],
+)
+def test_polish_uses_short_spoken_names_and_title_case_typo_candidates(
+    monkeypatch, spoken, name, targeted_query
+):
+    import uuid
+
+    from src.polish.workspace_symbols import WorkspaceSymbolContext
+
+    context = _request_context()
+    workspace = WorkspaceSymbolContext(
+        uuid.uuid4(), symbols=((name, 12, "file:///sample.c"),)
+    )
+    queries = []
+    requests = []
+
+    class Bridge:
+        async def query_workspace_symbol_contexts(self, text=""):
+            queries.append(text)
+            return (workspace,) if not text else ()
+
+    class Provider:
+        async def complete(self, request, **_kwargs):
+            requests.append(request)
+            return PolishCompletionResult("完成", 200)
+
+    async def get_provider(_config):
+        return Provider()
+
+    async def no_preference(**_kwargs):
+        return None
+
+    monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
+    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
+    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", lambda text, *_: text)
+    monkeypatch.setattr(
+        "src.personalization.retrieval.retrieve_rule_message", no_preference
+    )
+    monkeypatch.setattr("src.tsf_ipc.get_tsf_speech_tip_bridge", lambda: Bridge())
+
+    assert (
+        asyncio.run(llm_polish.polish_text(spoken, prepared_context=context)) == "完成"
+    )
+    assert queries == (["", targeted_query] if targeted_query else [""])
+    assert any(
+        message["content"].startswith("# VS Code 工程上下文")
+        and f"`{name}`" in message["content"]
+        for message in requests[0].messages
+    )
+
+
 @pytest.mark.parametrize("provider_text", ["", " \n"])
 def test_polish_text_does_not_postprocess_empty_provider_results(
     monkeypatch,

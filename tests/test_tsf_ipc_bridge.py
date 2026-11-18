@@ -1479,9 +1479,12 @@ def test_bridge_queries_symbol_context_only_from_vscode_companion(enable_bridge)
     assert [frame.operation for frame in broker.frames] == [
         Operation.QUERY_WORKSPACE_SYMBOL_CONTEXT
     ]
+    assert broker.frames[0].status == 0
 
 
-def test_bridge_collects_symbol_context_from_every_vscode_companion(enable_bridge):
+def test_bridge_collects_symbol_context_from_every_vscode_companion(
+    enable_bridge, monkeypatch
+):
     snapshot_ids = (uuid.uuid4(), uuid.uuid4())
 
     class MultiWorkspaceBroker(FakeBroker):
@@ -1505,6 +1508,7 @@ def test_bridge_collects_symbol_context_from_every_vscode_companion(enable_bridg
 
     broker = MultiWorkspaceBroker()
     bridge = TsfSpeechTipBridge(broker)
+    monkeypatch.setattr(bridge, "_context_timeout", lambda: 0.25)
 
     contexts = asyncio.run(
         bridge.query_workspace_symbol_contexts("register validator controller tools")
@@ -1516,6 +1520,7 @@ def test_bridge_collects_symbol_context_from_every_vscode_companion(enable_bridg
         Operation.QUERY_WORKSPACE_SYMBOL_CONTEXT
     ]
     assert broker.frames[0].text == "register validator controller tools"
+    assert broker.frames[0].status == 215
 
 
 def test_bridge_commits_unsolicited_workspace_symbol_batches():

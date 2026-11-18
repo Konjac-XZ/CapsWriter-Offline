@@ -7,7 +7,7 @@ import logging
 import platform
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from src.infra.config import config as Config
@@ -1050,14 +1050,16 @@ class TsfSpeechTipBridge:
 
         if not self.enabled:
             return ()
+        timeout = (
+            self._context_timeout() if text else min(self._context_timeout(), 0.15)
+        )
         frame = Frame(
             Operation.QUERY_WORKSPACE_SYMBOL_CONTEXT,
             uuid.uuid4(),
             1,
             text=text,
-        )
-        timeout = (
-            self._context_timeout() if text else min(self._context_timeout(), 0.15)
+            # Leave time for the companion to serialize and return completed results.
+            status=max(1, min(400, int(timeout * 1000) - 35)) if text else 0,
         )
         request_all = getattr(self._broker, "request_all", None)
         if request_all is None:
@@ -1097,7 +1099,12 @@ class TsfSpeechTipBridge:
             ):
                 continue
             try:
-                contexts.append(decode_workspace_symbol_context(reply_frame.text))
+                contexts.append(
+                    replace(
+                        decode_workspace_symbol_context(reply_frame.text),
+                        companion_handle=reply.client_handle,
+                    )
+                )
             except (TypeError, ValueError, json.JSONDecodeError) as exc:
                 trace(
                     _LOGGER,
