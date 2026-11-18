@@ -58,7 +58,8 @@ native/tsf_speech_tip/signing/*.p12
 
 site-packages/
 tmp_dashscope/
-.serena
+/.serena/*
+!/.serena/project.yml
 
 _internal/
 dist/
