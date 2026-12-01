@@ -687,7 +687,9 @@ def bond_shortcut():
         keyboard.hook_key(
             Config.speech_recognition_shortcut, _suppress_record_shortcut, suppress=True
         )
-    if not native_record_shortcut_matches("f16"):
+    if Config.translation_shortcut_enabled and not native_record_shortcut_matches(
+        "f16"
+    ):
         keyboard.hook_key("f16", _suppress_translation_shortcut, suppress=True)
 
     keyboard.hook_key("esc", escape_abort_handler, suppress=True)

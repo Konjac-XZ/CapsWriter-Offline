@@ -25,6 +25,7 @@ public sealed class BluetoothRemoteService : IDisposable
     private const string PlayPauseSetting = "bluetooth_remote.play_pause_action";
     private const string NextSetting = "bluetooth_remote.next_action";
     private const string PreviousSetting = "bluetooth_remote.previous_action";
+    private const string DeviceSettingPrefix = "bluetooth_remote.device.";
 
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly WasapiKeepAlive _keepAlive = new();
@@ -32,6 +33,9 @@ public sealed class BluetoothRemoteService : IDisposable
     private MediaPlayer? _player;
     private SystemMediaTransportControls? _controls;
     private string? _activeDeviceId;
+    private readonly BluetoothRemoteDeviceInventory _deviceInventory;
+    private string? _allowedDeviceId;
+    private string? _silencePath;
     private BluetoothRemoteAction _playPauseAction;
     private BluetoothRemoteAction _nextAction;
     private BluetoothRemoteAction _previousAction;
@@ -40,14 +44,19 @@ public sealed class BluetoothRemoteService : IDisposable
     public bool Enabled { get; private set; }
     public bool KeepAliveEnabled { get; private set; }
     public event Action<bool>? KeepAliveEnabledChanged;
+    internal event Action? StateChanged;
+    internal IReadOnlyList<BluetoothRemoteDevice> ConnectedDevices { get; private set; } = [];
+    internal bool DevicesLoading { get; private set; } = true;
+    internal string? DeviceListError { get; private set; }
 
-    public bool IsActive { get; private set; }
+    public bool IsActive => _controls is not null;
 
     public string? LastError { get; private set; }
 
     public BluetoothRemoteService()
     {
         _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
+        _deviceInventory = new BluetoothRemoteDeviceInventory(_dispatcherQueue);
         Enabled = LoadBoolean(EnabledSetting, true);
         KeepAliveEnabled = LoadBoolean(KeepAliveSetting, true);
         _keepAlive.SetRenderEnabled(KeepAliveEnabled);
@@ -72,7 +81,96 @@ public sealed class BluetoothRemoteService : IDisposable
         }
 
         _keepAlive.StateChanged += KeepAlive_StateChanged;
-        _keepAlive.OutputDeviceChanged += KeepAlive_OutputDeviceChanged;
+        _keepAlive.OutputDeviceChanged += _reconnectGuard.Suppress;
+    }
+
+    internal void Initialize()
+    {
+        _deviceInventory.Changed += ApplyConnectedDevices;
+        _deviceInventory.Failed += DeviceInventory_Failed;
+        try
+        {
+            _deviceInventory.Start();
+        }
+        catch (Exception exception)
+        {
+            DeviceInventory_Failed(exception);
+        }
+    }
+
+    private void ApplyConnectedDevices(IReadOnlyList<BluetoothRemoteDevice> devices)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        DevicesLoading = false;
+        DeviceListError = null;
+        ConnectedDevices = devices;
+        ApplyDeviceRule();
+        WinUiDiagnostics.Log(
+            DiagnosticLevel.Debug,
+            "bluetooth_remote.devices_updated",
+            "Updated connected Bluetooth devices",
+            new Dictionary<string, object?>
+            {
+                ["connected_count"] = devices.Count,
+                ["allowed_device_id"] = _allowedDeviceId,
+            });
+        StateChanged?.Invoke();
+    }
+
+    private void DeviceInventory_Failed(Exception exception)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        DevicesLoading = false;
+        DeviceListError = "无法读取已连接的蓝牙设备";
+        ConnectedDevices = [];
+        ApplyDeviceRule();
+        WinUiDiagnostics.Log(
+            DiagnosticLevel.Warning,
+            "bluetooth_remote.device_enumeration_failed",
+            "Unable to monitor connected Bluetooth devices",
+            exception: exception);
+        StateChanged?.Invoke();
+    }
+
+    internal bool GetDeviceEnabled(string deviceId) => LoadBoolean(DeviceSettingPrefix + deviceId, false);
+
+    internal void SetDeviceEnabled(string deviceId, bool enabled)
+    {
+        if (ConnectedDevices.Count != 1 || ConnectedDevices[0].Id != deviceId)
+        {
+            return;
+        }
+
+        ApplicationData.Current.LocalSettings.Values[DeviceSettingPrefix + deviceId] = enabled;
+        ApplyDeviceRule();
+        StateChanged?.Invoke();
+    }
+
+    private void ApplyDeviceRule()
+    {
+        string? allowedDeviceId = Enabled
+            ? BluetoothRemoteDevicePolicy.FindAllowed(ConnectedDevices, GetDeviceEnabled)?.Id
+            : null;
+        if (_allowedDeviceId == allowedDeviceId)
+        {
+            return;
+        }
+
+        _allowedDeviceId = allowedDeviceId;
+        DisposePlayer();
+        LastError = null;
+        if (allowedDeviceId is not null && KeepAliveEnabled)
+        {
+            _keepAlive.RequestRefresh();
+        }
     }
 
     public BluetoothRemoteAction GetAction(SystemMediaTransportControlsButton button) => button switch
@@ -119,17 +217,10 @@ public sealed class BluetoothRemoteService : IDisposable
 
     public void SetEnabled(bool enabled)
     {
-        if (enabled)
-        {
-            Start();
-        }
-        else
-        {
-            Stop();
-        }
-
         Enabled = enabled;
         SaveSetting(EnabledSetting, enabled);
+        ApplyDeviceRule();
+        StateChanged?.Invoke();
     }
 
     public void SetKeepAliveEnabled(bool enabled)
@@ -158,6 +249,7 @@ public sealed class BluetoothRemoteService : IDisposable
             throw;
         }
         KeepAliveEnabled = enabled;
+        LastError = null;
         SaveSetting(KeepAliveSetting, enabled);
         WinUiDiagnostics.Log(
             DiagnosticLevel.Debug,
@@ -165,6 +257,7 @@ public sealed class BluetoothRemoteService : IDisposable
             "Silent audio stream setting changed",
             new Dictionary<string, object?> { ["enabled"] = enabled });
         KeepAliveEnabledChanged?.Invoke(enabled);
+        StateChanged?.Invoke();
     }
 
     public void StartKeepAlive()
@@ -175,54 +268,6 @@ public sealed class BluetoothRemoteService : IDisposable
         }
     }
 
-    public void Start()
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (IsActive)
-        {
-            return;
-        }
-
-        try
-        {
-            string silencePath = Path.Combine(
-                Path.GetTempPath(),
-                "CapsWriter-bluetooth-remote-silence.wav");
-            WriteSilenceWave(silencePath);
-            IsActive = true;
-            if (KeepAliveEnabled)
-            {
-                _keepAlive.Start();
-                _keepAlive.RequestRefresh();
-            }
-            LastError = null;
-        }
-        catch (Exception exception)
-        {
-            IsActive = false;
-            DisposePlayer();
-            LastError = exception.Message;
-            throw;
-        }
-    }
-
-    public void Stop()
-    {
-        if (_disposed || !IsActive)
-        {
-            LastError = null;
-            return;
-        }
-
-        IsActive = false;
-        if (!KeepAliveEnabled)
-        {
-            _keepAlive.Stop();
-        }
-        DisposePlayer();
-        LastError = null;
-    }
-
     public void Dispose()
     {
         if (_disposed)
@@ -230,10 +275,11 @@ public sealed class BluetoothRemoteService : IDisposable
             return;
         }
 
-        Stop();
         _disposed = true;
+        _deviceInventory.Dispose();
+        DisposePlayer();
         _keepAlive.StateChanged -= KeepAlive_StateChanged;
-        _keepAlive.OutputDeviceChanged -= KeepAlive_OutputDeviceChanged;
+        _keepAlive.OutputDeviceChanged -= _reconnectGuard.Suppress;
         _keepAlive.Dispose();
     }
 
@@ -244,10 +290,6 @@ public sealed class BluetoothRemoteService : IDisposable
             || !IsHandled(SystemMediaTransportControlsButton.Next)
             || !IsHandled(SystemMediaTransportControlsButton.Previous)
             || IsHandled(SystemMediaTransportControlsButton.Stop)
-            || PlaybackStatusAfter(SystemMediaTransportControlsButton.Play)
-                != MediaPlaybackStatus.Playing
-            || PlaybackStatusAfter(SystemMediaTransportControlsButton.Pause)
-                != MediaPlaybackStatus.Paused
             || !WasapiKeepAlive.ShouldKeepAlive(false, 1.0f)
             || !WasapiKeepAlive.ShouldKeepAlive(false, 0.001f)
             || WasapiKeepAlive.ShouldKeepAlive(false, 0.0f)
@@ -297,23 +339,20 @@ public sealed class BluetoothRemoteService : IDisposable
         _dispatcherQueue.TryEnqueue(() => ApplyKeepAliveState(state));
     }
 
-    private void KeepAlive_OutputDeviceChanged()
-    {
-        // Arm on the notification thread, before the UI processes the new endpoint.
-        _reconnectGuard.Suppress();
-    }
-
     private void ApplyKeepAliveState(WasapiKeepAliveState state)
     {
-        if (_disposed || !IsActive || !KeepAliveEnabled)
+        if (_disposed || !KeepAliveEnabled || _allowedDeviceId is null)
         {
             return;
         }
 
+        bool wasActive = IsActive;
+        string? previousError = LastError;
+        LastError = null;
         if (state.ErrorCode is int errorCode)
         {
-            string message = $"WASAPI keep-alive unavailable (0x{errorCode:X8})";
-            if (!string.Equals(LastError, message, StringComparison.Ordinal))
+            LastError = $"静音音频流不可用（0x{errorCode:X8}）";
+            if (LastError != previousError)
             {
                 WinUiDiagnostics.Log(
                     DiagnosticLevel.Warning,
@@ -321,45 +360,41 @@ public sealed class BluetoothRemoteService : IDisposable
                     "Unable to keep the default output active",
                     new Dictionary<string, object?> { ["error_code"] = $"0x{errorCode:X8}" });
             }
-            LastError = message;
-            DisposePlayer();
-            return;
         }
 
-        LastError = null;
         if (!state.Eligible || state.DeviceId is null)
         {
             DisposePlayer();
-            return;
+        }
+        else if (_player is null || _activeDeviceId != state.DeviceId)
+        {
+            DisposePlayer();
+            try
+            {
+                CreatePlayer(state.DeviceId);
+            }
+            catch (Exception exception)
+            {
+                LastError = exception.Message;
+                WinUiDiagnostics.Log(
+                    DiagnosticLevel.Warning,
+                    "bluetooth_remote.media_session_failed",
+                    "Unable to create the Bluetooth media session",
+                    exception: exception);
+                _ = RetryMediaSessionAsync();
+            }
         }
 
-        if (_player is not null
-            && string.Equals(_activeDeviceId, state.DeviceId, StringComparison.Ordinal))
+        if (wasActive != IsActive || previousError != LastError)
         {
-            return;
-        }
-
-        DisposePlayer();
-        try
-        {
-            CreatePlayer(state.DeviceId);
-        }
-        catch (Exception exception)
-        {
-            LastError = exception.Message;
-            WinUiDiagnostics.Log(
-                DiagnosticLevel.Warning,
-                "bluetooth_remote.media_session_failed",
-                "Unable to create the Bluetooth media session",
-                exception: exception);
-            _ = RetryMediaSessionAsync();
+            StateChanged?.Invoke();
         }
     }
 
     private async Task RetryMediaSessionAsync()
     {
         await Task.Delay(1_000);
-        if (!_disposed && IsActive && _player is null)
+        if (!_disposed && _allowedDeviceId is not null && KeepAliveEnabled && _player is null)
         {
             _keepAlive.RequestRefresh();
         }
@@ -382,10 +417,13 @@ public sealed class BluetoothRemoteService : IDisposable
             controls.DisplayUpdater.MusicProperties.Title = "CapsWriter Remote";
             controls.DisplayUpdater.Update();
             controls.ButtonPressed += Controls_ButtonPressed;
-            string silencePath = Path.Combine(
-                Path.GetTempPath(),
-                "CapsWriter-bluetooth-remote-silence.wav");
-            player.Source = MediaSource.CreateFromUri(new Uri(silencePath));
+            if (_silencePath is null)
+            {
+                string silencePath = Path.Combine(Path.GetTempPath(), "CapsWriter-bluetooth-remote-silence.wav");
+                WriteSilenceWave(silencePath);
+                _silencePath = silencePath;
+            }
+            player.Source = MediaSource.CreateFromUri(new Uri(_silencePath));
             controls.PlaybackStatus = MediaPlaybackStatus.Playing;
             player.Play();
             _player = player;
@@ -447,12 +485,11 @@ public sealed class BluetoothRemoteService : IDisposable
         SystemMediaTransportControlsButton button,
         double remainingAtArrival)
     {
-        if (_disposed || !IsActive || !ReferenceEquals(sender, _controls) || !IsHandled(button))
+        if (_disposed || _allowedDeviceId is null || !ReferenceEquals(sender, _controls) || !IsHandled(button))
         {
             return;
         }
 
-        BluetoothRemoteAction action = GetAction(button);
         if (button is SystemMediaTransportControlsButton.Play
             or SystemMediaTransportControlsButton.Pause)
         {
@@ -474,6 +511,8 @@ public sealed class BluetoothRemoteService : IDisposable
             sender.PlaybackStatus = PlaybackStatusAfter(button);
         }
 
+        string deviceId = _allowedDeviceId;
+        BluetoothRemoteAction action = GetAction(button);
         try
         {
             SendKeys(CreateInputs(action));
@@ -485,6 +524,7 @@ public sealed class BluetoothRemoteService : IDisposable
                 {
                     ["button"] = button.ToString(),
                     ["action"] = ActionName(action),
+                    ["device_id"] = deviceId,
                 });
         }
         catch (Exception exception)
@@ -497,6 +537,7 @@ public sealed class BluetoothRemoteService : IDisposable
                 {
                     ["button"] = button.ToString(),
                     ["action"] = ActionName(action),
+                    ["device_id"] = deviceId,
                 },
                 exception);
         }

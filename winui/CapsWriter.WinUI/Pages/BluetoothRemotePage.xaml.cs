@@ -9,6 +9,7 @@ public sealed partial class BluetoothRemotePage : Page
 {
     private readonly BluetoothRemoteService _remote;
     private bool _loading;
+    private string? _remoteError;
 
     public BluetoothRemotePage()
     {
@@ -19,6 +20,7 @@ public sealed partial class BluetoothRemotePage : Page
     private void Page_Loaded(object sender, RoutedEventArgs e)
     {
         _remote.KeepAliveEnabledChanged += Remote_KeepAliveEnabledChanged;
+        _remote.StateChanged += UpdateDeviceState;
         _loading = true;
         try
         {
@@ -34,10 +36,7 @@ public sealed partial class BluetoothRemotePage : Page
                 PreviousComboBox,
                 _remote.GetAction(SystemMediaTransportControlsButton.Previous));
             UpdateEnabledState();
-            if (_remote.Enabled && !_remote.IsActive)
-            {
-                ShowError(_remote.LastError ?? "蓝牙遥控未能启动");
-            }
+            UpdateDeviceState();
         }
         finally
         {
@@ -45,8 +44,65 @@ public sealed partial class BluetoothRemotePage : Page
         }
     }
 
-    private void Page_Unloaded(object sender, RoutedEventArgs e) =>
+    private void Page_Unloaded(object sender, RoutedEventArgs e)
+    {
         _remote.KeepAliveEnabledChanged -= Remote_KeepAliveEnabledChanged;
+        _remote.StateChanged -= UpdateDeviceState;
+    }
+
+    private void UpdateDeviceState()
+    {
+        bool wasLoading = _loading;
+        _loading = true;
+        try
+        {
+            BluetoothRemoteDevice? device = _remote.ConnectedDevices.Count == 1
+                ? _remote.ConnectedDevices[0]
+                : null;
+            CurrentDeviceName.Text = _remote.DeviceListError ?? device?.Name ?? (_remote.ConnectedDevices.Count switch
+            {
+                > 1 => "检测到多台蓝牙设备",
+                _ when _remote.DevicesLoading => "正在读取蓝牙设备…",
+                _ => "没有已连接的蓝牙设备",
+            });
+            DeviceToggle.Tag = device?.Id;
+            DeviceToggle.IsOn = device is not null && _remote.GetDeviceEnabled(device.Id);
+            DeviceToggle.Visibility = device is null ? Visibility.Collapsed : Visibility.Visible;
+            RemoteState.Text = _remote.IsActive ? "遥控已开启" : "遥控已关闭";
+            if (_remote.LastError is string error && error != _remoteError)
+            {
+                ShowError(error);
+            }
+            else if (_remote.LastError is null && _remoteError is not null && StatusBar.Message == _remoteError)
+            {
+                StatusBar.IsOpen = false;
+            }
+            _remoteError = _remote.LastError;
+        }
+        finally
+        {
+            _loading = wasLoading;
+        }
+    }
+
+    private void DeviceToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading || DeviceToggle.Tag is not string deviceId)
+        {
+            return;
+        }
+
+        try
+        {
+            StatusBar.IsOpen = false;
+            _remote.SetDeviceEnabled(deviceId, DeviceToggle.IsOn);
+        }
+        catch (Exception exception)
+        {
+            UpdateDeviceState();
+            ShowError(exception.Message);
+        }
+    }
 
     private void Remote_KeepAliveEnabledChanged(bool enabled)
     {
@@ -63,8 +119,8 @@ public sealed partial class BluetoothRemotePage : Page
         }
         try
         {
-            _remote.SetKeepAliveEnabled(KeepAliveToggle.IsOn);
             StatusBar.IsOpen = false;
+            _remote.SetKeepAliveEnabled(KeepAliveToggle.IsOn);
         }
         catch (Exception exception)
         {
@@ -84,8 +140,8 @@ public sealed partial class BluetoothRemotePage : Page
 
         try
         {
-            _remote.SetEnabled(EnabledToggle.IsOn);
             StatusBar.IsOpen = false;
+            _remote.SetEnabled(EnabledToggle.IsOn);
         }
         catch (Exception exception)
         {

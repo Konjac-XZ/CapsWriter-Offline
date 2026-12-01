@@ -12,9 +12,20 @@
             <InfoBar x:Name="StatusBar" IsClosable="True" IsOpen="False" Severity="Error" />
 
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
-                <StackPanel Spacing="14">
-                    <ToggleSwitch x:Name="EnabledToggle" Header="启用" OffContent="关闭" OnContent="开启" Toggled="EnabledToggle_Toggled" />
+                <ToggleSwitch x:Name="EnabledToggle" Header="启用蓝牙遥控" OffContent="关闭" OnContent="开启" Toggled="EnabledToggle_Toggled" />
+            </Border>
 
+            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <StackPanel Spacing="12">
+                    <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="当前蓝牙设备" />
+                    <TextBlock x:Name="CurrentDeviceName" TextWrapping="Wrap" />
+                    <ToggleSwitch x:Name="DeviceToggle" Header="对该设备启用" OffContent="关闭" OnContent="开启" Visibility="Collapsed" Toggled="DeviceToggle_Toggled" />
+                    <TextBlock x:Name="RemoteState" />
+                </StackPanel>
+            </Border>
+
+            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <StackPanel Spacing="14">
                     <ComboBox x:Name="PlayPauseComboBox" Header="播放/暂停" HorizontalAlignment="Stretch" SelectionChanged="ActionComboBox_SelectionChanged">
                         <ComboBoxItem Content="F15" Tag="F15" />
                     </ComboBox>

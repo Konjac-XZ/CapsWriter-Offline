@@ -30,6 +30,27 @@ public sealed class LearnedRuleRefreshPolicyTests
         Assert.Equal(500, LearnedRuleRefreshPolicy.GetRequestCount(490, 20));
     }
 
+    [Theory]
+    [InlineData(0, 1, 1)]
+    [InlineData(1, 2, 2)]
+    [InlineData(1, 0, 0)]
+    [InlineData(0, 25, 20)]
+    public void GetRetainedPrefixCount_FillsFirstPageAfterRefresh(
+        int previouslyLoadedCount,
+        int refreshedCount,
+        int expectedCount)
+    {
+        int[] previouslyLoaded = [.. Enumerable.Range(1, previouslyLoadedCount)];
+        int[] refreshed = [.. Enumerable.Range(1, refreshedCount)];
+
+        int retained = LearnedRuleRefreshPolicy.GetRetainedPrefixCount(
+            previouslyLoaded,
+            refreshed,
+            pageSize: 20);
+
+        Assert.Equal(expectedCount, retained);
+    }
+
     [Fact]
     public void GetRetainedPrefixCount_KeepsDisplacedBoundaryItem()
     {
@@ -39,7 +60,7 @@ public sealed class LearnedRuleRefreshPolicyTests
         int retained = LearnedRuleRefreshPolicy.GetRetainedPrefixCount(
             previouslyLoaded,
             refreshed,
-            minimumCount: previouslyLoaded.Length);
+            pageSize: 20);
 
         Assert.Equal(21, retained);
         Assert.Contains(20, refreshed.Take(retained));
@@ -48,14 +69,14 @@ public sealed class LearnedRuleRefreshPolicyTests
     [Fact]
     public void GetRetainedPrefixCount_DoesNotGrowAnUnchangedPrefix()
     {
-        int[] previouslyLoaded = [.. Enumerable.Range(1, 20)];
+        int[] previouslyLoaded = [.. Enumerable.Range(1, 30)];
         int[] refreshed = [.. Enumerable.Range(1, 40)];
 
         int retained = LearnedRuleRefreshPolicy.GetRetainedPrefixCount(
             previouslyLoaded,
             refreshed,
-            minimumCount: previouslyLoaded.Length);
+            pageSize: 20);
 
-        Assert.Equal(20, retained);
+        Assert.Equal(30, retained);
     }
 }

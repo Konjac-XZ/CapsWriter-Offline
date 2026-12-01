@@ -52,34 +52,18 @@ public partial class App : Application
         ServiceClient.StatusOverlayReceived += ServiceClient_StatusOverlayReceived;
         ServiceClient.AudioCueReceived += ServiceClient_AudioCueReceived;
         BluetoothRemote.KeepAliveEnabledChanged += BluetoothRemote_KeepAliveEnabledChanged;
-        if (BluetoothRemote.Enabled)
+        try
         {
-            try
-            {
-                BluetoothRemote.Start();
-            }
-            catch (Exception exception)
-            {
-                ServiceClient.ReportLocalException(
-                    "bluetooth_remote.start_failed",
-                    "启动蓝牙遥控失败",
-                    exception);
-            }
+            BluetoothRemote.StartKeepAlive();
         }
-        else
+        catch (Exception exception)
         {
-            try
-            {
-                BluetoothRemote.StartKeepAlive();
-            }
-            catch (Exception exception)
-            {
-                ServiceClient.ReportLocalException(
-                    "bluetooth_remote.keep_alive_start_failed",
-                    "启动静音音频流失败",
-                    exception);
-            }
+            ServiceClient.ReportLocalException(
+                "bluetooth_remote.keep_alive_start_failed",
+                "启动静音音频流失败",
+                exception);
         }
+        BluetoothRemote.Initialize();
         bool skipBackend = args.Arguments
             .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Any(argument => string.Equals(argument, "--no-backend", StringComparison.OrdinalIgnoreCase));

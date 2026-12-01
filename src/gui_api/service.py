@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, cast
 
+from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic
 from src.audio.stream import (
     get_active_input_device_name,
@@ -60,6 +61,7 @@ from src.personalization.store import (
     set_learned_rule_reviewed,
     update_learned_rule,
 )
+from src.pipeline.regex_replace import get_regex_rules, set_regex_rules
 from src.polish.session_constraint import (
     read_session_constraint,
     write_session_constraint,
@@ -222,6 +224,15 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
     if command == "get_configuration":
         return await asyncio.to_thread(
             get_configuration_snapshot, request_id=payload.get("request_id")
+        )
+    if command == "get_regex_rules":
+        return await asyncio.to_thread(get_regex_rules)
+    if command == "set_regex_rules":
+        return await asyncio.to_thread(
+            set_regex_rules,
+            payload.get("stage"),
+            payload.get("rules"),
+            expected_rules=payload.get("expected_rules"),
         )
     if command == "set_recording_postprocessing":
         from src.infra.config import save_postprocessing
@@ -415,7 +426,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         return {"model": ref.key, "mode": mode.value, "apply_mode": "next_recording"}
     if command == "reload_providers":
         if Cosmic.on or bool(getattr(Cosmic, "transcribe_busy", False)):
-            raise RuntimeError("当前正在录音或识别，不能重新加载转录服务")
+            raise RuntimeError("当前正在录音或识别，不能重载转录配置")
         await asyncio.to_thread(provider_manager.load_providers)
         active, models = await asyncio.to_thread(_model_snapshot)
         return {"active_model": active, "models": models}
@@ -446,7 +457,10 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         )
 
         shortcut = str(payload.get("shortcut", ""))
-        if not native_record_shortcut_matches(shortcut):
+        is_translation = shortcut.strip().casefold() == "f16"
+        if (is_translation and not Config.translation_shortcut_enabled) or (
+            not native_record_shortcut_matches(shortcut)
+        ):
             return {"accepted": False, "recording": bool(Cosmic.on)}
 
         def toggle() -> None:
@@ -456,9 +470,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
                 from src.transcribe.events import RecordingMode
 
                 launch_task(
-                    RecordingMode.TRANSLATE
-                    if shortcut.casefold() == "f16"
-                    else RecordingMode.POLISH
+                    RecordingMode.TRANSLATE if is_translation else RecordingMode.POLISH
                 )
 
         # Acknowledge queue acceptance immediately so the stdin owner can read
@@ -478,7 +490,11 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
 async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> None:
     if not gui_protocol_enabled():
         return
-    gui_event("protocol_hello", protocol_version=GUI_PROTOCOL_VERSION)
+    gui_event(
+        "protocol_hello",
+        protocol_version=GUI_PROTOCOL_VERSION,
+        translation_shortcut_enabled=Config.translation_shortcut_enabled,
+    )
     loop = asyncio.get_running_loop()
     lines: asyncio.Queue[tuple[str, float, str] | None] = asyncio.Queue()
 

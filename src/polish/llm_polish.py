@@ -17,6 +17,7 @@ from typing import Any, cast
 import yaml
 
 from src.infra.runtime_logging import log_event, log_exception, trace
+from src.pipeline.regex_replace import apply_regex_replacements
 from src.polish.active_textbox_state import (
     ActiveTextBoxState,
     get_active_textbox_state,
@@ -29,6 +30,9 @@ from src.polish.markdown_context import (
 from src.polish.postprocessors import (
     PolishPostprocessContext,
     run_polish_postprocessors,
+)
+from src.polish.postprocessors.duplicate_sentence_end_punctuation import (
+    SENTENCE_END_PUNCTUATION,
 )
 from src.polish.session_constraint import read_session_constraint
 from src.infra.finalized_history import (
@@ -852,7 +856,8 @@ def _format_textbox_context(
 
 
 def _has_usable_caret_offset(captured: TextBoxContext) -> bool:
-    return captured.caret_offset is not None and captured.caret_offset > 0
+    offset = captured.caret_offset
+    return offset is not None and 0 <= offset <= len(captured.text)
 
 
 def _get_nonempty_string(value: object, default: str) -> str:
@@ -1465,6 +1470,23 @@ def _context_rule_values_equal(actual: object, expected: object) -> bool:
     return actual == expected
 
 
+def _has_punctuation_after_caret(captured: TextBoxContext | None) -> bool:
+    if captured is None or (captured.source, captured.caret_source) not in {
+        ("tsf", "tsf_selection"),
+        ("uia_text", "uia_text_pattern2"),
+    }:
+        return False
+
+    caret = captured.caret_offset
+    return (
+        caret is not None
+        and 0 <= caret < len(captured.text)
+        and captured.selection_start in (None, caret)
+        and captured.selection_end in (None, caret)
+        and captured.text[caret] in SENTENCE_END_PUNCTUATION + ".，,、；;：:‼⁇⁈⁉"
+    )
+
+
 def _build_messages(
     prompt: str,
     asr_text: str,
@@ -1479,6 +1501,8 @@ def _build_messages(
     markdown_context: MarkdownContext | None = None,
     context_rule_instructions: list[str] | None = None,
     workspace_symbol_message: str | None = None,
+    *,
+    captured_textbox_context: TextBoxContext | None = None,
 ) -> list[dict[str, str]]:
     messages: list[dict[str, str]] = []
     if prompt.strip():
@@ -1573,6 +1597,19 @@ def _build_messages(
             {
                 "role": "user",
                 "content": textbox_context_prompt,
+            }
+        )
+    if textbox_context is not None and _has_punctuation_after_caret(
+        captured_textbox_context
+    ):
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "# 关于标点符号的特殊警告\n\n"
+                    "检测到用户所在光标后存在现有的标点符号，"
+                    "这意味着你很有可能不需要在返回的内容当中插入标点。请仔细考虑。\n"
+                ),
             }
         )
     messages.append(
@@ -1858,6 +1895,7 @@ async def polish_text(
             context.active_textbox_state,
         ),
         workspace_symbol_message,
+        captured_textbox_context=context.captured_textbox_context,
     )
     state_cfg = context.cfg.get("active_textbox_state", {})
     state_enabled = bool(state_cfg.get("enabled", False))
@@ -2032,7 +2070,7 @@ async def polish_text(
             )
             # Current-line prefix removal is handled by the conservative
             # postprocessor; do not use the legacy arbitrary-overlap helper.
-            return polished_text
+            return apply_regex_replacements(polished_text, stage="polish")
 
         return text
     except Exception:

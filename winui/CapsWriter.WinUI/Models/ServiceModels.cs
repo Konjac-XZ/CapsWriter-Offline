@@ -79,20 +79,6 @@ public sealed class RequestMetricsState
     public double? PolishTtftMs { get; init; }
 }
 
-public sealed class InputDeviceState
-{
-    [JsonPropertyName("id")]
-    public string Id { get; set; } = string.Empty;
-
-    [JsonPropertyName("name")]
-    public string Name { get; set; } = string.Empty;
-
-    [JsonPropertyName("selected")]
-    public bool Selected { get; set; }
-
-    public string DisplayName => Name.Split(" (", 2, StringSplitOptions.None)[0];
-}
-
 public sealed class ServiceState
 {
     [JsonPropertyName("process_id")]
@@ -462,6 +448,23 @@ public sealed class TsfLoadedDllState
         _ => Windows.UI.Color.FromArgb(28, 157, 93, 0),
     });
 }
+
+public sealed record RegexReplacementRule(
+    [property: JsonPropertyName("pattern")] string Pattern,
+    [property: JsonPropertyName("replacement")] string Replacement,
+    [property: JsonPropertyName("enabled")] bool Enabled,
+    [property: JsonPropertyName("ignore_case")] bool IgnoreCase);
+
+public sealed class RegexReplacementRulesState
+{
+    [JsonPropertyName("asr")]
+    public required List<RegexReplacementRule> Asr { get; init; }
+
+    [JsonPropertyName("polish")]
+    public required List<RegexReplacementRule> Polish { get; init; }
+}
+
+internal sealed class RegexRulesConflictException(string message) : InvalidOperationException(message);
 
 public sealed class ConfigurationState
 {

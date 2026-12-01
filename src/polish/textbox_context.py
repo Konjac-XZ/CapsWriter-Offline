@@ -555,11 +555,13 @@ def _get_range_endpoint_offset(
             target_range,
             target_endpoint,
         )
-        prefix_text = _normalize_text(prefix_range.GetText(_MAX_DIRECT_TEXT_CHARS))
+        prefix_text = prefix_range.GetText(_MAX_DIRECT_TEXT_CHARS)
     except Exception:
         return None
 
-    return len(prefix_text or "")
+    if not isinstance(prefix_text, str):
+        return None
+    return len(_normalize_text(prefix_text) or "")
 
 
 def _clamp_offset(offset: int, text: str) -> int:

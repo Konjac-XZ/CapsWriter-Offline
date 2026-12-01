@@ -161,10 +161,40 @@ IPC, and validation details.
    next launch. Model-generated numeric confidence is not used.
    LLM polish also runs two post-processors by default. `smart_quotes.enabled=true` conservatively turns abused straight quotes into Chinese quotes while protecting Markdown code, inline code, URLs, paths, HTML, math, frontmatter, and structured text. `duplicate_sentence_end_punctuation.enabled=true` removes trailing sentence-ending punctuation from the polished result when the captured insertion point is already immediately followed by `。`, `！`, `？`, `…`, or a supported width variant.
    When `textbox_context.enabled=true`, the registered TSF Speech TIP is the preferred context source. It reads a bounded window around the insertion point in a read-only edit session and returns text, caret, selection, and the actual host process without changing the document. If no foreground TIP responds, capture falls back to Windows UI Automation in this order: focused element → `TextPattern` → `ValuePattern` → `LegacyIAccessible`. `textbox_context.max_tokens` limits the attached textbox context with a lightweight token estimate; the default is 600. `tsf_speech_tip_context_timeout_ms` controls the initial TIP/context wait independently from composition ACK timing.
-   F15 records speech for transcription and polishing. F16 records speech for Chinese–English translation with the same LLM model; pressing either key ends the active recording in the mode that started it. Translation uses only the ASR text and `translation_prompt` in `config/polish/polish.yaml`, and falls back to the original ASR text if the LLM is unavailable. F16 is reserved for translation: if `toggle_textbox_context_shortcut` is set to `f16`, its textbox-context action is skipped. Set that shortcut to another key or leave it empty (the current default).
+   F15 records speech for transcription and polishing. F16 opens the WinUI main window. To restore Chinese–English translation on F16, set `[client]` `translation_shortcut_enabled = true` in `config.toml` and restart CapsWriter. With translation enabled, pressing either recording key ends the active recording in the mode that started it. Translation uses the ASR text and `translation_prompt` in `config/polish/polish.yaml` and falls back to the original ASR text if the LLM is unavailable. Set `toggle_textbox_context_shortcut` to a key other than F16 or leave it empty.
    Existing `polish.yaml` files need no migration: CapsWriter supplies a translation prompt when `translation_prompt` is absent. To customize it in a packaged configuration, add `translation_prompt: "Translate the ASR transcript into English or Simplified Chinese; output only the translation."` at the top level, or edit **LLM Translation Prompt** in the Configuration page.
    Set `textbox_context.debug=true` in `config/polish/polish.yaml` to log why each UIA fallback stage succeeded or returned empty text. Context logs record source/host/length but never the captured text.
 - Use `python provider_switch.py --list` to see available providers
+
+### Regex replacement rules
+
+On the **正则替换** page, edits are saved automatically. The ASR and polish lists
+are saved separately and run in list order. The ASR list runs on the complete
+transcript before polishing. The polish list runs on the complete polished text.
+Both lists use Python regular expressions and replacement templates.
+
+Use the CLI from the repository directory in PowerShell, including while the
+desktop app is closed:
+
+~~~powershell
+uv run python scripts/regex_rules.py add asr --pattern '\bfoo\b' --replacement 'bar'
+$rules = uv run python scripts/regex_rules.py list asr | ConvertFrom-Json
+uv run python scripts/regex_rules.py update asr 1 --revision $rules.revision --replacement 'baz'
+$rules = uv run python scripts/regex_rules.py list asr | ConvertFrom-Json
+uv run python scripts/regex_rules.py delete asr 1 --revision $rules.revision
+~~~
+
+Use `polish` in place of `asr` for the other list. `update` changes only the
+fields you supply. Use `--replacement=` to match and remove text, and
+`--no-enabled` or `--no-ignore-case` to turn either option off. The CLI reports
+the list and its revision as JSON. Rule positions start at 1. If the list changes
+before an update or deletion, the command exits with status 3. List the rules
+again and check the target position before retrying.
+
+The CLI and desktop app share `config/regex.yaml`. Writes through either
+interface validate patterns and replacement templates and are committed
+atomically. The running backend picks up changes at the next final replacement
+without a restart.
 
 ## Documentation
 

@@ -24,8 +24,9 @@ public sealed partial class ReflectionPage : Page
     private bool _startingLearning;
     private bool _discardingCorrections;
     private bool _pageLoaded;
-    private double _lastAppliedReflectionCompletion = double.MinValue;
-    private double? _pendingReflectionCompletion;
+    private double? _lastObservedReflectionCompletion;
+    private int? _lastObservedRuleTotal;
+    private bool _ruleRefreshPending;
     private Task? _automaticRuleRefreshTask;
     private bool _showingRuleConflicts;
     private readonly HashSet<int> _deferredRuleConflicts = [];
@@ -49,7 +50,6 @@ public sealed partial class ReflectionPage : Page
     private async void Page_Loaded(object sender, RoutedEventArgs e)
     {
         _pageLoaded = true;
-        double? reflectionCompletion = null;
         if (!_subscribed)
         {
             _client.SnapshotReceived += Client_SnapshotReceived;
@@ -58,12 +58,10 @@ public sealed partial class ReflectionPage : Page
         if (_client.LastSnapshot is { } snapshot)
         {
             Apply(snapshot.Reflection);
-            reflectionCompletion = SuccessfulReflectionCompletion(snapshot.Reflection);
+            _lastObservedReflectionCompletion = SuccessfulReflectionCompletion(snapshot.Reflection);
+            _lastObservedRuleTotal = snapshot.Reflection.Storage?.Rules.Values.Sum();
         }
-        if (await LoadRulesAsync())
-        {
-            AcknowledgeReflectionCompletion(reflectionCompletion);
-        }
+        await LoadRulesAsync();
         await ShowPendingRuleConflictsAsync();
         TryStartAutomaticRuleRefresh();
     }
@@ -72,7 +70,9 @@ public sealed partial class ReflectionPage : Page
     {
         _pageLoaded = false;
         _deferredRuleConflicts.Clear();
-        _pendingReflectionCompletion = null;
+        _lastObservedReflectionCompletion = null;
+        _lastObservedRuleTotal = null;
+        _ruleRefreshPending = false;
         _ruleSearchTimer.Stop();
         if (!_subscribed)
         {
@@ -90,6 +90,10 @@ public sealed partial class ReflectionPage : Page
     private void Client_SnapshotReceived(object? sender, ServiceSnapshot snapshot) =>
         DispatcherQueue.TryEnqueue(() =>
         {
+            if (!_pageLoaded)
+            {
+                return;
+            }
             Apply(snapshot.Reflection);
             QueueAutomaticRuleRefresh(snapshot.Reflection);
         });
@@ -108,14 +112,18 @@ public sealed partial class ReflectionPage : Page
 
     private void QueueAutomaticRuleRefresh(ReflectionState state)
     {
-        if (SuccessfulReflectionCompletion(state) is not double completion
-            || completion <= _lastAppliedReflectionCompletion)
+        if (state.Storage?.Rules.Values.Sum() is int ruleTotal
+            && ruleTotal != _lastObservedRuleTotal)
         {
-            return;
+            _lastObservedRuleTotal = ruleTotal;
+            _ruleRefreshPending = true;
         }
-        _pendingReflectionCompletion = Math.Max(
-            _pendingReflectionCompletion ?? double.MinValue,
-            completion);
+        if (SuccessfulReflectionCompletion(state) is double completion
+            && completion > (_lastObservedReflectionCompletion ?? double.MinValue))
+        {
+            _lastObservedReflectionCompletion = completion;
+            _ruleRefreshPending = true;
+        }
         TryStartAutomaticRuleRefresh();
     }
 
@@ -124,29 +132,24 @@ public sealed partial class ReflectionPage : Page
         if (!_pageLoaded
             || _loadingRules
             || _mutatingRules
-            || _pendingReflectionCompletion is null
-            || _pendingReflectionCompletion <= _lastAppliedReflectionCompletion
+            || !_ruleRefreshPending
             || _automaticRuleRefreshTask is { IsCompleted: false })
         {
             return;
         }
-        _automaticRuleRefreshTask = RefreshRulesAfterReflectionAsync();
+        _automaticRuleRefreshTask = RefreshRulesAutomaticallyAsync();
     }
 
-    private async Task RefreshRulesAfterReflectionAsync()
+    private async Task RefreshRulesAutomaticallyAsync()
     {
         bool restartIfPending = true;
         try
         {
             while (_pageLoaded
                 && !_mutatingRules
-                && _pendingReflectionCompletion is double completion)
+                && _ruleRefreshPending)
             {
-                _pendingReflectionCompletion = null;
-                if (completion <= _lastAppliedReflectionCompletion)
-                {
-                    continue;
-                }
+                _ruleRefreshPending = false;
                 int requestedCount = LearnedRuleRefreshPolicy.GetRequestCount(
                     _allRules.Count,
                     RulePageSize);
@@ -157,16 +160,10 @@ public sealed partial class ReflectionPage : Page
                     preserveLoadedPrefix: true);
                 if (!refreshed)
                 {
-                    if (_pageLoaded)
-                    {
-                        _pendingReflectionCompletion = Math.Max(
-                            _pendingReflectionCompletion ?? double.MinValue,
-                            completion);
-                    }
+                    _ruleRefreshPending = _pageLoaded;
                     restartIfPending = false;
                     break;
                 }
-                AcknowledgeReflectionCompletion(completion);
                 await ShowPendingRuleConflictsAsync();
             }
         }
@@ -177,21 +174,6 @@ public sealed partial class ReflectionPage : Page
             {
                 TryStartAutomaticRuleRefresh();
             }
-        }
-    }
-
-    private void AcknowledgeReflectionCompletion(double? completion)
-    {
-        if (completion is not double value)
-        {
-            return;
-        }
-        _lastAppliedReflectionCompletion = Math.Max(
-            _lastAppliedReflectionCompletion,
-            value);
-        if (_pendingReflectionCompletion <= _lastAppliedReflectionCompletion)
-        {
-            _pendingReflectionCompletion = null;
         }
     }
 
@@ -731,7 +713,7 @@ public sealed partial class ReflectionPage : Page
                 int retainedCount = LearnedRuleRefreshPolicy.GetRetainedPrefixCount(
                     _allRules.Select(rule => rule.Id).ToList(),
                     result.Items.Select(rule => rule.Id).ToList(),
-                    _allRules.Count);
+                    RulePageSize);
                 _allRules = result.Items.Take(retainedCount).ToList();
             }
             else

@@ -332,7 +332,8 @@ def test_native_recording_shortcut_only_replaces_matching_config(monkeypatch) ->
     assert shortcut_handler.native_record_shortcut_matches("f15") is False
 
 
-def test_f16_recording_mode_and_textbox_shortcut_conflict(monkeypatch) -> None:
+@pytest.mark.parametrize("enabled", [True, False])
+def test_f16_recording_mode_and_textbox_shortcut_conflict(monkeypatch, enabled) -> None:
     hooks = {}
     monkeypatch.setattr(
         shortcut_handler.keyboard,
@@ -343,9 +344,16 @@ def test_f16_recording_mode_and_textbox_shortcut_conflict(monkeypatch) -> None:
         shortcut_handler.Config, "toggle_textbox_context_shortcut", "f16"
     )
     monkeypatch.setattr(
+        shortcut_handler.Config, "translation_shortcut_enabled", enabled
+    )
+    monkeypatch.setattr(
         shortcut_handler, "native_record_shortcut_matches", lambda _key=None: False
     )
     shortcut_handler.bond_shortcut()
+
+    if not enabled:
+        assert "f16" not in hooks
+        return
 
     handler, suppress = hooks["f16"]
     assert suppress is True

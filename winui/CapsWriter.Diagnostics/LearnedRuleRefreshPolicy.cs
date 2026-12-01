@@ -23,10 +23,11 @@ public static class LearnedRuleRefreshPolicy
     public static int GetRetainedPrefixCount(
         IReadOnlyCollection<int> previouslyLoadedIds,
         IReadOnlyList<int> refreshedIds,
-        int minimumCount)
+        int pageSize)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(minimumCount);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pageSize);
 
+        int minimumCount = Math.Max(pageSize, previouslyLoadedIds.Count);
         int retainedCount = Math.Min(minimumCount, refreshedIds.Count);
         if (previouslyLoadedIds.Count == 0 || refreshedIds.Count == 0)
         {

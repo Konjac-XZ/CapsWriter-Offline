@@ -56,8 +56,10 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public event EventHandler<TranscriptionFailureEvent>? TranscriptionFailed;
 
     public ServiceSnapshot? LastSnapshot { get; private set; }
+    internal IReadOnlyList<InputDeviceState> CurrentInputDevices => _generation?.InputDevices ?? [];
     public string ConnectionState { get; private set; } = "尚未启动";
     public bool IsRunning => _generation is { Process.HasExited: false };
+    public bool TranslationShortcutEnabled => _generation?.TranslationShortcutEnabled == true;
     public string PreferredGuiLogLevel => _preferredGuiLogLevel;
     public string PreferredFileLogLevel => _preferredFileLogLevel;
     public string PreferredLogLevel => _preferredFileLogLevel;
@@ -361,6 +363,30 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             .Where(item => item.ValueKind == JsonValueKind.String)
             .Select(item => item.GetString() ?? string.Empty)
             .ToArray();
+    }
+
+    public async Task<RegexReplacementRulesState> GetRegexRulesAsync(CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync("get_regex_rules", null, cancellationToken);
+        return result.Deserialize<RegexReplacementRulesState>()
+            ?? throw new InvalidDataException("Python 后端返回了无效的正则替换规则");
+    }
+
+    public async Task SetRegexRulesAsync(
+        string stage,
+        IReadOnlyList<RegexReplacementRule> rules,
+        IReadOnlyList<RegexReplacementRule> expectedRules,
+        CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync(
+            "set_regex_rules", new { stage, rules, expected_rules = expectedRules }, cancellationToken);
+        var confirmed = result.Deserialize<RegexReplacementRulesState>()
+            ?? throw new InvalidDataException("Python 后端返回了无效的正则替换规则");
+        var savedRules = stage == "asr" ? confirmed.Asr : confirmed.Polish;
+        if (!savedRules.SequenceEqual(rules))
+        {
+            throw new InvalidDataException("正则替换规则保存确认失败");
+        }
     }
 
     public async Task<LearnedRulesResult> GetLearnedRulesAsync(
@@ -793,6 +819,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                         throw new InvalidDataException(
                             $"不支持的 Python 后端协议版本 {protocolVersion}；需要版本 2");
                     }
+                    generation.TranslationShortcutEnabled =
+                        root.TryGetProperty("translation_shortcut_enabled", out JsonElement translationEnabled)
+                        && translationEnabled.ValueKind == JsonValueKind.True;
                     generation.HelloAt = DateTimeOffset.UtcNow;
                     SetConnectionState("已连接");
                     AddLog(
@@ -851,6 +880,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                         ServiceSnapshot? snapshot = snapshotElement.Deserialize<ServiceSnapshot>();
                         if (snapshot is not null)
                         {
+                            generation.InputDevices = snapshot.InputDevices;
                             LastSnapshot = snapshot;
                             SnapshotReceived?.Invoke(this, snapshot);
                             SetConnectionState("运行中");
@@ -958,10 +988,18 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         }
 
         string message = "Python 后端拒绝了请求";
-        if (root.TryGetProperty("error", out JsonElement errorElement)
-            && errorElement.TryGetProperty("message", out JsonElement messageElement))
+        if (root.TryGetProperty("error", out JsonElement errorElement))
         {
-            message = messageElement.GetString() ?? message;
+            if (errorElement.TryGetProperty("message", out JsonElement messageElement))
+            {
+                message = messageElement.GetString() ?? message;
+            }
+            if (errorElement.TryGetProperty("type", out JsonElement typeElement)
+                && typeElement.GetString() == "RegexRulesConflictError")
+            {
+                completion.TrySetException(new RegexRulesConflictException(message));
+                return;
+            }
         }
         completion.TrySetException(new InvalidOperationException(message));
     }
@@ -1386,6 +1424,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         public Task? ExitTask { get; set; }
         public Task? OwnerTask { get; set; }
         public DateTimeOffset? HelloAt { get; set; }
+        public volatile IReadOnlyList<InputDeviceState>? InputDevices;
+        public volatile bool TranslationShortcutEnabled;
         public int FailureHandled;
         public int StopStarted;
     }

@@ -9,6 +9,7 @@
     <Compile Include="..\..\winui\CapsWriter.WinUI\ScreenGlowPixels.cs" Link="ScreenGlowPixels.cs" />
     <ProjectReference Include="..\..\winui\CapsWriter.Diagnostics\CapsWriter.Diagnostics.csproj" />
     <Compile Include="..\..\winui\CapsWriter.WinUI\Services\NotifyIconService.cs" Link="NotifyIconService.cs" />
+    <Compile Include="..\..\winui\CapsWriter.WinUI\Models\InputDeviceState.cs" Link="InputDeviceState.cs" />
     <Compile Include="..\..\winui\CapsWriter.WinUI\Services\RepositoryLocator.cs" Link="RepositoryLocator.cs" />
     <Compile Include="..\..\winui\CapsWriter.WinUI\Services\GuiLogFilter.cs" Link="GuiLogFilter.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
@@ -19,6 +20,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\..\winui\CapsWriter.WinUI\Services\MediaButtonReconnectGuard.cs" Link="MediaButtonReconnectGuard.cs" />
+    <Compile Include="..\..\winui\CapsWriter.WinUI\Services\BluetoothRemoteDevice.cs" Link="BluetoothRemoteDevice.cs" />
     <Compile Include="..\..\winui\CapsWriter.WinUI\Services\WasapiKeepAlive.cs" Link="WasapiKeepAlive.cs" />
   </ItemGroup>
 </Project>

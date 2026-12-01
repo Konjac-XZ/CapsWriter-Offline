@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using CapsWriter.Diagnostics;
+using CapsWriter_WinUI.Models;
 
 namespace CapsWriter_WinUI.Services;
 
@@ -21,6 +22,8 @@ internal sealed class NotifyIconService : IDisposable
     private const uint NinSelect = 0x0400;
     private const uint NinKeySelect = 0x0401;
     private const uint MfString = 0x0000;
+    private const uint MfGrayed = 0x0001;
+    private const uint MfChecked = 0x0008;
     private const uint MfSeparator = 0x0800;
     private const uint TpmRightButton = 0x0002;
     private const uint TpmReturnCommand = 0x0100;
@@ -35,8 +38,10 @@ internal sealed class NotifyIconService : IDisposable
     private const uint RestartCommand = 3;
     private const uint RestartApplicationCommand = 4;
     private const uint QuitCommand = 5;
+    private const uint FirstInputDeviceCommand = 100;
 
     private readonly IntPtr _ownerWindowHandle;
+    private readonly Func<IReadOnlyList<InputDeviceState>> _getInputDevices;
     private readonly IntPtr _moduleHandle;
     private readonly string _windowClassName;
     private readonly ushort _windowClassAtom;
@@ -49,14 +54,18 @@ internal sealed class NotifyIconService : IDisposable
     private bool _registrationFailed;
 
     public event Action? ShowRequested;
+    public event Action<string>? InputDeviceRequested;
     public event Action? ReloadProvidersRequested;
     public event Action? RestartBackendRequested;
     public event Action? RestartApplicationRequested;
     public event Action? QuitRequested;
 
-    public NotifyIconService(IntPtr ownerWindowHandle)
+    public NotifyIconService(
+        IntPtr ownerWindowHandle,
+        Func<IReadOnlyList<InputDeviceState>> getInputDevices)
     {
         _ownerWindowHandle = ownerWindowHandle;
+        _getInputDevices = getInputDevices;
         _taskbarCreatedMessage = RegisterWindowMessage("TaskbarCreated");
         _windowProcedure = WindowProc;
         _moduleHandle = GetModuleHandle(null);
@@ -199,9 +208,13 @@ internal sealed class NotifyIconService : IDisposable
         }
         try
         {
+            IReadOnlyList<InputDeviceState> inputDevices = _getInputDevices();
             AppendMenu(menu, MfString, ShowCommand, "显示 CapsWriter");
             AppendMenu(menu, MfSeparator, 0, null);
-            AppendMenu(menu, MfString, ReloadCommand, "重新加载转录服务");
+            AppendInputDeviceSection(menu, inputDevices);
+            AppendMenu(menu, MfSeparator, 0, null);
+            AppendMenu(menu, MfString | MfGrayed, 0, "重启");
+            AppendMenu(menu, MfString, ReloadCommand, "重载转录配置");
             AppendMenu(menu, MfString, RestartCommand, "重启 Python 后端");
             AppendMenu(menu, MfString, RestartApplicationCommand, "重启 CapsWriter");
             AppendMenu(menu, MfSeparator, 0, null);
@@ -232,12 +245,27 @@ internal sealed class NotifyIconService : IDisposable
                 case QuitCommand:
                     QuitRequested?.Invoke();
                     break;
+                case >= FirstInputDeviceCommand when command - FirstInputDeviceCommand < inputDevices.Count:
+                    InputDeviceRequested?.Invoke(inputDevices[(int)(command - FirstInputDeviceCommand)].Id);
+                    break;
             }
             PostMessage(_messageWindowHandle, 0, IntPtr.Zero, IntPtr.Zero);
         }
         finally
         {
             DestroyMenu(menu);
+        }
+    }
+
+    private static void AppendInputDeviceSection(IntPtr menu, IReadOnlyList<InputDeviceState> devices)
+    {
+        AppendMenu(menu, MfString | MfGrayed, 0, "麦克风");
+        for (int index = 0; index < devices.Count; index++)
+        {
+            InputDeviceState device = devices[index];
+            uint flags = MfString | (device.Selected ? MfChecked : 0);
+            AppendMenu(menu, flags, FirstInputDeviceCommand + (uint)index,
+                device.DisplayName.Replace("&", "&&", StringComparison.Ordinal));
         }
     }
 
@@ -391,7 +419,7 @@ internal sealed class NotifyIconService : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool AppendMenu(IntPtr menu, uint flags, uint identifier, string? text);
+    private static extern bool AppendMenu(IntPtr menu, uint flags, nuint identifier, string? text);
 
     [DllImport("user32.dll")]
     private static extern uint TrackPopupMenuEx(

@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<UserControl
+    x:Class="CapsWriter_WinUI.Pages.RegexRuleEditor"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:CapsWriter_WinUI.Pages">
+    <UserControl.Resources>
+        <Style x:Key="ColumnLabelStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
+            <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+        </Style>
+        <Style x:Key="RulePreviewStyle" TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="Consolas" />
+            <Setter Property="MaxLines" Value="1" />
+            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style x:Key="RuleContainerStyle" TargetType="ListViewItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="Padding" Value="0" />
+        </Style>
+    </UserControl.Resources>
+    <Grid RowSpacing="12" SizeChanged="EditorGrid_SizeChanged">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Button
+            x:Name="AddButton"
+            HorizontalAlignment="Right"
+            Click="Add_Click">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <SymbolIcon Symbol="Add" AutomationProperties.AccessibilityView="Raw" />
+                <TextBlock Text="添加规则" />
+            </StackPanel>
+        </Button>
+
+        <Border
+            Grid.Row="1"
+            Background="{ThemeResource LayerFillColorDefaultBrush}"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            BorderThickness="1"
+            CornerRadius="8">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Border
+                    x:Name="ColumnHeader"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1">
+                    <Grid Padding="12,8,12,8" ColumnSpacing="12" AutomationProperties.AccessibilityView="Raw">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="36" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="52" />
+                            <ColumnDefinition Width="32" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Style="{StaticResource ColumnLabelStyle}" Text="顺序" />
+                        <TextBlock Grid.Column="1" Style="{StaticResource ColumnLabelStyle}" Text="正则表达式" />
+                        <TextBlock Grid.Column="2" Style="{StaticResource ColumnLabelStyle}" Text="替换为" />
+                        <TextBlock Grid.Column="3" Style="{StaticResource ColumnLabelStyle}" Text="启用" />
+                    </Grid>
+                </Border>
+                <ListView
+                    x:Name="RulesList"
+                    Grid.Row="1"
+                    AutomationProperties.Name="替换规则"
+                    ContainerContentChanging="RulesList_ContainerContentChanging"
+                    IsItemClickEnabled="True"
+                    ItemClick="RulesList_ItemClick"
+                    ItemContainerStyle="{StaticResource RuleContainerStyle}"
+                    SelectionMode="None">
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="local:RegexRuleRow">
+                            <Border BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
+                                <Grid
+                                    MinHeight="48"
+                                    Padding="12,6,12,6"
+                                    ColumnSpacing="12"
+                                    SizeChanged="RuleGrid_SizeChanged">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="36" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="52" />
+                                        <ColumnDefinition Width="32" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock
+                                        Grid.RowSpan="2"
+                                        VerticalAlignment="Center"
+                                        Style="{StaticResource ColumnLabelStyle}"
+                                        Text="{x:Bind Position, Mode=OneWay}" />
+                                    <TextBlock
+                                        x:Name="PatternText"
+                                        Grid.Column="1"
+                                        Style="{StaticResource RulePreviewStyle}"
+                                        Text="{x:Bind PatternPreview, Mode=OneWay}"
+                                        ToolTipService.ToolTip="{x:Bind PatternPreview, Mode=OneWay}" />
+                                    <Grid x:Name="ReplacementCell" Grid.Column="2" ColumnSpacing="6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock
+                                            x:Name="ReplacementArrow"
+                                            VerticalAlignment="Center"
+                                            AutomationProperties.AccessibilityView="Raw"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Text="→"
+                                            Visibility="Collapsed" />
+                                        <TextBlock
+                                            Grid.Column="1"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource RulePreviewStyle}"
+                                            Text="{x:Bind ReplacementPreview, Mode=OneWay}"
+                                            ToolTipService.ToolTip="{x:Bind ReplacementPreview, Mode=OneWay}" />
+                                    </Grid>
+                                    <ToggleSwitch
+                                        Grid.RowSpan="2"
+                                        Grid.Column="3"
+                                        MinWidth="0"
+                                        VerticalAlignment="Center"
+                                        AutomationProperties.Name="{x:Bind ToggleName, Mode=OneWay}"
+                                        IsOn="{x:Bind Enabled, Mode=TwoWay}"
+                                        OffContent=""
+                                        OnContent="" />
+                                    <Button
+                                        Grid.RowSpan="2"
+                                        Grid.Column="4"
+                                        VerticalAlignment="Center"
+                                        AutomationProperties.Name="{x:Bind MenuName, Mode=OneWay}"
+                                        Click="RowMenu_Click"
+                                        Style="{StaticResource CompactIconButtonStyle}"
+                                        ToolTipService.ToolTip="规则操作">
+                                        <FontIcon FontSize="16" Glyph="&#xE712;" />
+                                    </Button>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+                <StackPanel
+                    x:Name="EmptyState"
+                    Grid.Row="1"
+                    Margin="16"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Spacing="8"
+                    Visibility="Collapsed">
+                    <FontIcon
+                        AutomationProperties.AccessibilityView="Raw"
+                        FontSize="24"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Glyph="&#xE8FD;" />
+                    <TextBlock Style="{StaticResource BodyStrongTextBlockStyle}" Text="暂无规则" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <StackPanel Grid.Row="2" Spacing="8">
+            <InfoBar
+                x:Name="SaveError"
+                IsClosable="False"
+                Severity="Error">
+                <InfoBar.ActionButton>
+                    <Button x:Name="SaveErrorAction" Click="SaveErrorAction_Click" />
+                </InfoBar.ActionButton>
+            </InfoBar>
+            <TextBlock
+                x:Name="SaveStatus"
+                AutomationProperties.LiveSetting="Polite"
+                Style="{StaticResource ColumnLabelStyle}"
+                Visibility="Collapsed" />
+        </StackPanel>
+    </Grid>
+</UserControl>

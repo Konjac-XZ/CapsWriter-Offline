@@ -39,6 +39,7 @@ class ClientConfig(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True, validate_assignment=True)
 
     speech_recognition_shortcut: str = ""
+    translation_shortcut_enabled: bool = True
     toggle_textbox_context_shortcut: str = ""
     threshold: float = 0.0
     trim_long_pauses: bool = True

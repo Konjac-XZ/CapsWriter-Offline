@@ -68,6 +68,7 @@ def test_native_toggle_does_not_block_audio_loop_and_preserves_order(
     )
     monkeypatch.setattr(shortcut_handler, "launch_task", launch)
     monkeypatch.setattr(shortcut_handler, "finish_task", finish)
+    monkeypatch.setattr(shortcut_handler.Config, "translation_shortcut_enabled", True)
     monkeypatch.setattr(service.Cosmic, "on", False)
 
     async def scenario() -> None:
@@ -94,6 +95,21 @@ def test_native_toggle_does_not_block_audio_loop_and_preserves_order(
 
     assert [name for name, _thread in calls] == ["start", "stop"]
     assert calls[0][1] == calls[1][1] != loop_thread
+
+
+def test_disabled_translation_shortcut_rejects_native_recording(monkeypatch):
+    actions = []
+    monkeypatch.setattr(shortcut_handler.Config, "translation_shortcut_enabled", False)
+    monkeypatch.setenv("CAPSWRITER_NATIVE_HOTKEY", "f15,f16")
+    monkeypatch.setattr(shortcut_handler, "queue_recording_action", actions.append)
+    monkeypatch.setattr(service.Cosmic, "on", True)
+
+    result = asyncio.run(
+        service._dispatch_command("toggle_recording", {"shortcut": "F16"})
+    )
+
+    assert result == {"accepted": False, "recording": True}
+    assert not actions
 
 
 def test_failed_native_action_does_not_kill_worker(recording_worker):

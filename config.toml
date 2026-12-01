@@ -4,6 +4,9 @@
 speech_recognition_shortcut = "f15"
 # 控制录音的快捷键，默认是 "caps lock"
 
+translation_shortcut_enabled = false
+# 为 false 时，WinUI 的 F16 打开主界面；改为 true 并重启可恢复 F16 翻译
+
 toggle_textbox_context_shortcut = ""
 # 快速切换 LLM 润色时是否附加当前文本框上下文；设为空字符串可禁用
 

@@ -1,8 +1,10 @@
+import asyncio
 import json
 import unittest
 from unittest.mock import patch
 
 import httpx
+import pytest
 
 from src.polish.llm_polish import (
     _build_messages,
@@ -13,6 +15,77 @@ from src.polish.llm_polish import (
     _truncate_textbox_context,
 )
 from src.polish.textbox_context import TextBoxContext
+
+
+@pytest.mark.parametrize(
+    ("text", "caret", "selection_end", "source", "caret_source", "enabled", "warn"),
+    [
+        ("前文！后文", 2, 2, "tsf", "tsf_selection", True, True),
+        ("?后文", 0, 0, "tsf", "tsf_selection", True, True),
+        ("前文，后文", 2, 2, "tsf", "tsf_selection", True, True),
+        ("前文.", 2, 2, "uia_text", "uia_text_pattern2", True, True),
+        ("前文 ？", 2, 2, "tsf", "tsf_selection", True, False),
+        ("前文", 2, 2, "tsf", "tsf_selection", True, False),
+        ("前文A？", 2, 2, "tsf", "tsf_selection", True, False),
+        ("前文！后文", 2, 3, "tsf", "tsf_selection", True, False),
+        ("前文！", 2, 2, "uia_text", "uia_selection_fallback", True, False),
+        ("前文！", 2, 2, "tsf", "tsf_selection", False, False),
+    ],
+)
+def test_polish_request_warns_about_punctuation_immediately_after_caret(
+    monkeypatch, text, caret, selection_end, source, caret_source, enabled, warn
+):
+    from src.polish import llm_polish
+
+    cfg = {
+        "enabled": True,
+        "model": "openai/test-model",
+        "textbox_context": {"enabled": enabled, "max_chars": 1},
+    }
+    captured = TextBoxContext(
+        text=text,
+        source=source,
+        caret_source=caret_source,
+        caret_offset=caret,
+        selection_start=caret,
+        selection_end=selection_end,
+    )
+    monkeypatch.setattr(llm_polish, "_cfg", lambda: cfg)
+    monkeypatch.setattr(llm_polish, "_get_env", lambda _name, default=None: default)
+    monkeypatch.setattr(llm_polish, "get_recent_vision_context_summary", lambda: None)
+    monkeypatch.setattr(llm_polish, "get_finalized_history", lambda: [])
+    monkeypatch.setattr("src.infra.user_lexicon.get_lexicon_user_message", lambda: None)
+    monkeypatch.setattr(
+        "src.polish.providers.litellm_provider.acompletion", _mock_acompletion
+    )
+    monkeypatch.setattr(
+        _MockAsyncClient,
+        "stream_lines",
+        ['data: {"choices":[{"delta":{"content":"润色后文本"}}]}', "data: [DONE]"],
+    )
+    monkeypatch.setattr(_MockAsyncClient, "stream_error", None)
+    monkeypatch.setattr(_MockAsyncClient, "sent_stream_json", None)
+    context = llm_polish._prepare_polish_request_context(
+        captured_textbox_context=captured, textbox_context_prepared=True
+    )
+
+    result = asyncio.run(llm_polish.polish_text("原文", prepared_context=context))
+    assert result == "润色后文本"
+    request = _MockAsyncClient.sent_stream_json
+    assert request is not None
+    messages = request["messages"]
+    warning = {
+        "role": "user",
+        "content": (
+            "# 关于标点符号的特殊警告\n\n"
+            "检测到用户所在光标后存在现有的标点符号，"
+            "这意味着你很有可能不需要在返回的内容当中插入标点。请仔细考虑。\n"
+        ),
+    }
+    assert (warning in messages) == warn
+    if warn:
+        assert messages[-2] == warning
+    assert messages[-1]["content"].startswith("# 待校对内容")
 
 
 class _MockAsyncClient:
@@ -220,7 +293,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
         self.assertIn("<|caret|>", text)
         self.assertIn("光标附近", text)
 
-    def test_caret_at_start_uses_plain_context_without_marker(self) -> None:
+    def test_caret_at_start_adds_marker_before_text(self) -> None:
         captured = TextBoxContext(
             text="abcdef",
             source="uia_text",
@@ -232,8 +305,18 @@ class TextboxContextFormattingTest(unittest.TestCase):
         text, truncated = _format_textbox_context(captured, 100)
 
         self.assertFalse(truncated)
-        self.assertEqual(text, "abcdef")
-        self.assertNotIn("<|caret|>", text)
+        self.assertEqual(text, "<|caret|>abcdef")
+
+    def test_missing_or_out_of_bounds_caret_uses_plain_context(self) -> None:
+        for offset in (None, -1, 7):
+            with self.subTest(offset=offset):
+                captured = TextBoxContext(
+                    text="abcdef", source="uia_text", caret_offset=offset
+                )
+
+                self.assertEqual(
+                    _format_textbox_context(captured, 100), ("abcdef", False)
+                )
 
     def test_plain_context_uses_reference_prompt_without_caret_language(self) -> None:
         with patch(

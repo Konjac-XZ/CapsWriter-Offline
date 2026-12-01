@@ -1,8 +1,11 @@
 import logging
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
 
 from src.polish.textbox_context import (
     _UiaTextResult,
+    _get_range_endpoint_offset,
     get_active_textbox_context,
     has_meaningful_textbox_text,
 )
@@ -30,6 +33,18 @@ def test_invisible_only_text_is_not_meaningful():
 def test_visible_text_remains_meaningful():
     for text in ("上下文", "...", "👩\u200d💻"):
         assert has_meaningful_textbox_text(text)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected_offset"), [("", 0), ("前文", 2), (None, None)]
+)
+def test_uia_range_distinguishes_empty_prefix_from_missing_text(
+    prefix, expected_offset
+):
+    document_range = Mock()
+    document_range.Clone.return_value.GetText.return_value = prefix
+
+    assert _get_range_endpoint_offset(document_range, Mock(), 0) == expected_offset
 
 
 def test_uia_does_not_return_invisible_only_context():

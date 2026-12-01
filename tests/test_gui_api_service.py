@@ -541,6 +541,7 @@ def test_tsf_outdated_host_restart_excludes_requesting_winui(monkeypatch):
 
 def test_command_loop_emits_correlated_result(monkeypatch):
     events = []
+    monkeypatch.setattr(service.Config, "translation_shortcut_enabled", False)
     monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")
     monkeypatch.setattr(
         service.sys,
@@ -559,7 +560,10 @@ def test_command_loop_emits_correlated_result(monkeypatch):
     with pytest.raises(RuntimeError, match="owner channel closed"):
         asyncio.run(service.run_gui_command_loop())
 
-    assert events[0] == ("protocol_hello", {"protocol_version": 2})
+    assert events[0] == (
+        "protocol_hello",
+        {"protocol_version": 2, "translation_shortcut_enabled": False},
+    )
     assert events[1][0] == "command_result"
     assert events[1][1]["request_id"] == "abc"
     assert events[1][1]["ok"] is True

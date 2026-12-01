@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="CapsWriter_WinUI.Pages.RegexReplacementsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:CapsWriter_WinUI.Pages"
+    Loaded="Page_Loaded"
+    Unloaded="Page_Unloaded"
+    NavigationCacheMode="Required">
+    <Grid MaxWidth="1080" Padding="28,20,28,28" RowSpacing="10">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="正则替换" />
+        <InfoBar x:Name="LoadStatusBar" Grid.Row="1" IsClosable="False">
+            <InfoBar.ActionButton>
+                <Button x:Name="RetryButton" Click="Retry_Click" Content="重试" />
+            </InfoBar.ActionButton>
+        </InfoBar>
+
+        <Pivot Grid.Row="2">
+            <PivotItem Header="ASR 识别" Margin="0,8,0,0">
+                <local:RegexRuleEditor x:Name="AsrEditor" IsEnabled="False" Tag="asr" />
+            </PivotItem>
+            <PivotItem Header="润色" Margin="0,8,0,0">
+                <local:RegexRuleEditor x:Name="PolishEditor" IsEnabled="False" Tag="polish" />
+            </PivotItem>
+        </Pivot>
+    </Grid>
+</Page>

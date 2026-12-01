@@ -17,7 +17,7 @@ from src.infra.cosmic import Cosmic
 from src.infra.daily_input_stats import record_input_characters
 from src.infra.gui_output import gui_event, gui_log_event
 from src.infra.runtime_logging import log_event, log_exception
-from src.pipeline.regex_replace import regex_replace
+from src.pipeline.regex_replace import apply_regex_replacements
 from src.pipeline.type_result import type_result
 from src.pipeline.write_md import write_md
 from src.polish.llm_polish import (
@@ -158,7 +158,6 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     if event.timing is None:
         raise RuntimeError("Final transcription event is missing timing")
     raw_asr = event.text
-    text = raw_asr
     log_event(
         logger,
         "INFO",
@@ -167,6 +166,17 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         task_id=event.task_id,
         chars=len(raw_asr),
     )
+    asr_text = apply_regex_replacements(raw_asr, stage="asr")
+    if not asr_text.strip():
+        from src.audio.send_audio import _cancel_warmup_before_request
+
+        if event.polish_prefetch_task is not None:
+            event.polish_prefetch_task.cancel()
+        await _cancel_warmup_before_request(event.polish_warmup_task, stage="polish")
+        await _cancel_composition(tsf_bridge, event.task_id)
+        return
+
+    text = asr_text
     polish_started = time.monotonic()
     translation_requested = event.recording_mode is RecordingMode.TRANSLATE
     polish_requested = should_polish_text(text)
@@ -270,32 +280,33 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 logger,
                 "WARNING",
                 "polish.request_failed",
-                "文本润色失败，改用原始识别结果",
+                "文本润色失败，改用识别结果",
                 exc,
                 task_id=event.task_id,
             )
-            text = raw_asr
+            text = asr_text
         finally:
             polish_request_completed = time.monotonic()
             await revision_stream.close(flush=False)
             if Cosmic.active_polish_task is polish_task:
                 Cosmic.active_polish_task = None
-    text = pangu.spacing_text(regex_replace(text))
+    text = pangu.spacing_text(text)
     text = _apply_final_output_constraints(
         text,
         strip_trailing_sentence_punctuation=strip_trailing_sentence_punctuation,
     )
     polish_elapsed = time.monotonic() - polish_started if polish_requested else 0.0
-    if strip_trailing_sentence_punctuation and not text:
+    if not text.strip():
         await _cancel_composition(tsf_bridge, event.task_id)
-        log_event(
-            logger,
-            "WARNING",
-            "delivery.final_output_suppressed",
-            "应用上下文规则后，最终输出已被抑制",
-            task_id=event.task_id,
-            constraint="strip_trailing_sentence_punctuation",
-        )
+        if strip_trailing_sentence_punctuation:
+            log_event(
+                logger,
+                "WARNING",
+                "delivery.final_output_suppressed",
+                "应用上下文规则后，最终输出已被抑制",
+                task_id=event.task_id,
+                constraint="strip_trailing_sentence_punctuation",
+            )
         return
     if polish_succeeded:
         log_event(

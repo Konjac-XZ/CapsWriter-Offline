@@ -101,6 +101,7 @@ def test_revision_only_updates_tsf_composition(monkeypatch):
     bridge = FakeBridge(begin=False)
     typed = []
     monkeypatch.setattr(pipeline, "type_result", lambda text: typed.append(text))
+    monkeypatch.setattr(pipeline, "apply_regex_replacements", pytest.fail)
     _run_one(
         monkeypatch,
         TranscriptionRevisionEvent(
@@ -250,7 +251,9 @@ def test_translation_follows_polish_and_records_only_polished_fallback(
     monkeypatch.setattr(
         pipeline, "record_input_characters", lambda *_args, **_kwargs: None
     )
-    monkeypatch.setattr(pipeline, "regex_replace", lambda text: text)
+    monkeypatch.setattr(
+        pipeline, "apply_regex_replacements", lambda text, *, stage: text
+    )
     monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
     monkeypatch.setattr(
@@ -351,7 +354,12 @@ def test_translation_uses_cleaned_asr_without_successful_polishing(
         raise RuntimeError("polishing provider failed")
 
     monkeypatch.setattr(pipeline, "polish_text", polish)
-    monkeypatch.setattr(pipeline, "regex_replace", lambda _text: "cleaned source")
+
+    def replace_asr(text, *, stage):
+        assert (text, stage) == ("raw source", "asr")
+        return "cleaned source"
+
+    monkeypatch.setattr(pipeline, "apply_regex_replacements", replace_asr)
     monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(pipeline.Config, "save_audio", False)
     monkeypatch.setattr(pipeline.Config, "save_markdown", False)
@@ -416,7 +424,9 @@ def test_context_rule_guards_success_and_provider_fallback(
 
     monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
     monkeypatch.setattr(pipeline, "polish_text", fake_polish)
-    monkeypatch.setattr(pipeline, "regex_replace", lambda text: text)
+    monkeypatch.setattr(
+        pipeline, "apply_regex_replacements", lambda text, *, stage: text
+    )
     monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(
         pipeline, "record_input_characters", lambda *_args, **_kwargs: None
@@ -443,13 +453,18 @@ def test_context_rule_guards_success_and_provider_fallback(
     assert Cosmic.last_request_final_text == expected
 
 
-def test_empty_constrained_output_is_cancelled_without_side_effects(monkeypatch):
+@pytest.mark.parametrize("empty_stage", ["asr", "polish", "constraint"])
+def test_empty_final_output_is_cancelled_without_side_effects(monkeypatch, empty_stage):
     now = time.time()
     bridge = FakeBridge()
     recorded = []
     played = []
+    polished = []
 
     async def fake_polish(_text, **kwargs):
+        polished.append(1)
+        if empty_stage == "polish":
+            return ""
         context = type(
             "RequestContext",
             (),
@@ -464,7 +479,11 @@ def test_empty_constrained_output_is_cancelled_without_side_effects(monkeypatch)
 
     monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
     monkeypatch.setattr(pipeline, "polish_text", fake_polish)
-    monkeypatch.setattr(pipeline, "regex_replace", lambda text: text)
+    monkeypatch.setattr(
+        pipeline,
+        "apply_regex_replacements",
+        lambda text, *, stage: "" if empty_stage == "asr" else text,
+    )
     monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(
         pipeline,
@@ -492,6 +511,7 @@ def test_empty_constrained_output_is_cancelled_without_side_effects(monkeypatch)
         bridge,
     )
 
+    assert polished == ([] if empty_stage == "asr" else [1])
     assert bridge.commits == []
     assert bridge.cancels == ["task-empty"]
     assert recorded == [] and played == []
@@ -637,7 +657,7 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
     bridge = OrderedBridge()
 
     async def fake_polish(
-        _text,
+        text,
         *,
         on_text=None,
         on_symbol_retrieval_start=None,
@@ -647,6 +667,7 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
         assert on_text is not None
         assert on_symbol_retrieval_start is not None
         assert on_request_ready is not None
+        assert text == "替换后的 ASR 原文"
         assert overlay_events == []
         on_symbol_retrieval_start()
         on_request_ready()
@@ -668,7 +689,12 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
     monkeypatch.setattr(
         pipeline, "record_finalized_text", lambda *_args, **_kwargs: None
     )
-    monkeypatch.setattr(pipeline, "regex_replace", lambda text: text)
+
+    def replace_asr(text, *, stage):
+        assert (text, stage) == ("最终 ASR 原文", "asr")
+        return "替换后的 ASR 原文"
+
+    monkeypatch.setattr(pipeline, "apply_regex_replacements", replace_asr)
     monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(pipeline.Config, "save_audio", False)
     monkeypatch.setattr(pipeline.Config, "save_markdown", False)
@@ -686,7 +712,7 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
 
     assert bridge.order[0] == (
         "revision",
-        "最终 ASR 原文",
+        "替换后的 ASR 原文",
         CompositionStyle.TRANSCRIPTION,
     )
     polishing = [

@@ -166,7 +166,7 @@ def test_reflection_payload_includes_asr_only_for_source_diagnosis():
     )
 
     messages = _build_reflection_messages([event], 1000)
-    payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+    payload = json.loads(messages[1]["content"])
 
     assert payload[0]["asr_text"] == "Type Strip"
     assert payload[0]["polish_textbox_context"] == "已有段落<|caret|>"
@@ -174,13 +174,13 @@ def test_reflection_payload_includes_asr_only_for_source_diagnosis():
     assert payload[0]["committed_text"] == "Type Skript"
     assert payload[0]["corrected_text"] == "TypeScript"
     prompt = messages[0]["content"]
-    assert "唯一直接证据是 committed_text 到 corrected_text" in prompt
-    assert "不得从中单独提取规则" in prompt
+    assert "`committed_text` 与 `corrected_text`（核心证据）" in prompt
+    assert "严禁**从中单独提取规则" in prompt
     assert "content_revision" in prompt
-    assert "单纯标点变化" in prompt
-    assert '"classification":"rule|content_revision|discard|ambiguous"' in prompt
-    assert '"rule":null' in prompt
-    assert "不要输出 kind" in prompt
+    assert "单纯的标点变化" in prompt
+    assert '"classification": "rule|content_revision|discard|ambiguous"' in prompt
+    assert '"rule": null' in prompt
+    assert "输出 `kind`、`confidence`" in prompt
 
 
 def test_reflection_retry_includes_safe_previous_failure():
@@ -191,12 +191,12 @@ def test_reflection_retry_includes_safe_previous_failure():
     )
 
     messages = _build_reflection_messages([event], 1000)
-    payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+    payload = json.loads(messages[1]["content"])
 
     assert payload[0]["previous_failure"] == (
         "ValueError: reflection response must contain a results array"
     )
-    assert "只帮助修正响应格式" in messages[0]["content"]
+    assert "仅用于帮助你修正本次响应格式" in messages[0]["content"]
 
 
 def test_reflection_request_rejects_multiple_correction_events():
@@ -331,7 +331,7 @@ def test_process_batch_sends_only_non_truncated_events_to_provider(monkeypatch):
 
     class FakeProvider:
         async def complete(self, request):
-            payload = json.loads(request.messages[1]["content"].split("\n", 1)[1])
+            payload = json.loads(request.messages[1]["content"])
             requested_event_ids.append(payload[0]["event_id"])
             return PolishCompletionResult(
                 _response(payload[0]["event_id"], payload[0]["event_revision"]),
@@ -653,7 +653,7 @@ def test_process_batch_runs_eight_single_event_requests_concurrently(monkeypatch
                 all_started.set()
             try:
                 await release_requests.wait()
-                payload = json.loads(request.messages[1]["content"].split("\n", 1)[1])
+                payload = json.loads(request.messages[1]["content"])
                 event = payload[0]
                 return PolishCompletionResult(
                     json.dumps(
@@ -703,8 +703,7 @@ def test_process_batch_runs_eight_single_event_requests_concurrently(monkeypatch
     assert len(requests) == 8
     assert max_active_requests == 8
     assert all(
-        len(json.loads(request.messages[1]["content"].split("\n", 1)[1])) == 1
-        for request in requests
+        len(json.loads(request.messages[1]["content"])) == 1 for request in requests
     )
 
 

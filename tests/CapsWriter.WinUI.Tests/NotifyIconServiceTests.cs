@@ -12,7 +12,7 @@ public sealed class NotifyIconServiceTests
     {
         // Exercise real user32/shell32 registration on one thread with its own
         // message pump. No Explorer restart or changes to the running app needed.
-        using NotifyIconService service = new(IntPtr.Zero);
+        using NotifyIconService service = new(IntPtr.Zero, () => []);
         IntPtr window = FindWindow($"CapsWriter.NotifyIcon.{Environment.ProcessId}", null);
         Assert.NotEqual(IntPtr.Zero, window);
         bool topLevel = false;

@@ -64,8 +64,12 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
-        _notifyIcon = new NotifyIconService(WinRT.Interop.WindowNative.GetWindowHandle(this));
+        PythonServiceClient client = ((App)Application.Current).ServiceClient;
+        _notifyIcon = new NotifyIconService(
+            WinRT.Interop.WindowNative.GetWindowHandle(this),
+            () => client.CurrentInputDevices);
         _notifyIcon.ShowRequested += ShowFromTray;
+        _notifyIcon.InputDeviceRequested += deviceId => _ = SetInputDeviceFromTrayAsync(deviceId);
         _notifyIcon.ReloadProvidersRequested += () => _ = ReloadProvidersFromTrayAsync();
         _notifyIcon.RestartBackendRequested += () => _ = RestartBackendFromTrayAsync();
         _notifyIcon.RestartApplicationRequested += RestartApplicationFromTray;
@@ -115,13 +119,29 @@ public sealed partial class MainWindow : Window
         SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
     }
 
+    private async Task SetInputDeviceFromTrayAsync(string deviceId)
+    {
+        PythonServiceClient client = ((App)Application.Current).ServiceClient;
+        try
+        {
+            await client.SetInputDeviceAsync(deviceId);
+        }
+        catch (Exception exception)
+        {
+            client.ReportLocalException(
+                "tray.input_device_switch_failed",
+                "从托盘切换麦克风失败",
+                exception);
+        }
+    }
+
     private async Task ReloadProvidersFromTrayAsync()
     {
         try
         {
             await ((App)Application.Current).ServiceClient.ReloadProvidersAsync();
             ((App)Application.Current).ServiceClient.ReportLocalLog(
-                "已重新加载转录服务配置",
+                "已重载转录配置",
                 "INFO",
                 "provider.reload_completed");
         }
@@ -129,7 +149,7 @@ public sealed partial class MainWindow : Window
         {
             ((App)Application.Current).ServiceClient.ReportLocalException(
                 "provider.reload_failed",
-                "重新加载转录服务失败",
+                "重载转录配置失败",
                 exception);
         }
     }
@@ -172,6 +192,7 @@ public sealed partial class MainWindow : Window
             {
                 "home" => typeof(HomePage),
                 "configuration" => typeof(ConfigurationPage),
+                "regex_replacements" => typeof(RegexReplacementsPage),
                 "reflection" => typeof(ReflectionPage),
                 "tsf" => typeof(TsfPage),
                 "bluetooth_remote" => typeof(BluetoothRemotePage),
@@ -297,7 +318,15 @@ public sealed partial class MainWindow : Window
         }
         else if (id == F16HotkeyId)
         {
-            _ = ((App)Application.Current).ServiceClient.ToggleRecordingAsync("f16");
+            PythonServiceClient client = ((App)Application.Current).ServiceClient;
+            if (client.TranslationShortcutEnabled)
+            {
+                _ = client.ToggleRecordingAsync("f16");
+            }
+            else
+            {
+                ShowWindow();
+            }
         }
     }
 
