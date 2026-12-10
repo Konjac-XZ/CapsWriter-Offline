@@ -22,6 +22,7 @@ from src.infra.daily_input_stats import get_today_input_usage
 from src.infra.finalized_history import load_finalized_history
 from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import (
+    LoggingSession,
     get_runtime_file_log_level,
     get_runtime_gui_log_level,
     get_runtime_log_level,
@@ -501,6 +502,7 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
     gui_event(
         "protocol_hello",
         protocol_version=GUI_PROTOCOL_VERSION,
+        process_id=os.getpid(),
         translation_shortcut_enabled=Config.translation_shortcut_enabled,
     )
     loop = asyncio.get_running_loop()
@@ -625,17 +627,26 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
             )
 
 
-async def publish_gui_snapshots(interval_seconds: float = 1.0) -> None:
+async def publish_gui_snapshots(
+    interval_seconds: float = 1.0, *, logging_session: LoggingSession | None = None
+) -> None:
     if not gui_protocol_enabled():
         return
-    previous = ""
+    previous: dict[str, object] | None = None
+    previous_health: dict[str, str] | None = None
     while True:
+        if logging_session is not None:
+            health = {
+                name: status.state for name, status in logging_session.health.items()
+            }
+            if health != previous_health:
+                gui_event("logging_health", channels=health)
+                previous_health = health
         try:
             snapshot = await asyncio.to_thread(build_service_snapshot)
-            serialized = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
-            if serialized != previous:
+            if snapshot != previous:
                 gui_event("service_snapshot", snapshot=snapshot)
-                previous = serialized
+                previous = snapshot
         except Exception as exc:  # noqa: BLE001 - diagnostics must not stop the client
             gui_event(
                 "service_snapshot_error",

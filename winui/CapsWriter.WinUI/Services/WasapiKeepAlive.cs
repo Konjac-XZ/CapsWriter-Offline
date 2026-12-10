@@ -103,29 +103,21 @@ internal sealed class WasapiKeepAlive : IDisposable
             using Worker worker = new(_changed, Publish, () => _renderEnabled,
                 () => OutputDeviceChanged?.Invoke());
             WaitHandle[] events = [_stop, _changed];
-            int previousError = 0;
             while (!_stop.WaitOne(0))
             {
+                int retryDelay = Timeout.Infinite;
                 try
                 {
                     worker.Tick();
-                    previousError = 0;
                 }
                 catch (Exception exception)
                 {
                     worker.Recover();
-                    previousError = exception.HResult;
-                    Publish(new(false, null, previousError));
+                    Publish(new(false, null, exception.HResult));
+                    retryDelay = 1_000;
                 }
 
-                if (previousError != 0)
-                {
-                    _stop.WaitOne(1_000);
-                }
-                else
-                {
-                    WaitHandle.WaitAny(events, worker.DelayMilliseconds);
-                }
+                WaitHandle.WaitAny(events, retryDelay);
             }
         }
         finally
@@ -161,26 +153,26 @@ internal sealed class WasapiKeepAlive : IDisposable
         private const uint ClsctxAll = 23;
         private const uint AudclntSharemodeShared = 0;
         private const uint AudclntStreamflagsNopersist = 0x00080000;
-        private const uint AudclntBufferflagsSilent = 0x00000002;
         private const long BufferDuration = 10_000_000;
 
         private static readonly Guid AudioClientId =
             new("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
-        private static readonly Guid AudioRenderClientId =
-            new("F294ACFC-3146-4483-A7BF-ADDCA7C260E2");
+        private static readonly Guid AudioSessionControlId =
+            new("F4B1A599-7266-4319-A8CA-E70ACB11E8CD");
         private static readonly Guid AudioEndpointVolumeId =
             new("5CDF2C82-841E-4546-9722-0CF74078229A");
 
         private readonly Notifications _notifications;
+        private readonly EventWaitHandle _changed;
         private readonly Action<WasapiKeepAliveState> _publish;
         private readonly Func<bool> _renderEnabled;
         private IMMDeviceEnumerator? _enumerator;
         private IMMDevice? _device;
         private IAudioEndpointVolume? _volume;
         private IAudioClient? _client;
-        private IAudioRenderClient? _render;
+        private IAudioSessionControl? _sessionControl;
+        private SessionNotifications? _sessionNotifications;
         private string? _deviceId;
-        private uint _frames;
         private bool _started;
         private bool _registered;
 
@@ -188,11 +180,10 @@ internal sealed class WasapiKeepAlive : IDisposable
             Func<bool> renderEnabled, Action outputDeviceChanged)
         {
             _notifications = new(changed, outputDeviceChanged);
+            _changed = changed;
             _publish = publish;
             _renderEnabled = renderEnabled;
         }
-
-        public int DelayMilliseconds { get; private set; } = 1_000;
 
         public void Tick()
         {
@@ -246,11 +237,14 @@ internal sealed class WasapiKeepAlive : IDisposable
                     return;
                 }
 
+                if (_sessionNotifications?.Disconnected == true)
+                {
+                    StopStream();
+                }
                 if (!_started)
                 {
                     StartStream();
                 }
-                Fill();
                 _publish(new(true, _deviceId, null));
             }
             finally
@@ -301,7 +295,6 @@ internal sealed class WasapiKeepAlive : IDisposable
                 Check(_client.GetMixFormat(out IntPtr format));
                 try
                 {
-                    WaveFormat waveFormat = Marshal.PtrToStructure<WaveFormat>(format);
                     Check(_client.Initialize(
                         AudclntSharemodeShared,
                         AudclntStreamflagsNopersist,
@@ -309,24 +302,20 @@ internal sealed class WasapiKeepAlive : IDisposable
                         0,
                         format,
                         IntPtr.Zero));
-                    Check(_client.GetBufferSize(out _frames));
-                    if (waveFormat.SamplesPerSecond == 0 || _frames == 0)
-                    {
-                        Marshal.ThrowExceptionForHR(unchecked((int)0x8000FFFF));
-                    }
-                    DelayMilliseconds = Math.Max(
-                        1,
-                        (int)((ulong)_frames * 1_000 / waveFormat.SamplesPerSecond / 4));
                 }
                 finally
                 {
                     CoTaskMemFree(format);
                 }
 
-                Guid renderClientId = AudioRenderClientId;
-                Check(_client.GetService(ref renderClientId, out object renderClient));
-                _render = (IAudioRenderClient)renderClient;
-                Fill();
+                Guid sessionControlId = AudioSessionControlId;
+                Check(_client.GetService(ref sessionControlId, out object sessionControl));
+                _sessionControl = (IAudioSessionControl)sessionControl;
+                SessionNotifications notifications = new(_changed);
+                Check(_sessionControl.RegisterAudioSessionNotification(notifications));
+                _sessionNotifications = notifications;
+
+                // Keep the stream started without submitting any audio frames.
                 Check(_client.Start());
                 _started = true;
             }
@@ -337,34 +326,20 @@ internal sealed class WasapiKeepAlive : IDisposable
             }
         }
 
-        private void Fill()
-        {
-            Check(_client!.GetCurrentPadding(out uint padding));
-            if (padding > _frames)
-            {
-                Marshal.ThrowExceptionForHR(unchecked((int)0x8000FFFF));
-            }
-            uint available = _frames - padding;
-            if (available == 0)
-            {
-                return;
-            }
-
-            Check(_render!.GetBuffer(available, out _));
-            Check(_render.ReleaseBuffer(available, AudclntBufferflagsSilent));
-        }
-
         private void StopStream()
         {
+            if (_sessionNotifications is not null)
+            {
+                _sessionControl!.UnregisterAudioSessionNotification(_sessionNotifications);
+                _sessionNotifications = null;
+            }
+            ReleaseCom(_sessionControl);
+            _sessionControl = null;
             if (_started)
             {
                 _client?.Stop();
             }
             _started = false;
-            _frames = 0;
-            DelayMilliseconds = 1_000;
-            ReleaseCom(_render);
-            _render = null;
             ReleaseCom(_client);
             _client = null;
         }
@@ -428,18 +403,6 @@ internal sealed class WasapiKeepAlive : IDisposable
     {
         public Guid FormatId;
         public uint PropertyId;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 2)]
-    private struct WaveFormat
-    {
-        public ushort FormatTag;
-        public ushort Channels;
-        public uint SamplesPerSecond;
-        public uint AverageBytesPerSecond;
-        public ushort BlockAlign;
-        public ushort BitsPerSample;
-        public ushort ExtraSize;
     }
 
     [ComImport]
@@ -620,15 +583,85 @@ internal sealed class WasapiKeepAlive : IDisposable
     }
 
     [ComImport]
-    [Guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2")]
+    [Guid("F4B1A599-7266-4319-A8CA-E70ACB11E8CD")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioRenderClient
+    private interface IAudioSessionControl
     {
         [PreserveSig]
-        int GetBuffer(uint framesRequested, out IntPtr data);
+        int GetState(out int state);
 
         [PreserveSig]
-        int ReleaseBuffer(uint framesWritten, uint flags);
+        int GetDisplayName(out IntPtr name);
+
+        [PreserveSig]
+        int SetDisplayName(IntPtr name, IntPtr eventContext);
+
+        [PreserveSig]
+        int GetIconPath(out IntPtr path);
+
+        [PreserveSig]
+        int SetIconPath(IntPtr path, IntPtr eventContext);
+
+        [PreserveSig]
+        int GetGroupingParam(out Guid grouping);
+
+        [PreserveSig]
+        int SetGroupingParam(in Guid grouping, IntPtr eventContext);
+
+        [PreserveSig]
+        int RegisterAudioSessionNotification(IAudioSessionEvents notifications);
+
+        [PreserveSig]
+        int UnregisterAudioSessionNotification(IAudioSessionEvents notifications);
+    }
+
+    [ComImport]
+    [Guid("24918ACC-64B3-37C1-8CA9-74A66E9957A8")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IAudioSessionEvents
+    {
+        [PreserveSig]
+        int OnDisplayNameChanged(IntPtr name, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnIconPathChanged(IntPtr path, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnSimpleVolumeChanged(float volume, [MarshalAs(UnmanagedType.Bool)] bool muted, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnChannelVolumeChanged(uint count, IntPtr volumes, uint channel, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnGroupingParamChanged(IntPtr grouping, IntPtr eventContext);
+
+        [PreserveSig]
+        int OnStateChanged(int state);
+
+        [PreserveSig]
+        int OnSessionDisconnected(int reason);
+    }
+
+    [ClassInterface(ClassInterfaceType.None)]
+    internal sealed class SessionNotifications(EventWaitHandle changed) : IAudioSessionEvents
+    {
+        private volatile bool _disconnected;
+
+        public bool Disconnected => _disconnected;
+
+        public int OnDisplayNameChanged(IntPtr name, IntPtr eventContext) => 0;
+        public int OnIconPathChanged(IntPtr path, IntPtr eventContext) => 0;
+        public int OnSimpleVolumeChanged(float volume, bool muted, IntPtr eventContext) => 0;
+        public int OnChannelVolumeChanged(uint count, IntPtr volumes, uint channel, IntPtr eventContext) => 0;
+        public int OnGroupingParamChanged(IntPtr grouping, IntPtr eventContext) => 0;
+        public int OnStateChanged(int state) => 0;
+
+        public int OnSessionDisconnected(int reason)
+        {
+            _disconnected = true;
+            changed.Set();
+            return 0;
+        }
     }
 
     [ClassInterface(ClassInterfaceType.None)]

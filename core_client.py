@@ -80,7 +80,7 @@ from src.polish.vision_context import (
     start_vision_context_service,
     stop_vision_context_service,
 )
-from src.system.empty_working_set import empty_current_working_set
+from src.system.memory_priority import ensure_normal_memory_priority
 from src.system.process_cleanup import terminate_python_script_processes
 from src.system.startup_replacement import (
     prepare_replacement_startup,
@@ -297,21 +297,28 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
         change_signal.stop()
 
 
-async def publish_logging_health() -> None:
-    previous: tuple[tuple[str, str], ...] | None = None
-    while True:
-        current = tuple(
-            sorted(
-                (name, health.state) for name, health in _logging_session.health.items()
-            )
-        )
-        if current != previous:
-            gui_event("logging_health", channels=dict(current))
-            previous = current
-        await asyncio.sleep(1.0)
-
-
 async def main_mic():
+    if system() == "Windows":
+        try:
+            previous, current = ensure_normal_memory_priority()
+        except (OSError, AttributeError) as exc:
+            log_exception(
+                _LOGGER,
+                "WARNING",
+                "process.memory_priority_check_failed",
+                "无法检查或恢复 Python 内存优先级",
+                exc,
+            )
+        else:
+            log_event(
+                _LOGGER,
+                "INFO" if previous != current else "DEBUG",
+                "process.memory_priority_checked",
+                "已检查 Python 内存优先级",
+                previous=previous,
+                current=current,
+            )
+
     Cosmic.loop = asyncio.get_event_loop()
     Cosmic.queue_in = asyncio.Queue()
     Cosmic.queue_out = asyncio.Queue()
@@ -371,10 +378,6 @@ async def main_mic():
     # 绑定按键
     bond_shortcut()
 
-    # 清空物理内存工作集
-    if system() == "Windows":
-        empty_current_working_set()
-
     async def run_vision() -> None:
         task = start_vision_context_service()
         if task is None:
@@ -410,17 +413,13 @@ async def main_mic():
             current_text_segment=str(_logging_session.current_text_path.resolve()),
             current_jsonl_segment="",
         )
-        gui_event(
-            "logging_health",
-            channels={
-                name: state.state for name, state in _logging_session.health.items()
-            },
-        )
         supervisor.start_critical(
             "gui_command_loop", run_gui_command_loop(graceful_shutdown)
         )
-        supervisor.start_restartable("gui_snapshot_publisher", publish_gui_snapshots)
-        supervisor.start_restartable("logging_health_publisher", publish_logging_health)
+        supervisor.start_restartable(
+            "gui_snapshot_publisher",
+            lambda: publish_gui_snapshots(logging_session=_logging_session),
+        )
     if tsf_bridge.enabled:
         supervisor.start_restartable("tsf_pipe", run_tsf_service)
     log_event(_LOGGER, "INFO", "service.ready", "CapsWriter 已就绪")

@@ -55,6 +55,7 @@ public static class Program
                 return;
             }
 
+            ProcessMemoryPriority.EnsureNormal();
             _mainInstance.Activated += MainInstance_Activated;
             Application.Start(initializationParams =>
             {

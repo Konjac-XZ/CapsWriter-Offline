@@ -19,13 +19,16 @@ public sealed partial class MainWindow : Window
 {
     private const int GwlpWndProc = -4;
     private const uint WmHotkey = 0x0312;
+    private const uint ModControl = 0x0002;
     private const uint ModNoRepeat = 0x4000;
+    private const uint VkControl = 0x11;
     private const uint VkF14 = 0x7D;
     private const uint VkF15 = 0x7E;
     private const uint VkF16 = 0x7F;
     private const int F14HotkeyId = 1;
     private const int F15HotkeyId = 2;
     private const int F16HotkeyId = 3;
+    private const int DiscardReflectionHotkeyId = 4;
     private NotifyIconService? _notifyIcon;
     private bool _allowClose;
     private IntPtr _windowHandle;
@@ -217,6 +220,7 @@ public sealed partial class MainWindow : Window
 
     private async void MainWindow_Closed(object sender, WindowEventArgs args)
     {
+        _allowClose = true;
         UnregisterGlobalHotkeys();
         RestoreWindowProcedure();
         _notifyIcon?.Dispose();
@@ -241,6 +245,7 @@ public sealed partial class MainWindow : Window
         RegisterGlobalHotkey(F14HotkeyId, VkF14, "F14");
         RegisterGlobalHotkey(F15HotkeyId, VkF15, "F15");
         RegisterGlobalHotkey(F16HotkeyId, VkF16, "F16");
+        RegisterGlobalHotkey(DiscardReflectionHotkeyId, VkF16, "Ctrl+F16", ModControl);
     }
 
     private void StartFunctionKeyPoller()
@@ -265,7 +270,7 @@ public sealed partial class MainWindow : Window
         {
             ToggleFunctionKey(F15HotkeyId, "F15", fromPoll: true);
         }
-        if (f16Down && !_f16WasDown)
+        if (f16Down && !_f16WasDown && !IsKeyDown(VkControl))
         {
             ToggleFunctionKey(F16HotkeyId, "F16", fromPoll: true);
         }
@@ -343,9 +348,31 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void RegisterGlobalHotkey(int id, uint virtualKey, string name)
+    private async Task DiscardReflectionAsync(IntPtr foregroundWindow)
     {
-        bool registered = RegisterHotKey(_windowHandle, id, ModNoRepeat, virtualKey);
+        App app = (App)Application.Current;
+        PythonServiceClient client = app.ServiceClient;
+        try
+        {
+            var result = await client.DiscardPendingCorrectionsAsync();
+            int discarded = result.GetProperty("discarded").GetInt32();
+            if (!_allowClose)
+            {
+                app.ShowReflectionToast(discarded, foregroundWindow);
+            }
+        }
+        catch (Exception exception)
+        {
+            client.ReportLocalException(
+                "reflection.discard_pending_shortcut_failed",
+                "通过快捷键取消反思学习计划失败",
+                exception);
+        }
+    }
+
+    private void RegisterGlobalHotkey(int id, uint virtualKey, string name, uint modifiers = 0)
+    {
+        bool registered = RegisterHotKey(_windowHandle, id, modifiers | ModNoRepeat, virtualKey);
         WinUiDiagnostics.Log(
             registered ? DiagnosticLevel.Debug : DiagnosticLevel.Warning,
             registered
@@ -380,6 +407,13 @@ public sealed partial class MainWindow : Window
                 ToggleFunctionKey(F16HotkeyId, "F16", fromPoll: false);
                 return IntPtr.Zero;
             }
+            if (wParam == (IntPtr)DiscardReflectionHotkeyId)
+            {
+                // Releasing Ctrl first must not turn the held F16 into a plain press.
+                _f16WasDown = IsKeyDown(VkF16);
+                _ = DiscardReflectionAsync(GetForegroundWindow());
+                return IntPtr.Zero;
+            }
         }
         return CallWindowProc(_originalWindowProcedure, window, message, wParam, lParam);
     }
@@ -395,6 +429,7 @@ public sealed partial class MainWindow : Window
         UnregisterHotKey(_windowHandle, F14HotkeyId);
         UnregisterHotKey(_windowHandle, F15HotkeyId);
         UnregisterHotKey(_windowHandle, F16HotkeyId);
+        UnregisterHotKey(_windowHandle, DiscardReflectionHotkeyId);
     }
 
     private static bool IsKeyDown(uint virtualKey) =>
@@ -446,6 +481,9 @@ public sealed partial class MainWindow : Window
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int virtualKey);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

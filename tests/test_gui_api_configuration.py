@@ -24,6 +24,37 @@ def test_disabled_vision_context_loop_remains_supervisable(monkeypatch):
     asyncio.run(exercise())
 
 
+def test_disabled_vision_resumes_when_config_is_replaced(monkeypatch, tmp_path):
+    config = tmp_path / "config" / "polish" / "vision.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("enabled: false\n", encoding="utf-8")
+    monkeypatch.setattr(vision_context, "_get_root_dir", lambda: tmp_path)
+    monkeypatch.setattr(vision_context, "_vision_config_mtime", None)
+    monkeypatch.setattr(vision_context, "_vision_config_cache", {})
+
+    async def exercise():
+        captured = asyncio.Event()
+
+        async def refresh():
+            captured.set()
+
+        monkeypatch.setattr(vision_context, "_refresh_vision_context_once", refresh)
+        task = asyncio.create_task(vision_context._vision_context_loop())
+        try:
+            await asyncio.sleep(0)
+            assert not captured.is_set()
+            replacement = config.with_suffix(".tmp")
+            replacement.write_text("enabled: true\n", encoding="utf-8")
+            replacement.replace(config)
+            await asyncio.wait_for(captured.wait(), timeout=2.0)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(exercise())
+
+
 def test_update_lexicon_editor_text_persists_one_entry_per_line(
     monkeypatch,
     tmp_path: Path,

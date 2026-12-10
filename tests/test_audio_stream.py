@@ -9,7 +9,10 @@ import numpy as np
 import pytest
 
 from src.audio import stream as audio
-from src.audio.default_input import DefaultInputNotifications
+from src.audio.default_input import (
+    DEVICE_FRIENDLY_NAME_FMTID,
+    DefaultInputNotifications,
+)
 from src.infra.cosmic import Cosmic
 
 _REAL_STREAM_OPEN = audio.stream_open
@@ -256,6 +259,17 @@ def test_notification_filters_default_role_and_never_opens_stream() -> None:
     cast(Mock, audio.stream_open).assert_not_called()
 
 
+def test_notification_refreshes_catalog_when_device_is_renamed() -> None:
+    wake = Mock()
+    notifications = DefaultInputNotifications(wake)
+    notifications.on_property_value_changed("mic", None, DEVICE_FRIENDLY_NAME_FMTID, 13)
+    wake.assert_not_called()
+    notifications.on_property_value_changed(
+        "mic", None, DEVICE_FRIENDLY_NAME_FMTID.upper(), 14
+    )
+    wake.assert_called_once()
+
+
 def test_channel_changes_keep_one_queue_format(monkeypatch) -> None:
     queue = asyncio.Queue()
     monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
@@ -353,7 +367,7 @@ def test_no_device_retries_preserve_recording_and_unregister_on_exit(
     waits = []
     monkeypatch.setattr(audio._wake, "wait", lambda delay: waits.append(delay) or False)
     audio._watch_default_input()
-    assert waits == [0.5, 1.0, 2.0, 4.0, 5.0]
+    assert waits == [0.5, 1.0, 2.0, 4.0]
     assert Cosmic.on == 123.0 and queue.get_nowait()["data"] is captured
     assert len([r for r in caplog.records if "暂不可用" in r.message]) == 1
     assert Cosmic.stream is None
@@ -361,6 +375,25 @@ def test_no_device_retries_preserve_recording_and_unregister_on_exit(
         enumerator.RegisterEndpointNotificationCallback.call_args.args[0]
     )
     uninitialize.assert_called_once()
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_healthy_input_waits_for_notifications_or_fallback(monkeypatch, registered):
+    enumerator = Mock()
+    if not registered:
+        enumerator.RegisterEndpointNotificationCallback.side_effect = OSError
+    monkeypatch.setattr(audio.AudioUtilities, "GetDeviceEnumerator", lambda: enumerator)
+    monkeypatch.setattr(audio.comtypes, "CoInitializeEx", lambda _: None)
+    monkeypatch.setattr(audio.comtypes, "CoUninitialize", lambda: None)
+
+    def wait(delay):
+        assert delay == (None if registered else 5.0)
+        audio._shutdown.set()
+        return False
+
+    monkeypatch.setattr(audio._wake, "wait", wait)
+    audio._watch_default_input()
+    assert enumerator.UnregisterEndpointNotificationCallback.called is registered
 
 
 def test_service_cancellation_joins_worker_before_return(monkeypatch) -> None:

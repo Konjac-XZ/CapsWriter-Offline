@@ -20,6 +20,7 @@ from typing import Any, cast
 import yaml
 
 from src.infra.cosmic import Cosmic
+from src.infra.file_change_signal import AsyncFileChangeSignal
 from src.polish.providers import (
     PolishProviderConfig,
     get_polish_provider,
@@ -231,20 +232,38 @@ async def _vision_context_loop() -> None:
             _LOGGER.info("视觉上下文功能已启用")
         _feature_state_logged = True
 
-    while True:
-        if not is_vision_context_enabled():
-            await asyncio.sleep(1.0)
-            continue
+    change_signal = AsyncFileChangeSignal(
+        asyncio.get_running_loop(),
+        (_get_root_dir() / "config" / "polish" / "vision.yaml",),
+    )
+    try:
+        change_signal.start()
+        observing = True
+    except Exception:
+        observing = False
+        _LOGGER.warning("视觉上下文配置通知不可用，已切换轮询", exc_info=True)
 
-        interval_s = max(10.0, float(_cfg().get("interval_seconds", 60.0)))
-        try:
-            await _refresh_vision_context_once()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            Cosmic.vision_context_last_error = f"{type(exc).__name__}: {exc}"
-            _LOGGER.exception("视觉上下文后台更新异常")
-        await asyncio.sleep(interval_s)
+    try:
+        while True:
+            change_signal.clear()
+            if not is_vision_context_enabled():
+                if observing:
+                    await change_signal.wait(timeout=30.0)
+                else:
+                    await asyncio.sleep(1.0)
+                continue
+
+            interval_s = max(10.0, float(_cfg().get("interval_seconds", 60.0)))
+            try:
+                await _refresh_vision_context_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                Cosmic.vision_context_last_error = f"{type(exc).__name__}: {exc}"
+                _LOGGER.exception("视觉上下文后台更新异常")
+            await asyncio.sleep(interval_s)
+    finally:
+        change_signal.stop()
 
 
 async def _refresh_vision_context_once() -> None:

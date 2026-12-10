@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 import src.audio.send_audio as send_audio_module
+from src.audio import recording
 from src.infra.cosmic import Cosmic
 from src.keyboard import shortcut_handler
 from src.transcribe.events import RecordingMode, TranscriptionCancelledEvent
@@ -37,6 +38,8 @@ def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
     )
     monkeypatch.setattr(shortcut_handler.status, "start", lambda: None)
     monkeypatch.setattr(shortcut_handler, "stream_start", lambda: True)
+    monkeypatch.setattr(recording, "_recording_id", None)
+    monkeypatch.setattr(recording, "_input_ready", None)
     monkeypatch.setattr(shortcut_handler, "_emit_status_overlay", lambda *_args: None)
     monkeypatch.setattr(shortcut_handler.Config, "play_start_music", False)
     monkeypatch.setattr(
@@ -63,6 +66,11 @@ def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
 
     try:
         shortcut_handler.launch_task()
+        assert not [event for event in events if event[0] == "INFO"]
+        with recording.capture_lock:
+            expected_id = recording.recording_id()
+        assert expected_id is not None
+        recording.publish_input_ready(expected_id, 1.0)
     finally:
         loop.close()
         Cosmic.loop = previous_loop
@@ -80,7 +88,7 @@ def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
     ]
 
 
-def test_listening_feedback_precedes_slow_playback_detection(monkeypatch) -> None:
+def test_starting_feedback_precedes_slow_playback_detection(monkeypatch) -> None:
     calls = []
     monkeypatch.setattr(
         shortcut_handler, "_has_unfinished_nonrecording_task", lambda: False
@@ -90,11 +98,13 @@ def test_listening_feedback_precedes_slow_playback_detection(monkeypatch) -> Non
     monkeypatch.setattr(shortcut_handler.Config, "pause_other_audio", True)
     monkeypatch.setattr(shortcut_handler, "unpause_needed", False)
     monkeypatch.setattr(Cosmic, "loop", object())
-    monkeypatch.setattr("src.audio.recording.begin_recording", lambda _time: None)
+    monkeypatch.setattr(
+        "src.audio.recording.begin_recording", lambda _time, **_kwargs: None
+    )
     monkeypatch.setattr(shortcut_handler, "stream_start", lambda: True)
     monkeypatch.setattr(shortcut_handler.status, "start", lambda: None)
     monkeypatch.setattr(
-        shortcut_handler, "_emit_status_overlay", lambda *_args: calls.append("overlay")
+        shortcut_handler, "_emit_status_overlay", lambda *args: calls.append(args)
     )
     monkeypatch.setattr(
         shortcut_handler,
@@ -112,7 +122,7 @@ def test_listening_feedback_precedes_slow_playback_detection(monkeypatch) -> Non
     shortcut_handler.launch_task()
 
     assert calls == [
-        "overlay",
+        ("show", "starting"),
         ("scan", shortcut_handler._FEEDBACK_AUDIO_PROCESS_NAMES),
         "pause",
     ]

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -23,12 +24,13 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _ownerLock = new(1, 1);
     private readonly CancellationTokenSource _shutdown = new();
-    private Generation? _generation;
+    private volatile Generation? _generation;
     private Task? _pendingRestart;
     private long _nextGenerationId;
     private int _restartFailureCount;
-    private bool _manualStop;
-    private bool _disposed;
+    private volatile bool _manualStop;
+    private volatile bool _disposed;
+    private string _connectionState = "尚未启动";
     private string _preferredGuiLogLevel = LoadPreferredLogLevel(GuiLogLevelSettingKey);
     private string _preferredFileLogLevel = LoadPreferredLogLevel(FileLogLevelSettingKey);
 
@@ -57,7 +59,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public ServiceSnapshot? LastSnapshot { get; private set; }
     internal IReadOnlyList<InputDeviceState> CurrentInputDevices => _generation?.InputDevices ?? [];
-    public string ConnectionState { get; private set; } = "尚未启动";
+    public string ConnectionState => Volatile.Read(ref _connectionState);
     public bool IsRunning => _generation is { Process.HasExited: false };
     public bool TranslationShortcutEnabled => _generation?.TranslationShortcutEnabled == true;
     public string PreferredGuiLogLevel => _preferredGuiLogLevel;
@@ -65,6 +67,14 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public string PreferredLogLevel => _preferredFileLogLevel;
     public LoggingSessionEvent? CurrentCoreLoggingSession { get; private set; }
     public string? CurrentCoreSessionDirectory => CurrentCoreLoggingSession?.SessionDirectory;
+
+    internal void SampleFeedbackMemory(string feedbackId, string stage)
+    {
+        if (_generation?.CoreProcess is Process core)
+        {
+            FeedbackTiming.SampleProcessMemory(feedbackId, stage, core);
+        }
+    }
 
     public IReadOnlyList<LogEntry> RecentLogs =>
         _logs.Where(entry => IsGuiLogEnabled(entry.Level)).ToArray();
@@ -195,9 +205,13 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             _generation = generation;
             CurrentCoreLoggingSession = null;
             SetConnectionState("正在连接 Python 后端…");
-            generation.StandardOutputTask = ReadOutputAsync(generation, process.StandardOutput, lifetime.Token);
-            generation.StandardErrorTask = ReadErrorAsync(generation, process.StandardError, lifetime.Token);
-            generation.ExitTask = ObserveExitAsync(generation, lifetime.Token);
+            StreamReader output = process.StandardOutput;
+            StreamReader error = process.StandardError;
+            generation.StandardOutputTask = Task.Run(
+                () => ReadOutputAsync(generation, output, generation.Token));
+            generation.StandardErrorTask = Task.Run(
+                () => ReadErrorAsync(generation, error, generation.Token));
+            generation.ExitTask = ObserveExitAsync(generation, generation.Token);
             generation.OwnerTask = ObserveGenerationAsync(generation);
             WinUiDiagnostics.Log(
                 DiagnosticLevel.Debug,
@@ -636,27 +650,33 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         string? feedbackId = command == "toggle_recording" ? diagnosticRequestId : null;
         FeedbackTiming.Log(feedbackId, "command.started");
         Generation? generation = _generation;
-        Process? process = generation?.Process;
-        if (process is null || process.HasExited)
+        if (generation is null || generation.Process.HasExited)
         {
             throw new InvalidOperationException("Python 后端尚未运行");
+        }
+        if (feedbackId is not null && generation.CoreProcess is Process core)
+        {
+            FeedbackTiming.SampleProcessMemory(feedbackId, "memory.command_started", core);
         }
 
         string requestId = diagnosticRequestId ?? Guid.NewGuid().ToString("N");
         bool traceTiming = command is "get_configuration" or "get_polish_history";
         Stopwatch timing = Stopwatch.StartNew();
-        void LogTiming(string stage) => WinUiDiagnostics.Log(
-            command == "get_configuration" ? DiagnosticLevel.Debug : DiagnosticLevel.Trace,
-            $"backend.command_{stage}",
-            "GUI command timing",
-            fields: new Dictionary<string, object?>
+        void LogTiming(string stage)
+        {
+            Dictionary<string, object?> fields = new()
             {
                 ["request_id"] = requestId,
                 ["command"] = command,
                 ["elapsed_ms"] = timing.Elapsed.TotalMilliseconds,
-                ["generation_id"] = generation?.Id,
+                ["observed_at_utc"] = DateTimeOffset.UtcNow,
+                ["generation_id"] = generation.Id,
                 ["pending_count"] = _pending.Count,
-            });
+            };
+            _ = Task.Run(() => WinUiDiagnostics.Log(
+                command == "get_configuration" ? DiagnosticLevel.Debug : DiagnosticLevel.Trace,
+                $"backend.command_{stage}", "GUI command timing", fields));
+        }
         TaskCompletionSource<JsonElement> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pending.TryAdd(requestId, completion))
         {
@@ -687,16 +707,18 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
         string line = CommandMarker + JsonSerializer.Serialize(payload);
         if (traceTiming) LogTiming("started");
-        await _writeLock.WaitAsync(cancellationToken);
         try
         {
-            FeedbackTiming.Log(feedbackId, "command.write_lock_acquired");
-            if (traceTiming) LogTiming("write_lock_acquired");
-            await process.StandardInput.WriteLineAsync(line.AsMemory(), cancellationToken);
-            FeedbackTiming.Log(feedbackId, "command.line_written");
-            await process.StandardInput.FlushAsync(cancellationToken);
-            FeedbackTiming.Log(feedbackId, "command.flushed");
-            if (traceTiming) LogTiming("sent");
+            using CancellationTokenSource writeLifetime = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken, generation.Token);
+            await WriteCommandLineAsync(generation, line, writeLifetime.Token, stage =>
+            {
+                FeedbackTiming.Log(feedbackId, $"command.{stage}");
+                if (traceTiming && (stage is "write_lock_acquired" or "flushed"))
+                {
+                    LogTiming(stage == "flushed" ? "sent" : stage);
+                }
+            }).ConfigureAwait(false);
         }
         catch
         {
@@ -705,14 +727,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             if (traceTiming) LogTiming("send_failed");
             throw;
         }
-        finally
-        {
-            _writeLock.Release();
-        }
-
         try
         {
-            JsonElement result = await completion.Task;
+            JsonElement result = await completion.Task.ConfigureAwait(false);
             FeedbackTiming.Log(feedbackId, "command.acknowledged");
             if (traceTiming) LogTiming("completed");
             return result;
@@ -721,6 +738,39 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         {
             if (traceTiming) LogTiming("failed");
             throw;
+        }
+    }
+
+    private async Task WriteCommandLineAsync(
+        Generation generation,
+        string line,
+        CancellationToken cancellationToken,
+        Action<string>? recordStage = null,
+        bool shuttingDown = false)
+    {
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!IsCurrent(generation) || (!shuttingDown && Volatile.Read(ref generation.StopStarted) != 0))
+            {
+                throw new IOException("Python backend generation is stopping");
+            }
+            recordStage?.Invoke("write_lock_acquired");
+            // A completed lock wait or stream write can run inline. Keep the
+            // entire write/flush pair off the dispatcher even in that case.
+            await Task.Run(async () =>
+            {
+                recordStage?.Invoke("writer_entered");
+                StreamWriter input = generation.Process.StandardInput;
+                await input.WriteLineAsync(line.AsMemory(), cancellationToken).ConfigureAwait(false);
+                recordStage?.Invoke("line_written");
+                await input.FlushAsync(cancellationToken).ConfigureAwait(false);
+                recordStage?.Invoke("flushed");
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
         }
     }
 
@@ -733,7 +783,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                string? line = await reader.ReadLineAsync(cancellationToken);
+                string? line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
                     return;
@@ -768,7 +818,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                string? line = await reader.ReadLineAsync(cancellationToken);
+                string? line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
                     return;
@@ -831,7 +881,18 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                     generation.TranslationShortcutEnabled =
                         root.TryGetProperty("translation_shortcut_enabled", out JsonElement translationEnabled)
                         && translationEnabled.ValueKind == JsonValueKind.True;
-                    generation.HelloAt = DateTimeOffset.UtcNow;
+                    CaptureCoreProcess(generation, root);
+                    if (generation.CoreProcess is Process core)
+                    {
+                        WinUiDiagnostics.Log(DiagnosticLevel.Debug, "backend.core_process_identified",
+                            "Resolved the Python core PID", new Dictionary<string, object?>
+                            {
+                                ["generation_id"] = generation.Id,
+                                ["core_process_id"] = core.Id,
+                                ["launched_process_id"] = generation.Process.Id,
+                            });
+                    }
+                    Volatile.Write(ref generation.HelloUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
                     SetConnectionState("已连接");
                     AddLog(
                         "DEBUG",
@@ -906,7 +967,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                         if (overlayEvent.FeedbackId is not null)
                         {
                             FeedbackTiming.LogReceived(
-                                overlayEvent.FeedbackId, "overlay.received", overlayEvent.EmittedAt);
+                                overlayEvent.FeedbackId,
+                                overlayEvent.State == "listening" ? "overlay.capture_ready_received" : "overlay.received",
+                                overlayEvent.EmittedAt);
                         }
                         StatusOverlayReceived?.Invoke(this, overlayEvent);
                     }
@@ -952,6 +1015,37 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             {
                 _ = GenerationFailedAsync(generation, "protocol rejected", exception);
             }
+        }
+    }
+
+    private static void CaptureCoreProcess(Generation generation, JsonElement hello)
+    {
+        if (generation.CoreProcess is not null
+            || !hello.TryGetProperty("process_id", out JsonElement processId)
+            || processId.ValueKind != JsonValueKind.Number
+            || !processId.TryGetInt32(out int pid)
+            || pid <= 0)
+        {
+            return;
+        }
+
+        Process? core = null;
+        try
+        {
+            // A venv launcher can spawn the actual Python process as a child.
+            if (pid == generation.Process.Id)
+            {
+                generation.CoreProcess = generation.Process;
+                return;
+            }
+            core = Process.GetProcessById(pid);
+            _ = core.SafeHandle;
+            generation.CoreProcess = core;
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            core?.Dispose();
+            Debug.WriteLine($"Unable to resolve Python core PID {pid}: {exception.Message}");
         }
     }
 
@@ -1114,7 +1208,11 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     private void SetConnectionState(string state)
     {
-        ConnectionState = state;
+        if (string.Equals(Interlocked.Exchange(ref _connectionState, state), state, StringComparison.Ordinal))
+        {
+            return;
+        }
+
         ConnectionStateChanged?.Invoke(this, state);
     }
 
@@ -1228,8 +1326,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         {
             return;
         }
-        if (generation.HelloAt is DateTimeOffset helloAt
-            && DateTimeOffset.UtcNow - helloAt >= TimeSpan.FromMinutes(10))
+        long helloUtcTicks = Volatile.Read(ref generation.HelloUtcTicks);
+        if (helloUtcTicks != 0
+            && DateTimeOffset.UtcNow.UtcTicks - helloUtcTicks >= TimeSpan.FromMinutes(10).Ticks)
         {
             _restartFailureCount = 0;
         }
@@ -1358,12 +1457,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                     request_id = Guid.NewGuid().ToString("N"),
                     command = "shutdown",
                 });
-                await generation.Process.StandardInput.WriteLineAsync(
-                    shutdown.AsMemory(),
-                    cancellationToken);
-                await generation.Process.StandardInput.FlushAsync(cancellationToken);
                 using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 deadline.CancelAfter(TimeSpan.FromSeconds(3));
+                await WriteCommandLineAsync(generation, shutdown, deadline.Token, shuttingDown: true);
                 await generation.Process.WaitForExitAsync(deadline.Token);
             }
             catch (Exception exception) when (exception is IOException or InvalidOperationException or OperationCanceledException)
@@ -1388,10 +1484,31 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             {
             }
         }
+        try
+        {
+            // Complete both reader loops before disposing their streams or
+            // letting stale frames update the next generation's UI state.
+            await Task.WhenAll(
+                generation.StandardOutputTask ?? Task.CompletedTask,
+                generation.StandardErrorTask ?? Task.CompletedTask)
+                .WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        catch (TimeoutException)
+        {
+            // An orphaned descendant can keep a redirected pipe open.
+        }
+        catch (Exception)
+        {
+            // Reader failures are already reported by their respective loops.
+        }
         if (IsCurrent(generation))
         {
             _generation = null;
             CurrentCoreLoggingSession = null;
+        }
+        if (generation.CoreProcess is Process core && !ReferenceEquals(core, generation.Process))
+        {
+            core.Dispose();
         }
         generation.Process.Dispose();
         generation.Lifetime.Dispose();
@@ -1434,12 +1551,14 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     {
         public long Id { get; } = id;
         public Process Process { get; } = process;
+        public volatile Process? CoreProcess;
         public CancellationTokenSource Lifetime { get; } = lifetime;
+        public CancellationToken Token { get; } = lifetime.Token;
         public Task? StandardOutputTask { get; set; }
         public Task? StandardErrorTask { get; set; }
         public Task? ExitTask { get; set; }
         public Task? OwnerTask { get; set; }
-        public DateTimeOffset? HelloAt { get; set; }
+        public long HelloUtcTicks;
         public volatile IReadOnlyList<InputDeviceState>? InputDevices;
         public volatile bool TranslationShortcutEnabled;
         public int FailureHandled;

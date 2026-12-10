@@ -7,6 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\winui\CapsWriter.WinUI\ScreenGlowPixels.cs" Link="ScreenGlowPixels.cs" />
+    <Compile Include="..\..\winui\CapsWriter.WinUI\StatusOverlayPlacement.cs" Link="StatusOverlayPlacement.cs" />
     <ProjectReference Include="..\..\winui\CapsWriter.Diagnostics\CapsWriter.Diagnostics.csproj" />
     <Compile Include="..\..\winui\CapsWriter.WinUI\Services\NotifyIconService.cs" Link="NotifyIconService.cs" />
     <Compile Include="..\..\winui\CapsWriter.WinUI\Models\InputDeviceState.cs" Link="InputDeviceState.cs" />

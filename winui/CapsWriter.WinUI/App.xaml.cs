@@ -21,8 +21,11 @@ public partial class App : Application
     private Window? _window;
     private StatusOverlayWindow? _statusOverlay;
     private StatusOverlayWindow? _keepAliveToast;
+    private StatusOverlayWindow? _reflectionToast;
+    private long _nextToastOrder;
     private DispatcherQueue? _mainDispatcherQueue;
     private bool _showRequestedBeforeLaunch;
+    private bool _isShuttingDown;
     private readonly FeedbackSoundPlayer _feedbackSoundPlayer = new();
     public PythonServiceClient ServiceClient { get; } = new();
     public LatestAudioPlayer AudioPlayer { get; } = new();
@@ -102,15 +105,26 @@ public partial class App : Application
         object? sender,
         Models.StatusOverlayEvent overlayEvent)
     {
-        bool queued = _window?.DispatcherQueue.TryEnqueue(() =>
+        if (Volatile.Read(ref _statusOverlay) is { } overlay)
+        {
+            overlay.QueueStatusEvent(overlayEvent);
+            return;
+        }
+
+        bool queued = _mainDispatcherQueue?.TryEnqueue(() =>
         {
             FeedbackTiming.Log(overlayEvent.FeedbackId, "overlay.first_dispatch_entered");
-            if (_statusOverlay is null)
+            if (_isShuttingDown)
             {
-                ServiceClient.StatusOverlayReceived -= ServiceClient_StatusOverlayReceived;
-                _statusOverlay = new StatusOverlayWindow(ServiceClient);
+                return;
             }
-            _statusOverlay.ApplyExternalEvent(overlayEvent);
+            StatusOverlayWindow? statusOverlay = _statusOverlay;
+            if (statusOverlay is null)
+            {
+                statusOverlay = new StatusOverlayWindow(ServiceClient);
+                Volatile.Write(ref _statusOverlay, statusOverlay);
+            }
+            statusOverlay.ApplyExternalEvent(overlayEvent);
         }) == true;
         if (!queued)
         {
@@ -140,7 +154,7 @@ public partial class App : Application
             enabled ? "bluetooth_remote.keep_alive_enabled" : "bluetooth_remote.keep_alive_disabled");
         _mainDispatcherQueue?.TryEnqueue(() =>
         {
-            _keepAliveToast ??= new StatusOverlayWindow(ServiceClient, subscribeToStatus: false);
+            _keepAliveToast ??= new StatusOverlayWindow(ServiceClient);
             _keepAliveToast.ShowToast(message, enabled);
         });
     }
@@ -165,15 +179,37 @@ public partial class App : Application
         }
     }
 
+    internal void ShowReflectionToast(int discarded, IntPtr foregroundWindow)
+    {
+        _reflectionToast ??= new StatusOverlayWindow(ServiceClient);
+        _reflectionToast.ShowForegroundToast($"已取消 {discarded} 条反思学习计划", foregroundWindow);
+    }
+
+    internal long NextToastOrder() => ++_nextToastOrder;
+
+    internal void ArrangeStatusToasts()
+    {
+        var occupied = _statusOverlay?.VisibleOverlayBounds().ToList() ?? [];
+        StatusOverlayWindow?[] toasts = [_keepAliveToast, _reflectionToast];
+        foreach (StatusOverlayWindow toast in toasts.OfType<StatusOverlayWindow>()
+            .Where(toast => toast.ToastOrder.HasValue)
+            .OrderBy(toast => toast.ToastOrder))
+        {
+            toast.PlaceToastOverlays(occupied);
+        }
+    }
+
     public async Task ShutdownAsync()
     {
+        _isShuttingDown = true;
         ServiceClient.StatusOverlayReceived -= ServiceClient_StatusOverlayReceived;
         ServiceClient.AudioCueReceived -= ServiceClient_AudioCueReceived;
         BluetoothRemote.KeepAliveEnabledChanged -= BluetoothRemote_KeepAliveEnabledChanged;
-        _statusOverlay?.Dispose();
-        _statusOverlay = null;
+        Interlocked.Exchange(ref _statusOverlay, null)?.Dispose();
         _keepAliveToast?.Dispose();
         _keepAliveToast = null;
+        _reflectionToast?.Dispose();
+        _reflectionToast = null;
         _feedbackSoundPlayer.Dispose();
         BluetoothRemote.Dispose();
         AudioPlayer.Dispose();

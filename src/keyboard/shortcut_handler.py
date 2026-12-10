@@ -53,6 +53,7 @@ _record_shortcut_events: queue.SimpleQueue[
 ] = queue.SimpleQueue()
 _record_shortcut_worker: threading.Thread | None = None
 _record_shortcut_worker_lock = threading.Lock()
+_recording_feedback_lock = threading.Lock()
 
 
 def _debug_enabled(force: bool = False) -> bool:
@@ -280,10 +281,36 @@ def launch_task(
     # 将开始标志放入队列
     if Cosmic.loop is None:
         return
-    from src.audio.recording import begin_recording, end_recording
+    from src.audio.recording import (
+        begin_recording,
+        capture_lock,
+        end_recording,
+        recording_id,
+    )
 
-    with _timed_step("launch:queue_begin"):
-        begin_recording(t1)
+    def show_listening(expected_id: str, captured_at: float) -> None:
+        with _recording_feedback_lock:
+            with capture_lock:
+                if recording_id() != expected_id or Cosmic.abandon_requested:
+                    return
+            status.start()
+            _emit_status_overlay("show", "listening", **feedback_fields)
+            log_event(
+                _LOGGER,
+                "INFO",
+                "recording.listening_started",
+                "正在聆听……",
+                forward_to_gui=True,
+                started_at=t1,
+                input_ready_at=captured_at,
+                key_to_listening_ms=max(0.0, (time.time() - t1) * 1000.0),
+                **feedback_fields,
+            )
+
+    with _recording_feedback_lock:
+        with _timed_step("launch:queue_begin"):
+            begin_recording(t1, on_input_ready=show_listening)
+        _emit_status_overlay("show", "starting", **feedback_fields)
 
     try:
         with _timed_step("launch:stream_start"):
@@ -298,7 +325,10 @@ def launch_task(
             key_to_stream_started_ms=max(0.0, (time.time() - t1) * 1000.0),
         )
     except Exception as exc:
-        end_recording("cancel", time.time())
+        with _recording_feedback_lock:
+            end_recording("cancel", time.time())
+            status.stop()
+            _emit_status_overlay("hide")
         _LOGGER.error(
             "无法启动麦克风录音流 error_type=%s",
             type(exc).__name__,
@@ -306,23 +336,6 @@ def launch_task(
         )
         return
 
-    else:
-        # Publish before starting the consumer: even an immediate provider
-        # failure must hide the overlay after this initial listening event.
-        with _timed_step("launch:status_start"):
-            status.start()
-        with _timed_step("launch:overlay_show_listening"):
-            _emit_status_overlay("show", "listening", **feedback_fields)
-        log_event(
-            _LOGGER,
-            "INFO",
-            "recording.listening_started",
-            "正在聆听……",
-            forward_to_gui=True,
-            started_at=t1,
-            key_to_listening_ms=max(0.0, (time.time() - t1) * 1000.0),
-            **feedback_fields,
-        )
     finally:
         # Always consume the queued begin/data/cancel messages, including when
         # stream startup failed, so they cannot leak into the next recording.
@@ -356,11 +369,12 @@ def cancel_task():
     from src.audio.recording import end_recording
 
     # 通知停止录音，关掉滚动条
-    end_recording("cancel", time.time())
-    with _timed_step("cancel:status_stop"):
-        status.stop()
-    with _timed_step("cancel:overlay_hide"):
-        _emit_status_overlay("hide")
+    with _recording_feedback_lock:
+        end_recording("cancel", time.time())
+        with _timed_step("cancel:status_stop"):
+            status.stop()
+        with _timed_step("cancel:overlay_hide"):
+            _emit_status_overlay("hide")
 
     # 取消音频静音
     if Config.mute_other_audio:
@@ -436,12 +450,13 @@ def finish_task():
     from src.audio.recording import end_recording
 
     stopped_at = time.time()
-    if Cosmic.loop is not None:
-        # Publish before the finish boundary can reach the asyncio consumer.
-        # A short recording can otherwise hide first, then get shown forever.
-        with _timed_step("finish:overlay_show_transcribing"):
-            _emit_status_overlay("show", "transcribing")
-    end_recording("finish", stopped_at)
+    with _recording_feedback_lock:
+        if Cosmic.loop is not None:
+            # Publish before the finish boundary can reach the asyncio consumer.
+            # A short recording can otherwise hide first, then get shown forever.
+            with _timed_step("finish:overlay_show_transcribing"):
+                _emit_status_overlay("show", "transcribing")
+        end_recording("finish", stopped_at)
     with _timed_step("finish:status_stop"):
         status.stop()
     if Cosmic.loop is None:

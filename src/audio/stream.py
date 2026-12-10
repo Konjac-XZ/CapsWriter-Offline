@@ -16,7 +16,7 @@ from src.audio.default_input import (
 )
 from src.audio.level_publisher import notify_level_available, update_latest_level
 from src.audio.input_volume import maximize_input_volumes
-from src.audio.recording import capture_lock, recording_id
+from src.audio.recording import capture_lock, publish_input_ready, recording_id
 from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic
 from src.infra.state_db import get_app_state, set_app_state
@@ -43,6 +43,17 @@ def _enqueue_audio(item: dict[str, object]) -> None:
     notify_level_available()
 
 
+def _report_first_audio(
+    owner: str | None, captured_at: float, started_at: float
+) -> None:
+    if owner is not None:
+        publish_input_ready(owner, captured_at)
+    _LOGGER.debug(
+        "Recording received first audio block key_to_first_audio_ms=%.1f",
+        max(0.0, (captured_at - started_at) * 1000.0),
+    )
+
+
 def record_callback(
     indata: np.ndarray, frames: int, time_info, status: sd.CallbackFlags
 ) -> None:
@@ -63,12 +74,8 @@ def _record_callback(
         Cosmic.loop.call_soon_threadsafe(
             _LOGGER.warning, "音频采集状态异常：%s", str(status)
         )
-    if not Cosmic.first_audio_seen:
-        Cosmic.first_audio_seen = True
-        _LOGGER.debug(
-            "Recording received first audio block key_to_first_audio_ms=%.1f",
-            max(0.0, (now - float(Cosmic.on)) * 1000.0),
-        )
+    first_audio = frames > 0 and not Cosmic.first_audio_seen
+    owner = recording_id()
     # Keep the queue format stable when devices have different channel counts.
     data = indata.mean(axis=1, keepdims=True, dtype=np.float32)
     update_latest_level(data)
@@ -79,9 +86,14 @@ def _record_callback(
                 "type": "data",
                 "time": now,
                 "data": data,
-                "recording_id": recording_id(),
+                "recording_id": owner,
             },
         )
+        if first_audio:
+            Cosmic.first_audio_seen = True
+            Cosmic.loop.call_soon_threadsafe(
+                _report_first_audio, owner, now, float(Cosmic.on)
+            )
     except RuntimeError:
         pass
 
@@ -340,7 +352,9 @@ def _watch_default_input() -> None:
                     _LOGGER.info("输入设备已恢复：%s", _device_name)
                 failed = False
                 retry_delay = 0.5
-                delay = 5.0
+                # Keep the stream watchdog during a recording and poll if
+                # endpoint notifications could not be registered.
+                delay = 5.0 if Cosmic.on or not registered else None
             except Exception:
                 try:
                     stream_close()
@@ -355,6 +369,8 @@ def _watch_default_input() -> None:
                 failed = True
                 delay = retry_delay
                 retry_delay = min(5.0, retry_delay * 2)
+            if _shutdown.is_set():
+                break
             if _wake.wait(delay):
                 # Bound the debounce so repeated notifications cannot starve capture.
                 _shutdown.wait(0.15)

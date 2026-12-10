@@ -6,8 +6,11 @@ from collections.abc import Iterator
 from concurrent.futures import Future
 from typing import Any
 
+import numpy as np
 import pytest
+from sounddevice import CallbackFlags
 
+from src.audio.stream import record_callback
 from src.gui_api import service
 from src.keyboard import shortcut_handler
 from src.keyboard.play_music import play_feedback_sound
@@ -150,6 +153,7 @@ def isolated_recording(monkeypatch, recording_worker):
         "src.keyboard.play_music.play_feedback_sound", lambda *_args: None
     )
     monkeypatch.setattr("src.audio.recording._recording_id", None)
+    monkeypatch.setattr("src.audio.recording._input_ready", None)
     for name, value in (
         ("on", False),
         ("transcribe_busy", False),
@@ -166,8 +170,9 @@ def isolated_recording(monkeypatch, recording_worker):
         monkeypatch.setattr(shortcut_handler.Cosmic, name, value, raising=False)
 
 
-def test_native_feedback_links_both_start_frames_to_recording_command(
-    monkeypatch, isolated_recording
+@pytest.mark.parametrize("prepared_stream_ready", [True, False])
+def test_native_feedback_waits_for_first_audio_even_after_stream_start(
+    monkeypatch, isolated_recording, prepared_stream_ready
 ):
     frames = []
     logs = []
@@ -188,6 +193,7 @@ def test_native_feedback_links_both_start_frames_to_recording_command(
     monkeypatch.setattr(
         "src.keyboard.play_music.play_feedback_sound", play_feedback_sound
     )
+    monkeypatch.setattr(shortcut_handler, "stream_start", lambda: prepared_stream_ready)
     monkeypatch.setattr(shortcut_handler, "send_audio", consume)
     monkeypatch.setattr(
         shortcut_handler,
@@ -202,18 +208,36 @@ def test_native_feedback_links_both_start_frames_to_recording_command(
         )
         assert result == {"accepted": True, "queued": True}
         await shortcut_handler.run_recording_action(lambda: None)
+        assert [payload.get("state") for _, payload in frames] == [None, "starting"]
+        audio = np.zeros((800, 1), dtype=np.float32)
+        record_callback(audio, len(audio), None, CallbackFlags())
+        record_callback(audio, len(audio), None, CallbackFlags())
         assert shortcut_handler.task is not None
         await asyncio.wrap_future(shortcut_handler.task)
+        await asyncio.sleep(0)
 
     asyncio.run(scenario())
 
-    assert [kind for kind, _ in frames] == ["audio_cue", "status_overlay"]
-    cue, overlay = [payload for _, payload in frames]
+    assert [kind for kind, _ in frames] == [
+        "audio_cue",
+        "status_overlay",
+        "status_overlay",
+    ]
+    cue, starting, listening = [payload for _, payload in frames]
     assert cue["cue"] == "start"
-    assert (overlay["action"], overlay["state"]) == ("show", "listening")
-    assert cue["feedback_id"] == overlay["feedback_id"] == "recording-1"
-    assert 0 < cue["emitted_at"] <= overlay["emitted_at"]
-    assert dict(logs)["recording.listening_started"]["feedback_id"] == "recording-1"
+    assert (starting["action"], starting["state"]) == ("show", "starting")
+    assert (listening["action"], listening["state"]) == ("show", "listening")
+    assert cue["feedback_id"] == starting["feedback_id"] == listening["feedback_id"]
+    assert listening["feedback_id"] == "recording-1"
+    first_audio = dict(logs)["recording.listening_started"]
+    assert first_audio["feedback_id"] == "recording-1"
+    assert (
+        0
+        < cue["emitted_at"]
+        <= starting["emitted_at"]
+        <= first_audio["input_ready_at"]
+        <= listening["emitted_at"]
+    )
 
 
 def test_immediate_start_failure_cannot_reshow_listening(
@@ -233,7 +257,7 @@ def test_immediate_start_failure_cannot_reshow_listening(
         terminal.set()
 
     # Allow an already-submitted consumer to complete before stream_start
-    # returns. The consumer must instead be submitted after listening is sent.
+    # returns. The consumer must instead be submitted after starting is sent.
     monkeypatch.setattr(shortcut_handler, "stream_start", lambda: terminal.wait(0.05))
     monkeypatch.setattr(shortcut_handler, "send_audio", fail_immediately)
 
@@ -244,7 +268,7 @@ def test_immediate_start_failure_cannot_reshow_listening(
         await asyncio.wrap_future(shortcut_handler.task)
 
     asyncio.run(scenario())
-    assert events == [("show", "listening"), ("hide", None)]
+    assert events == [("show", "starting"), ("hide", None)]
 
 
 def test_deferred_start_cannot_reshow_completed_task(monkeypatch, isolated_recording):
@@ -296,13 +320,53 @@ def test_fast_finish_terminal_stays_after_transcribing(monkeypatch, isolated_rec
         await asyncio.wrap_future(shortcut_handler.task)
 
     asyncio.run(scenario())
-    assert events == [("show", "listening"), ("show", "transcribing"), ("hide", None)]
+    assert events == [("show", "starting"), ("show", "transcribing"), ("hide", None)]
+
+
+@pytest.mark.parametrize(
+    ("stop_action", "terminal_overlay"),
+    [
+        ("finish_task", ("show", "transcribing")),
+        ("cancel_task", ("hide", None)),
+    ],
+)
+def test_pending_first_audio_cannot_reshow_overlay_after_rapid_stop(
+    monkeypatch, isolated_recording, stop_action, terminal_overlay
+):
+    events = []
+    monkeypatch.setattr(
+        shortcut_handler,
+        "_emit_status_overlay",
+        lambda action, state=None: events.append((action, state)),
+    )
+
+    async def consume(_mode):
+        while (await shortcut_handler.Cosmic.queue_in.get())["type"] not in {
+            "finish",
+            "cancel",
+        }:
+            pass
+
+    monkeypatch.setattr(shortcut_handler, "send_audio", consume)
+
+    async def scenario():
+        shortcut_handler.Cosmic.loop = asyncio.get_running_loop()
+        shortcut_handler.launch_task()
+        audio = np.zeros((800, 1), dtype=np.float32)
+        record_callback(audio, len(audio), None, CallbackFlags())
+        getattr(shortcut_handler, stop_action)()
+        assert shortcut_handler.task is not None
+        await asyncio.wrap_future(shortcut_handler.task)
+
+    asyncio.run(scenario())
+    assert events == [("show", "starting"), terminal_overlay]
 
 
 def test_stream_start_failure_still_drains_cancel_boundary(
     monkeypatch, isolated_recording
 ):
     received = []
+    events = []
 
     def fail_stream():
         raise OSError("input disconnected")
@@ -316,7 +380,7 @@ def test_stream_start_failure_still_drains_cancel_boundary(
     monkeypatch.setattr(
         shortcut_handler,
         "_emit_status_overlay",
-        lambda *_args: pytest.fail("failed stream must not show listening"),
+        lambda action, state=None: events.append((action, state)),
     )
 
     async def scenario():
@@ -327,6 +391,7 @@ def test_stream_start_failure_still_drains_cancel_boundary(
 
     asyncio.run(scenario())
     assert received == ["begin", "cancel"]
+    assert events == [("show", "starting"), ("hide", None)]
     assert not shortcut_handler.Cosmic.on
 
 

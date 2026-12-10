@@ -126,6 +126,10 @@ def _is_reparse_or_link(path: Path) -> bool:
         details = path.lstat()
     except OSError:
         return True
+    return _is_reparse_or_link_stat(details)
+
+
+def _is_reparse_or_link_stat(details: os.stat_result) -> bool:
     attributes = getattr(details, "st_file_attributes", 0)
     return stat.S_ISLNK(details.st_mode) or bool(
         attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -215,17 +219,28 @@ def _recording_groups(root: Path) -> list[tuple[float, list[Path]]]:
 
 
 def get_latest_audio_path() -> Path | None:
-    recordings = []
-    for path in _recording_files(RECORDINGS_DIR):
-        if path.stem.endswith(".trimmed"):
+    try:
+        names = os.listdir(RECORDINGS_DIR)
+    except OSError:
+        names = []
+    # Archive filenames sort by UTC timestamp. Inspect metadata only until the
+    # newest usable full recording is found.
+    for name in sorted(names, reverse=True):
+        if not _RECORDING_PATTERN.fullmatch(name) or name.rsplit(".", 1)[0].endswith(
+            ".trimmed"
+        ):
             continue
+        path = RECORDINGS_DIR / name
         try:
-            if path.stat().st_size > 0:
-                recordings.append(path)
+            details = path.lstat()
         except OSError:
-            pass
-    if recordings:
-        return max(recordings, key=lambda path: path.name)
+            continue
+        if (
+            details.st_size > 0
+            and stat.S_ISREG(details.st_mode)
+            and not _is_reparse_or_link_stat(details)
+        ):
+            return path
 
     # Preserve retry/playback across an upgrade until the first new archive exists.
     for suffix in (".mp3", ".wav"):

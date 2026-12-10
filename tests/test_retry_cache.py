@@ -18,6 +18,18 @@ from src.transcribe.openai import openai_transcribe_audio
 
 
 class RetryCacheTest(unittest.TestCase):
+    def test_latest_archive_skips_unusable_newer_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            original = root / "20260110T000000.000000Z_task.wav"
+            original.write_bytes(b"audio")
+            (root / "20260111T000000.000000Z_task.trimmed.wav").write_bytes(b"audio")
+            (root / "20260112T000000.000000Z_task.wav").touch()
+            (root / "20260113T000000.000000Z_task.wav").mkdir()
+
+            with mock.patch.object(retry_cache, "RECORDINGS_DIR", root):
+                self.assertEqual(retry_cache.get_latest_audio_path(), original)
+
     def test_latest_wav_levels_are_rms_and_peak_dbfs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             recordings_dir = Path(temp_dir) / "Recordings"

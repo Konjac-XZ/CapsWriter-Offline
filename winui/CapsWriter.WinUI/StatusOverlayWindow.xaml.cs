@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Drawing;
 using System.Runtime.InteropServices;
 using CapsWriter_WinUI.Backdrops;
 using CapsWriter_WinUI.Models;
 using CapsWriter_WinUI.Services;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
@@ -14,7 +16,6 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 {
     private const int OverlayWidth = 246;
     private const int OverlayHeight = 38;
-    private const int OverlayBottomOffset = 80;
     // Use 16 ms animation steps with 22% attack and 10% release.
     private const double LevelAttackTimeConstantSeconds = 0.064;
     private const double LevelReleaseTimeConstantSeconds = 0.152;
@@ -38,6 +39,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private const uint DwmBlurBehindEnable = 0x00000001;
     private const uint DwmBlurBehindBlurRegion = 0x00000002;
     private readonly PythonServiceClient _client;
+    private readonly DispatcherQueue _dispatcher;
     private readonly object _levelDispatchLock = new();
     private readonly SolidColorBrush _listeningBackground = new(ListeningBackground);
     private readonly SolidColorBrush _clippingBackground = new(ClippingBackground);
@@ -48,12 +50,15 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly Stopwatch _elapsed = new();
     private readonly List<StatusOverlayWindow> _otherDisplayOverlays = [];
+    private Rectangle? _toastWorkArea;
     private ScreenGlowOverlay? _screenGlow;
     private double _targetLevel;
     private double _displayLevel;
     private long _lastRenderTimestamp;
     private bool _isLevelRendering;
     private bool _isListeningVisible;
+    private bool _isStartingVisible;
+    private string? _startingFeedbackId;
     private bool _isClipping;
     private long _clippingUntilTimestamp;
     private bool _levelDispatchQueued;
@@ -66,15 +71,14 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private IntPtr _backgroundBrush;
     private WindowProcedure? _windowProcedure;
 
-    public StatusOverlayWindow(PythonServiceClient client, bool subscribeToStatus = true)
+    internal long? ToastOrder { get; private set; }
+
+    public StatusOverlayWindow(PythonServiceClient client)
     {
         InitializeComponent();
         SystemBackdrop = new TransparentBackdrop();
         _client = client;
-        if (subscribeToStatus)
-        {
-            _client.StatusOverlayReceived += Client_StatusOverlayReceived;
-        }
+        _dispatcher = DispatcherQueue;
         _timer.Tick += Timer_Tick;
         _toastTimer.Tick += (_, _) =>
         {
@@ -198,17 +202,21 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
     }
 
-    private void Client_StatusOverlayReceived(object? sender, StatusOverlayEvent overlayEvent)
+    internal void QueueStatusEvent(StatusOverlayEvent overlayEvent)
     {
         if (overlayEvent.Action != "level")
         {
-            DispatcherQueue.TryEnqueue(() =>
+            bool queued = _dispatcher.TryEnqueue(() =>
             {
                 if (!_disposed)
                 {
                     ApplyEvent(overlayEvent);
                 }
             });
+            if (!queued)
+            {
+                FeedbackTiming.Log(overlayEvent.FeedbackId, "overlay.dispatch_rejected");
+            }
             return;
         }
 
@@ -231,7 +239,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             }
             _levelDispatchQueued = true;
         }
-        if (!DispatcherQueue.TryEnqueue(ApplyPendingLevelEvent))
+        if (!_dispatcher.TryEnqueue(ApplyPendingLevelEvent))
         {
             lock (_levelDispatchLock)
             {
@@ -260,13 +268,77 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
     public void ShowToast(string message, bool enabled)
     {
-        _toastTimer.Stop();
         SolidColorBrush background = enabled ? _retrievingBackground : _polishingBackground;
-        ConfigureIndicator(message, background);
-        MoveToCursorDisplay();
-        AppWindow.Show(false);
-        ShowOtherDisplayOverlays(background, message);
+        IntPtr monitor = GetCursorMonitor();
+        if (TryGetWorkArea(monitor, out Rect workArea))
+        {
+            PrepareToast(monitor, workArea, message, background);
+        }
+        UpdateOtherDisplayOverlays(monitor, (overlay, display, area) =>
+            overlay.PrepareToast(display, area, message, background));
+        StartToast();
+    }
+
+    internal void ShowForegroundToast(string message, IntPtr foregroundWindow)
+    {
+        IntPtr monitor = MonitorFromWindow(foregroundWindow, MonitorDefaultToNearest);
+        if (monitor == IntPtr.Zero)
+        {
+            monitor = GetCursorMonitor();
+        }
+        if (TryGetWorkArea(monitor, out Rect workArea))
+        {
+            PrepareToast(monitor, workArea, message, _listeningBackground, OverlayWidth);
+            StartToast();
+        }
+    }
+
+    private void StartToast()
+    {
+        App app = (App)Application.Current;
+        ToastOrder ??= app.NextToastOrder();
+        app.ArrangeStatusToasts();
+        _toastTimer.Stop();
         _toastTimer.Start();
+    }
+
+    private void PrepareToast(
+        IntPtr monitor, Rect workArea, string message, SolidColorBrush background, int width = 202)
+    {
+        ConfigureIndicator(message, background, width);
+        MoveToMonitor(monitor, workArea);
+        _toastWorkArea = workArea.ToRectangle();
+    }
+
+    internal IEnumerable<Rectangle> VisibleOverlayBounds() => _otherDisplayOverlays.Prepend(this)
+        .Where(overlay => overlay.AppWindow.IsVisible)
+        .Select(overlay => new Rectangle(
+            overlay.AppWindow.Position.X, overlay.AppWindow.Position.Y,
+            overlay.AppWindow.Size.Width, overlay.AppWindow.Size.Height));
+
+    internal void PlaceToastOverlays(List<Rectangle> occupied)
+    {
+        foreach (StatusOverlayWindow overlay in _otherDisplayOverlays.Prepend(this))
+        {
+            if (overlay._toastWorkArea is not Rectangle workArea)
+            {
+                continue;
+            }
+            double scale = overlay.DisplayScale;
+            Rectangle? placement = StatusOverlayPlacement.PlaceToast(
+                workArea, overlay.PixelWidth, overlay.PixelHeight, occupied, (int)Math.Ceiling(8 * scale));
+            if (placement is not Rectangle bounds)
+            {
+                overlay.AppWindow.Hide();
+                continue;
+            }
+            overlay.MoveAndResize(bounds);
+            if (!overlay.AppWindow.IsVisible)
+            {
+                overlay.AppWindow.Show(false);
+            }
+            occupied.Add(bounds);
+        }
     }
 
     private void ApplyEvent(StatusOverlayEvent overlayEvent)
@@ -300,12 +372,31 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
 
         string state = overlayEvent.State ?? "listening";
-        string? feedbackId = state == "listening" ? overlayEvent.FeedbackId : null;
+        string? feedbackId = state is "starting" or "listening" ? overlayEvent.FeedbackId : null;
+        if (state == "listening"
+            && _isStartingVisible
+            && _startingFeedbackId == feedbackId
+            && AppWindow.IsVisible)
+        {
+            _isStartingVisible = false;
+            _startingFeedbackId = null;
+            _isListeningVisible = true;
+            StateText.Text = "正在监听";
+            LevelFill.Visibility = Visibility.Visible;
+            _screenGlow?.SetStage(state);
+            StartLevelRendering();
+            FeedbackTiming.Log(feedbackId, "overlay.capture_ready_applied");
+            return;
+        }
+
+        _isStartingVisible = state == "starting";
+        _startingFeedbackId = _isStartingVisible ? feedbackId : null;
         FeedbackTiming.Log(feedbackId, "overlay_apply_entered");
         _firstListeningRenderFeedbackId = null;
         _firstListeningTickFeedbackId = null;
         StateText.Text = state switch
         {
+            "starting" => "启动麦克风",
             "transcribing" => "转录中",
             "retrieving" => "检索中",
             "polishing" => "润色中",
@@ -341,47 +432,47 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         _isClipping = false;
         LevelFill.Visibility = _isListeningVisible ? Visibility.Visible : Visibility.Collapsed;
         ResetLevelMeter();
-        if (_isListeningVisible)
-        {
-            StartLevelRendering();
-        }
         _elapsed.Restart();
         _timer.Start();
         _firstListeningTickFeedbackId = feedbackId;
         FeedbackTiming.Log(feedbackId, "overlay_timer_started");
         UpdateElapsed();
-        FeedbackTiming.Log(feedbackId, "overlay_window_positioning_started");
-        MoveToCursorDisplay();
-        FeedbackTiming.Log(feedbackId, "overlay_window_show_started");
-        AppWindow.Show(false);
-        _firstListeningRenderFeedbackId = feedbackId;
-        if (feedbackId is not null)
+        IntPtr monitor = GetCursorMonitor();
+        if (TryGetWorkArea(monitor, out Rect workArea))
         {
-            FeedbackTiming.Log(feedbackId, "overlay_window_show_returned", new()
+            ShowOnDisplay(monitor, workArea, feedbackId);
+            _firstListeningRenderFeedbackId = feedbackId;
+            if (feedbackId is not null)
             {
-                ["timer_elapsed_ms"] = _elapsed.Elapsed.TotalMilliseconds,
-            });
+                FeedbackTiming.Log(feedbackId, "overlay_window_show_returned", new()
+                {
+                    ["timer_elapsed_ms"] = _elapsed.Elapsed.TotalMilliseconds,
+                });
+            }
         }
-        ShowOtherDisplayOverlays(stateBackground);
+        UpdateOtherDisplayOverlays(monitor, (overlay, display, area) =>
+        {
+            overlay.ConfigureIndicator("CapsWriter 工作中", stateBackground);
+            overlay.ShowOnDisplay(display, area);
+        });
         FeedbackTiming.Log(feedbackId, "overlay_secondary_displays_returned");
+        ((App)Application.Current).ArrangeStatusToasts();
+        FeedbackTiming.Log(feedbackId, "overlay_layout_returned");
+        if (_isListeningVisible || _firstListeningRenderFeedbackId is not null)
+        {
+            StartLevelRendering();
+        }
     }
 
-    private void ShowOtherDisplayOverlays(
-        SolidColorBrush stateBackground,
-        string message = "CapsWriter 工作中")
+    private void UpdateOtherDisplayOverlays(
+        IntPtr primaryMonitor, Action<StatusOverlayWindow, IntPtr, Rect> update)
     {
-        GetCursorPos(out Point cursor);
-        IntPtr cursorMonitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
-        List<Rect> otherDisplays = [];
+        List<(IntPtr Monitor, Rect Area)> otherDisplays = [];
         EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (monitor, _, _, _) =>
         {
-            if (monitor != cursorMonitor)
+            if (monitor != primaryMonitor && TryGetWorkArea(monitor, out Rect area))
             {
-                MonitorInfo info = new() { Size = Marshal.SizeOf<MonitorInfo>() };
-                if (GetMonitorInfo(monitor, ref info))
-                {
-                    otherDisplays.Add(info.WorkArea);
-                }
+                otherDisplays.Add((monitor, area));
             }
             return true;
         }, IntPtr.Zero);
@@ -390,24 +481,20 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         {
             if (i == _otherDisplayOverlays.Count)
             {
-                _otherDisplayOverlays.Add(new StatusOverlayWindow(_client, subscribeToStatus: false));
+                _otherDisplayOverlays.Add(new StatusOverlayWindow(_client));
             }
-            _otherDisplayOverlays[i].ShowWorkingIndicator(otherDisplays[i], stateBackground, message);
+            (IntPtr monitor, Rect area) = otherDisplays[i];
+            update(_otherDisplayOverlays[i], monitor, area);
         }
         for (int i = otherDisplays.Count; i < _otherDisplayOverlays.Count; i++)
         {
-            _otherDisplayOverlays[i].AppWindow.Hide();
+            StatusOverlayWindow overlay = _otherDisplayOverlays[i];
+            overlay._toastWorkArea = null;
+            overlay.AppWindow.Hide();
         }
     }
 
-    private void ShowWorkingIndicator(Rect bounds, SolidColorBrush stateBackground, string message)
-    {
-        ConfigureIndicator(message, stateBackground);
-        MoveToDisplay(bounds);
-        AppWindow.Show(false);
-    }
-
-    private void ConfigureIndicator(string message, SolidColorBrush stateBackground)
+    private void ConfigureIndicator(string message, SolidColorBrush stateBackground, int width = 202)
     {
         StateText.Text = message;
         StatusPane.Background = stateBackground;
@@ -416,8 +503,10 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         LevelFill.Visibility = Visibility.Collapsed;
         ElapsedText.Visibility = Visibility.Collapsed;
         AbandonPane.Visibility = Visibility.Collapsed;
-        OverlayRoot.Width = 202;
-        AppWindow.Resize(new SizeInt32(202, OverlayHeight));
+        OverlayRoot.Width = width;
+        OverlayRoot.ColumnDefinitions[0].Width = new GridLength(width);
+        OverlayRoot.ColumnDefinitions[1].Width = new GridLength(0);
+        OverlayRoot.ColumnDefinitions[2].Width = new GridLength(0);
     }
 
     private void SetClippingWarning(bool clipping)
@@ -442,12 +531,16 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         _timer.Stop();
         _elapsed.Reset();
         _isListeningVisible = false;
+        _isStartingVisible = false;
+        _startingFeedbackId = null;
         ResetLevelMeter();
+        ToastOrder = null;
         AppWindow.Hide();
         foreach (StatusOverlayWindow overlay in _otherDisplayOverlays)
         {
             overlay.AppWindow.Hide();
         }
+        ((App)Application.Current).ArrangeStatusToasts();
     }
 
     private void StartLevelRendering()
@@ -482,13 +575,6 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
     private void CompositionTarget_Rendering(object? sender, object args)
     {
-        if (!_isListeningVisible)
-        {
-            StopLevelRendering();
-            return;
-        }
-
-        long now = Stopwatch.GetTimestamp();
         if (_firstListeningRenderFeedbackId is string feedbackId)
         {
             _firstListeningRenderFeedbackId = null;
@@ -496,7 +582,15 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             {
                 ["timer_elapsed_ms"] = _elapsed.Elapsed.TotalMilliseconds,
             });
+            _client.SampleFeedbackMemory(feedbackId, "memory.overlay_first_render");
         }
+        if (!_isListeningVisible)
+        {
+            StopLevelRendering();
+            return;
+        }
+
+        long now = Stopwatch.GetTimestamp();
         double elapsedSeconds = Stopwatch.GetElapsedTime(_lastRenderTimestamp, now).TotalSeconds;
         _lastRenderTimestamp = now;
         // A delayed UI frame should catch up over several render frames instead
@@ -537,25 +631,44 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private void UpdateElapsed() =>
         ElapsedText.Text = $"{Math.Min(_elapsed.Elapsed.TotalSeconds, 999.9),5:0.0}s";
 
-    private void MoveToCursorDisplay()
+    private static IntPtr GetCursorMonitor()
     {
         GetCursorPos(out Point cursor);
-        IntPtr monitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
-        MonitorInfo info = new() { Size = Marshal.SizeOf<MonitorInfo>() };
-        if (!GetMonitorInfo(monitor, ref info))
-        {
-            return;
-        }
-        MoveToDisplay(info.WorkArea);
+        return MonitorFromPoint(cursor, MonitorDefaultToNearest);
     }
 
-    private void MoveToDisplay(Rect bounds)
+    private static bool TryGetWorkArea(IntPtr monitor, out Rect workArea)
     {
-        int width = (int)OverlayRoot.Width;
-        int x = bounds.Left + (bounds.Right - bounds.Left - width) / 2;
-        int y = bounds.Bottom - OverlayHeight - OverlayBottomOffset;
-        AppWindow.Move(new PointInt32(x, y));
+        MonitorInfo info = new() { Size = Marshal.SizeOf<MonitorInfo>() };
+        bool found = GetMonitorInfo(monitor, ref info);
+        workArea = info.WorkArea;
+        return found;
     }
+
+    private double DisplayScale => GetDpiForWindow(_windowHandle) / 96.0;
+    private int PixelWidth => (int)Math.Ceiling(OverlayRoot.Width * DisplayScale);
+    private int PixelHeight => (int)Math.Ceiling(OverlayHeight * DisplayScale);
+
+    private void MoveToMonitor(IntPtr monitor, Rect workArea)
+    {
+        if (MonitorFromWindow(_windowHandle, MonitorDefaultToNearest) != monitor)
+        {
+            var placement = StatusOverlayPlacement.BottomCenter(workArea.ToRectangle(), PixelWidth, PixelHeight);
+            AppWindow.Move(new PointInt32(placement.X, placement.Y));
+        }
+    }
+
+    private void ShowOnDisplay(IntPtr monitor, Rect workArea, string? feedbackId = null)
+    {
+        FeedbackTiming.Log(feedbackId, "overlay_window_positioning_started");
+        MoveToMonitor(monitor, workArea);
+        MoveAndResize(StatusOverlayPlacement.BottomCenter(workArea.ToRectangle(), PixelWidth, PixelHeight));
+        FeedbackTiming.Log(feedbackId, "overlay_window_show_started");
+        AppWindow.Show(false);
+    }
+
+    private void MoveAndResize(Rectangle bounds) =>
+        AppWindow.MoveAndResize(new RectInt32(bounds.X, bounds.Y, bounds.Width, bounds.Height));
 
     private async void Abandon_Click(object sender, RoutedEventArgs e)
     {
@@ -582,7 +695,6 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         _disposed = true;
         _screenGlow?.Dispose();
         _screenGlow = null;
-        _client.StatusOverlayReceived -= Client_StatusOverlayReceived;
         lock (_levelDispatchLock)
         {
             _pendingLevelEvent = null;
@@ -623,6 +735,8 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         public int Top;
         public int Right;
         public int Bottom;
+
+        public readonly Rectangle ToRectangle() => Rectangle.FromLTRB(Left, Top, Right, Bottom);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -686,6 +800,12 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromPoint(Point point, int flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr window, int flags);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

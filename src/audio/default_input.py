@@ -7,6 +7,8 @@ from pycaw.pycaw import AudioUtilities
 
 
 ACTIVE_DEVICE_STATE = 1
+DEVICE_FRIENDLY_NAME_FMTID = "{a45c254e-df1c-4efd-8020-67d146a850e0}"
+DEVICE_FRIENDLY_NAME_PID = 14
 
 
 class DefaultInputNotifications(MMNotificationClient):
@@ -28,6 +30,13 @@ class DefaultInputNotifications(MMNotificationClient):
 
     def on_device_state_changed(self, device_id, new_state, new_state_id):
         self._wake()
+
+    def on_property_value_changed(self, device_id, property_struct, fmtid, pid):
+        if (
+            pid == DEVICE_FRIENDLY_NAME_PID
+            and str(fmtid).lower() == DEVICE_FRIENDLY_NAME_FMTID
+        ):
+            self._wake()
 
 
 def get_default_input(enumerator) -> tuple[str, str]:

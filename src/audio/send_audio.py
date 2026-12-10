@@ -34,7 +34,7 @@ from src.audio.retry_cache import (
 from src.audio.write_file import write_file
 from src.audio.silence import DetectionStatus, PreparedAudio, prepare_audio
 from src.audio.recording_decode import decode_recording, payload_duration_seconds
-from src.audio.recording import capture_lock
+from src.audio.recording import capture_lock, discard_input_ready, recording_id
 from src.infra.config import config as Config
 from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import log_event, log_exception
@@ -885,6 +885,8 @@ async def _gather_audio_once(
 
 
 async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
+    with capture_lock:
+        input_owner = recording_id()
     task_id = str(uuid.uuid1())
     started_at = time.time()
     machine = TranscriptionTaskMachine(
@@ -1077,6 +1079,7 @@ async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
         if message_queued:
             polish_prefetch_task = None
     except asyncio.CancelledError:
+        discard_input_ready(input_owner)
         if not machine.terminal:
             now = time.time()
             message_queued = await machine.cancel(
@@ -1085,6 +1088,7 @@ async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
             )
         raise
     except Exception as e:
+        discard_input_ready(input_owner)
         _emit_status_overlay("hide")
         log_exception(
             logger,

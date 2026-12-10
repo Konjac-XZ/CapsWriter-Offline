@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
 using CapsWriter_WinUI.Services;
 
 namespace CapsWriter_WinUI;
@@ -38,6 +39,7 @@ internal sealed class ScreenGlowOverlay : IDisposable
     private string _stage = "listening";
     private bool _visible;
     private bool _disposed;
+    private bool _firstRenderPending;
     private string? _firstVisibleFrameFeedbackId;
     private readonly LightingEffectsSettings _settings;
 
@@ -114,6 +116,13 @@ internal sealed class ScreenGlowOverlay : IDisposable
         _clock.Restart();
         _lastRenderTimestamp = Stopwatch.GetTimestamp();
         _firstVisibleFrameFeedbackId = feedbackId;
+        if (!_firstRenderPending)
+        {
+            _firstRenderPending = true;
+            CompositionTarget.Rendering += RenderFirstFrame;
+        }
+        // Hidden windows may not receive a XAML rendering callback. The
+        // existing animation timer can submit the first frame in that case.
         _timer.Start();
         if (feedbackId is not null)
         {
@@ -171,7 +180,23 @@ internal sealed class ScreenGlowOverlay : IDisposable
         if (!_visible) return;
         _visible = false;
         _firstVisibleFrameFeedbackId = null;
+        CancelFirstRender();
         _lastRenderTimestamp = Stopwatch.GetTimestamp();
+    }
+
+    private void RenderFirstFrame(object? sender, object args)
+    {
+        if (!_firstRenderPending) return;
+        _timer.Stop();
+        _timer.Start();
+        Render(sender, args);
+    }
+
+    private void CancelFirstRender()
+    {
+        if (!_firstRenderPending) return;
+        _firstRenderPending = false;
+        CompositionTarget.Rendering -= RenderFirstFrame;
     }
 
     private void Render(object? sender, object args)
@@ -180,6 +205,14 @@ internal sealed class ScreenGlowOverlay : IDisposable
         long now = Stopwatch.GetTimestamp();
         double elapsed = _lastRenderTimestamp == 0 ? 0
             : Stopwatch.GetElapsedTime(_lastRenderTimestamp, now).TotalSeconds;
+        bool firstRender = _firstRenderPending;
+        if (firstRender)
+        {
+            CancelFirstRender();
+            // A rendering callback can arrive almost immediately. Advance by
+            // one nominal animation step so the first submission has alpha.
+            elapsed = Math.Max(elapsed, _timer.Interval.TotalSeconds);
+        }
         _lastRenderTimestamp = now;
         _fadeProgress = Math.Clamp(_fadeProgress + elapsed * settings.FadeSpeed
             * (_visible ? 1 / FadeInSeconds : -1 / FadeOutSeconds), 0, 1);
@@ -224,6 +257,12 @@ internal sealed class ScreenGlowOverlay : IDisposable
         }
         double intensity = _opacity * settings.Brightness / 100
             * Math.Clamp(0.88 + 0.16 * _level + 0.1 * Math.Sin(time * 2.4), 0, 1);
+        if (firstRender)
+        {
+            // Keep the first native frame nontransparent after alpha
+            // quantization, even at the lowest brightness and fade speed.
+            intensity = Math.Max(intensity, 1.0 / byte.MaxValue);
+        }
         // Color textures update at 30 Hz; native surface opacity updates at 60 Hz.
         // Fading does not need to regenerate and copy every pixel each frame.
         if (refreshPixels) _lastPaletteTimestamp = now;
@@ -253,6 +292,7 @@ internal sealed class ScreenGlowOverlay : IDisposable
         if (_disposed) return;
         _disposed = true;
         _settings.Changed -= Settings_Changed;
+        CancelFirstRender();
         _timer.Stop();
         _timer.Tick -= Render;
         ClearEdges();

@@ -128,6 +128,38 @@ public sealed class MediaButtonReconnectGuardTests
         Assert.True(changed.WaitOne(0));
     }
 
+    [Fact]
+    public void SessionDisconnectSignalsWorkerAndMarksOnlyDisconnectedSession()
+    {
+        using AutoResetEvent changed = new(false);
+        WasapiKeepAlive.SessionNotifications disconnectedSession = new(changed);
+        WasapiKeepAlive.SessionNotifications currentSession = new(changed);
+
+        Assert.False(disconnectedSession.Disconnected);
+        Assert.Equal(0, disconnectedSession.OnSessionDisconnected(0));
+
+        Assert.True(changed.WaitOne(0));
+        Assert.True(disconnectedSession.Disconnected);
+        Assert.False(currentSession.Disconnected);
+    }
+
+    [Fact]
+    public void OtherSessionNotificationsLeaveWorkerWaiting()
+    {
+        using AutoResetEvent changed = new(false);
+        WasapiKeepAlive.SessionNotifications session = new(changed);
+
+        session.OnDisplayNameChanged(IntPtr.Zero, IntPtr.Zero);
+        session.OnIconPathChanged(IntPtr.Zero, IntPtr.Zero);
+        session.OnSimpleVolumeChanged(0.5f, false, IntPtr.Zero);
+        session.OnChannelVolumeChanged(0, IntPtr.Zero, 0, IntPtr.Zero);
+        session.OnGroupingParamChanged(IntPtr.Zero, IntPtr.Zero);
+        session.OnStateChanged(1);
+
+        Assert.False(changed.WaitOne(0));
+        Assert.False(session.Disconnected);
+    }
+
     private sealed class ManualClock : TimeProvider
     {
         private long _milliseconds;
