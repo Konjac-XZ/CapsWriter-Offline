@@ -22,7 +22,11 @@ public sealed class ScreenGlowPixelsTests(ITestOutputHelper output)
         long originalArea = 0, croppedArea = 0;
         foreach (var (edgeX, edgeY, edgeWidth, edgeHeight) in edges)
         {
-            byte[] alpha = new byte[edgeWidth * edgeHeight];
+            byte[] expectedAlpha = new byte[edgeWidth * edgeHeight];
+            byte[] alpha = ScreenGlowPixels.BuildAlpha(
+                ScreenGlowPixels.GetAxisDistances(edgeX, edgeWidth, width, scale),
+                ScreenGlowPixels.GetAxisDistances(edgeY, edgeHeight, height, scale),
+                glowWidth);
             ushort[] indices = new ushort[alpha.Length];
             int[] original = new int[alpha.Length];
             for (int y = 0; y < edgeHeight; y++)
@@ -34,7 +38,7 @@ public sealed class ScreenGlowPixelsTests(ITestOutputHelper output)
                     int i = y * edgeWidth + x;
                     double h = Falloff((float)(Math.Min(left, right) / scale), glowWidth);
                     double v = Falloff((float)(Math.Min(top, bottom) / scale), glowWidth);
-                    int a = alpha[i] = (byte)(255 * (1 - (1 - h) * (1 - v)));
+                    int a = expectedAlpha[i] = (byte)(255 * (1 - (1 - h) * (1 - v)));
                     double perimeter = 2.0 * (width + height);
                     double along = top <= Math.Min(Math.Min(left, right), bottom) ? px
                         : right <= Math.Min(left, bottom) ? width + py
@@ -45,6 +49,7 @@ public sealed class ScreenGlowPixelsTests(ITestOutputHelper output)
                         | ((((color >> 8) & 255) * a / 255) << 8) | ((color & 255) * a / 255);
                 }
             }
+            Assert.Equal(expectedAlpha, alpha);
             var bounds = ScreenGlowPixels.FindBounds(alpha, edgeWidth, edgeHeight);
             int[] packed = new int[bounds.Width * bounds.Height];
             ScreenGlowPixels.Fill(packed, alpha, indices, edgeWidth, bounds, palette);

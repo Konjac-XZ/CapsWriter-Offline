@@ -39,6 +39,9 @@ RECORDING_LOW_WATER_BYTES = 336 * 1024 * 1024
 RECORDING_RETENTION_MUTEX_NAME = "Local\\CapsWriterOffline.AudioRetention.v1"
 _LOGGER = logging.getLogger("capswriter.audio.retry_cache")
 _retention_fallback_lock = threading.Lock()
+_retention_condition = threading.Condition()
+_retention_pending: set[Path] = set()
+_retention_worker: threading.Thread | None = None
 _audio_levels_lock = threading.Lock()
 _audio_levels_cache_key: tuple[str, int, int] | None = None
 _audio_levels_cache_value: tuple[float, float] | None = None
@@ -192,14 +195,22 @@ def _recording_files(root: Path) -> list[Path]:
     ]
 
 
-def _recording_groups(root: Path) -> list[list[Path]]:
+def _recording_groups(root: Path) -> list[tuple[float, list[Path]]]:
     """Treat full and trimmed files as one unit when applying retention."""
-    groups: dict[str, list[Path]] = {}
+    groups: dict[str, list[tuple[float, Path]]] = {}
     for path in _recording_files(root):
+        try:
+            modified_at = path.stat().st_mtime
+        except OSError:
+            continue
         key = path.stem.removesuffix(".trimmed")
-        groups.setdefault(key, []).append(path)
+        groups.setdefault(key, []).append((modified_at, path))
     return sorted(
-        groups.values(), key=lambda paths: min(path.stat().st_mtime for path in paths)
+        (
+            (min(modified_at for modified_at, _ in files), [path for _, path in files])
+            for files in groups.values()
+        ),
+        key=lambda group: group[0],
     )
 
 
@@ -250,14 +261,7 @@ def get_latest_playback_path() -> Path | None:
 def write_optional_trimmed_recording(original: Path, payload: bytes, mime: str) -> Path:
     target = _atomic_write(trimmed_recording_path(original, mime), payload)
     if original.parent == RECORDINGS_DIR:
-        if not cleanup_recording_retention(RECORDINGS_DIR):
-            log_event(
-                _LOGGER,
-                "WARNING",
-                "recording.retention_unsatisfied",
-                "录音保留预算无法安全满足",
-                recordings_directory=str(RECORDINGS_DIR),
-            )
+        _schedule_recording_retention(original.parent)
     return target
 
 
@@ -384,8 +388,8 @@ def cleanup_recording_retention(
                     path.unlink()
             except OSError:
                 pass
-        for paths in groups:
-            if min(path.stat().st_mtime for path in paths) >= cutoff:
+        for modified_at, paths in groups:
+            if modified_at >= cutoff:
                 continue
             for path in paths:
                 try:
@@ -408,7 +412,7 @@ def cleanup_recording_retention(
         if total <= max_bytes:
             return True
 
-        for paths in _recording_groups(root):
+        for _, paths in _recording_groups(root):
             for path in paths:
                 try:
                     size = path.stat().st_size
@@ -421,6 +425,57 @@ def cleanup_recording_retention(
         return total <= max_bytes
 
 
+def _run_recording_retention() -> None:
+    while True:
+        with _retention_condition:
+            _retention_condition.wait_for(lambda: bool(_retention_pending))
+            root = _retention_pending.pop()
+        try:
+            if not cleanup_recording_retention(root):
+                log_event(
+                    _LOGGER,
+                    "WARNING",
+                    "recording.retention_unsatisfied",
+                    "录音保留预算无法安全满足",
+                    recordings_directory=str(root),
+                )
+        except Exception as exc:
+            log_exception(
+                _LOGGER,
+                "WARNING",
+                "recording.retention_failed",
+                "录音保留清理失败",
+                exc,
+                recordings_directory=str(root),
+            )
+
+
+def _schedule_recording_retention(root: Path) -> None:
+    """Coalesce directory scans while leaving archive writes independent."""
+    global _retention_worker
+    try:
+        with _retention_condition:
+            _retention_pending.add(root)
+            if _retention_worker is None or not _retention_worker.is_alive():
+                worker = threading.Thread(
+                    target=_run_recording_retention,
+                    name="capswriter-recording-retention",
+                    daemon=True,
+                )
+                worker.start()
+                _retention_worker = worker
+            _retention_condition.notify()
+    except RuntimeError as exc:
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "recording.retention_worker_failed",
+            "无法启动录音保留清理",
+            exc,
+            recordings_directory=str(root),
+        )
+
+
 def write_recording_archive(
     audio_bytes: bytes,
     mime: str,
@@ -429,7 +484,7 @@ def write_recording_archive(
     recorded_at: float,
     trimmed: bool = False,
 ) -> Path:
-    """Persist one completed recording and apply the independent budget."""
+    """Atomically persist one completed recording and schedule retention."""
     if not audio_bytes:
         raise ValueError("recording archive cannot be empty")
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -440,14 +495,7 @@ def write_recording_archive(
         RECORDINGS_DIR / f"{timestamp}_{safe_task_id}{variant}{suffix_for_mime(mime)}"
     )
     target = _atomic_write(target, audio_bytes)
-    if not cleanup_recording_retention(RECORDINGS_DIR):
-        log_event(
-            _LOGGER,
-            "WARNING",
-            "recording.retention_unsatisfied",
-            "录音保留预算无法安全满足",
-            recordings_directory=str(RECORDINGS_DIR),
-        )
+    _schedule_recording_retention(target.parent)
     return target
 
 

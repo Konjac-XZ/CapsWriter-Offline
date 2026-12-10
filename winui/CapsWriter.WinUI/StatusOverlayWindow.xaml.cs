@@ -59,6 +59,8 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private bool _levelDispatchQueued;
     private bool _disposed;
     private StatusOverlayEvent? _pendingLevelEvent;
+    private string? _firstListeningRenderFeedbackId;
+    private string? _firstListeningTickFeedbackId;
     private IntPtr _windowHandle;
     private IntPtr _originalWindowProcedure;
     private IntPtr _backgroundBrush;
@@ -298,6 +300,10 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
 
         string state = overlayEvent.State ?? "listening";
+        string? feedbackId = state == "listening" ? overlayEvent.FeedbackId : null;
+        FeedbackTiming.Log(feedbackId, "overlay_apply_entered");
+        _firstListeningRenderFeedbackId = null;
+        _firstListeningTickFeedbackId = null;
         StateText.Text = state switch
         {
             "transcribing" => "转录中",
@@ -321,7 +327,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         {
             _screenGlow ??= new ScreenGlowOverlay(((App)Application.Current).LightingEffects);
             _screenGlow.SetStage(state);
-            _screenGlow.ShowAtCursor();
+            _screenGlow.ShowAtCursor(feedbackId);
         }
         catch (Exception exception)
         {
@@ -341,10 +347,23 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
         _elapsed.Restart();
         _timer.Start();
+        _firstListeningTickFeedbackId = feedbackId;
+        FeedbackTiming.Log(feedbackId, "overlay_timer_started");
         UpdateElapsed();
+        FeedbackTiming.Log(feedbackId, "overlay_window_positioning_started");
         MoveToCursorDisplay();
+        FeedbackTiming.Log(feedbackId, "overlay_window_show_started");
         AppWindow.Show(false);
+        _firstListeningRenderFeedbackId = feedbackId;
+        if (feedbackId is not null)
+        {
+            FeedbackTiming.Log(feedbackId, "overlay_window_show_returned", new()
+            {
+                ["timer_elapsed_ms"] = _elapsed.Elapsed.TotalMilliseconds,
+            });
+        }
         ShowOtherDisplayOverlays(stateBackground);
+        FeedbackTiming.Log(feedbackId, "overlay_secondary_displays_returned");
     }
 
     private void ShowOtherDisplayOverlays(
@@ -417,6 +436,8 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
     private void HideOverlay()
     {
+        _firstListeningRenderFeedbackId = null;
+        _firstListeningTickFeedbackId = null;
         _screenGlow?.Hide();
         _timer.Stop();
         _elapsed.Reset();
@@ -468,6 +489,14 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         }
 
         long now = Stopwatch.GetTimestamp();
+        if (_firstListeningRenderFeedbackId is string feedbackId)
+        {
+            _firstListeningRenderFeedbackId = null;
+            FeedbackTiming.Log(feedbackId, "overlay_first_render_callback", new()
+            {
+                ["timer_elapsed_ms"] = _elapsed.Elapsed.TotalMilliseconds,
+            });
+        }
         double elapsedSeconds = Stopwatch.GetElapsedTime(_lastRenderTimestamp, now).TotalSeconds;
         _lastRenderTimestamp = now;
         // A delayed UI frame should catch up over several render frames instead
@@ -490,6 +519,15 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private void Timer_Tick(object? sender, object e)
     {
         UpdateElapsed();
+        if (_firstListeningTickFeedbackId is string feedbackId)
+        {
+            _firstListeningTickFeedbackId = null;
+            FeedbackTiming.Log(feedbackId, "overlay_first_timer_tick", new()
+            {
+                ["timer_elapsed_ms"] = _elapsed.Elapsed.TotalMilliseconds,
+                ["displayed_elapsed"] = ElapsedText.Text.Trim(),
+            });
+        }
         if (_isClipping && Stopwatch.GetTimestamp() >= _clippingUntilTimestamp)
         {
             SetClippingWarning(false);

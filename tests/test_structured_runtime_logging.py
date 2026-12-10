@@ -4,6 +4,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping, cast
@@ -242,6 +243,54 @@ def _make_closed_session(root: Path, name: str, size: int, age_days: int) -> Pat
     timestamp = datetime.now(UTC).timestamp() - age_days * 86400
     os.utime(marker, (timestamp, timestamp))
     return path
+
+
+def test_due_retention_does_not_block_log_writes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scan_started = threading.Event()
+    release_scan = threading.Event()
+    scan_finished = threading.Event()
+    written = threading.Event()
+
+    def slow_retention(_root: Path) -> bool:
+        scan_started.set()
+        release_scan.wait()
+        scan_finished.set()
+        return True
+
+    monkeypatch.setattr(runtime_logging, "cleanup_log_retention", slow_retention)
+    handler = runtime_logging.StructuredSessionHandler(
+        component="test",
+        run_id="test",
+        root_directory=tmp_path,
+        session_directory=tmp_path,
+        gui_level=logging.CRITICAL,
+        file_level=logging.INFO,
+    )
+    handler._last_retention = float("-inf")
+    logger = logging.Logger("test.retention")
+    logger.addHandler(handler)
+
+    def write_records() -> None:
+        logger.warning("triggers retention")
+        if scan_started.wait(5):
+            logger.warning("writes during retention")
+            written.set()
+
+    writer = threading.Thread(target=write_records)
+    writer.start()
+    try:
+        assert scan_started.wait(5)
+        assert written.wait(5)
+        assert "writes during retention" in handler.text_path.read_text(
+            encoding="utf-8"
+        )
+    finally:
+        release_scan.set()
+        writer.join(timeout=5)
+        handler.close()
+        scan_finished.wait(5)
 
 
 def test_retention_removes_expired_closed_session_and_preserves_unknown(

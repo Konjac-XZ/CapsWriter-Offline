@@ -142,13 +142,17 @@ def _is_feedback_audio_process(process_name: str | None) -> bool:
     )
 
 
-def _emit_status_overlay(action: str, state: str | None = None) -> None:
+def _emit_status_overlay(
+    action: str, state: str | None = None, *, feedback_id: str | None = None
+) -> None:
     if not Config.show_listening_overlay:
         return
     try:
         payload = {"action": action, "emitted_at": time.time()}
         if state:
             payload["state"] = state
+        if feedback_id:
+            payload["feedback_id"] = feedback_id
         gui_event("status_overlay", **payload)
     except Exception:
         pass
@@ -226,7 +230,11 @@ def unmute_all_sessions():
     )
 
 
-def launch_task(recording_mode: RecordingMode = RecordingMode.POLISH):
+def launch_task(
+    recording_mode: RecordingMode = RecordingMode.POLISH,
+    *,
+    feedback_id: str | None = None,
+):
     global task, unpause_needed
     action_start = time.perf_counter()
     with _timed_step("launch:abandon_unfinished_check"):
@@ -252,6 +260,7 @@ def launch_task(recording_mode: RecordingMode = RecordingMode.POLISH):
 
     Cosmic.abandon_requested = False
     Cosmic.active_task_id = None
+    feedback_fields = {"feedback_id": feedback_id} if feedback_id else {}
     # 开始任务时播放提示音
     if Config.play_start_music:
         with _timed_step("launch:play_start_music_import"):
@@ -262,6 +271,7 @@ def launch_task(recording_mode: RecordingMode = RecordingMode.POLISH):
                 "start",
                 Config.start_music_path,
                 Config.start_music_volume,
+                **feedback_fields,
             )
 
     # 记录开始时间
@@ -302,14 +312,16 @@ def launch_task(recording_mode: RecordingMode = RecordingMode.POLISH):
         with _timed_step("launch:status_start"):
             status.start()
         with _timed_step("launch:overlay_show_listening"):
-            _emit_status_overlay("show", "listening")
+            _emit_status_overlay("show", "listening", **feedback_fields)
         log_event(
             _LOGGER,
             "INFO",
             "recording.listening_started",
             "正在聆听……",
+            forward_to_gui=True,
             started_at=t1,
             key_to_listening_ms=max(0.0, (time.time() - t1) * 1000.0),
+            **feedback_fields,
         )
     finally:
         # Always consume the queued begin/data/cancel messages, including when

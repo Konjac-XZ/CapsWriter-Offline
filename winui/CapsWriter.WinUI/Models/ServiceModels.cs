@@ -98,6 +98,12 @@ public sealed class AudioCueEvent
 {
     [JsonPropertyName("cue")]
     public string Cue { get; init; } = string.Empty;
+
+    [JsonPropertyName("feedback_id")]
+    public string? FeedbackId { get; init; }
+
+    [JsonPropertyName("emitted_at")]
+    public double? EmittedAt { get; init; }
 }
 
 public sealed class ModelState
@@ -677,6 +683,12 @@ public sealed class StatusOverlayEvent
 
     [JsonPropertyName("state")]
     public string? State { get; init; }
+
+    [JsonPropertyName("feedback_id")]
+    public string? FeedbackId { get; init; }
+
+    [JsonPropertyName("emitted_at")]
+    public double? EmittedAt { get; init; }
 
     [JsonPropertyName("level")]
     public double? Level { get; init; }

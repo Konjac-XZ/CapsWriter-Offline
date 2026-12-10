@@ -828,12 +828,18 @@ class StructuredSessionHandler(logging.Handler):
         self._write_lock = threading.RLock()
         self._accepting = True
         self._last_retention = time.monotonic()
+        self._retention_requested = threading.Event()
         self.health = {
             "jsonl": SinkHealth(state="disabled"),
             "text": SinkHealth(),
             "retention": SinkHealth(),
         }
         self._record_listener: Callable[[Mapping[str, object]], None] | None = None
+        threading.Thread(
+            target=self._run_retention,
+            name=f"capswriter-{component}-log-retention",
+            daemon=True,
+        ).start()
 
     def set_record_listener(
         self,
@@ -874,19 +880,19 @@ class StructuredSessionHandler(logging.Handler):
                     pass
                 setattr(self, name, None)
 
-    def _rollover_if_needed(self, jsonl_size: int, text_size: int) -> None:
+    def _rollover_if_needed(self, jsonl_size: int, text_size: int) -> bool:
         if self._jsonl_size == 0 and self._text_size == 0:
-            return
+            return False
         if (
             self._jsonl_size + jsonl_size <= MAX_LOG_BYTES
             and self._text_size + text_size <= MAX_LOG_BYTES
         ):
-            return
+            return False
         self._close_streams()
         self.segment += 1
         self._jsonl_size = 0
         self._text_size = 0
-        self._maybe_retention(force=True)
+        return True
 
     def _mark_failed(self, channel: str, exc: BaseException, now: float) -> None:
         health = self.health[channel]
@@ -937,17 +943,32 @@ class StructuredSessionHandler(logging.Handler):
             setattr(self, stream_name, None)
             self._mark_failed(channel, exc, now)
 
-    def _maybe_retention(self, *, force: bool = False) -> None:
-        now = time.monotonic()
-        if not force and now - self._last_retention < RETENTION_INTERVAL_SECONDS:
-            return
-        self._last_retention = now
+    def request_retention(self, *, force: bool = False) -> None:
+        with self._write_lock:
+            if not self._accepting:
+                return
+            now = time.monotonic()
+            if not force and now - self._last_retention < RETENTION_INTERVAL_SECONDS:
+                return
+            self._last_retention = now
+            self._retention_requested.set()
+
+    def _run_retention(self) -> None:
+        while True:
+            self._retention_requested.wait()
+            with self._write_lock:
+                if not self._accepting:
+                    return
+                self._retention_requested.clear()
+            self._clean_retention()
+
+    def _clean_retention(self) -> None:
         try:
             satisfied = cleanup_log_retention(self.root_directory)
             if not satisfied:
                 raise OSError("retention budget cannot be enforced safely")
-        except OSError as exc:
-            self._mark_failed("retention", exc, now)
+        except Exception as exc:
+            self._mark_failed("retention", exc, time.monotonic())
         else:
             health = self.health["retention"]
             if health.state == "degraded":
@@ -1008,12 +1029,14 @@ class StructuredSessionHandler(logging.Handler):
                 if write_to_file:
                     text_payload = _text_bytes(canonical)
                     jsonl_size = len(jsonl_payload) if JSONL_LOGGING_ENABLED else 0
-                    self._rollover_if_needed(jsonl_size, len(text_payload))
+                    rolled_over = self._rollover_if_needed(
+                        jsonl_size, len(text_payload)
+                    )
                     now = time.monotonic()
                     if JSONL_LOGGING_ENABLED:
                         self._write_channel("jsonl", jsonl_payload, now)
                     self._write_channel("text", text_payload, now)
-                    self._maybe_retention()
+                    self.request_retention(force=rolled_over)
                 if not forward_to_gui:
                     listener = None
         except Exception as exc:
@@ -1035,6 +1058,7 @@ class StructuredSessionHandler(logging.Handler):
     def close(self) -> None:
         with self._write_lock:
             self._accepting = False
+            self._retention_requested.set()
             self._close_streams()
         super().close()
 
@@ -1241,5 +1265,5 @@ def configure_runtime_logging(component: str) -> LoggingSession:
             component=component,
             session_directory=str(session_directory),
         )
-        handler._maybe_retention(force=True)
+        handler.request_retention(force=True)
         return session

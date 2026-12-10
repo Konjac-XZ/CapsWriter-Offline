@@ -463,6 +463,13 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         ):
             return {"accepted": False, "recording": bool(Cosmic.on)}
 
+        feedback_id = payload.get("feedback_id")
+        feedback_fields = (
+            {"feedback_id": feedback_id}
+            if isinstance(feedback_id, str) and feedback_id
+            else {}
+        )
+
         def toggle() -> None:
             if Cosmic.on:
                 finish_task()
@@ -470,7 +477,8 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
                 from src.transcribe.events import RecordingMode
 
                 launch_task(
-                    RecordingMode.TRANSLATE if is_translation else RecordingMode.POLISH
+                    RecordingMode.TRANSLATE if is_translation else RecordingMode.POLISH,
+                    **feedback_fields,
                 )
 
         # Acknowledge queue acceptance immediately so the stdin owner can read
@@ -529,7 +537,6 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
             continue
         request_id: object = None
         command = ""
-        dispatch_started: float | None = None
         try:
             payload = json.loads(line[len(COMMAND_MARKER) :])
             if not isinstance(payload, dict):
@@ -540,7 +547,7 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
                     f"unsupported GUI protocol version: {payload.get('protocol_version')}"
                 )
             command = str(payload.get("command", ""))
-            dispatch_started = time.perf_counter()
+            command_started = time.perf_counter()
             log_event(
                 _LOGGER,
                 logging.DEBUG if command == "get_configuration" else "TRACE",
@@ -550,22 +557,25 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
                 request_id=request_id,
                 command=command,
                 stdin_received_at=received_utc,
-                queue_wait_ms=round((dispatch_started - received_at) * 1000, 3),
+                queue_wait_ms=round((command_started - received_at) * 1000, 3),
                 queued_commands=lines.qsize(),
             )
+            dispatch_started = time.perf_counter()
             result = await _dispatch_command(command, payload)
             dispatch_finished = time.perf_counter()
             dispatch_ms = (dispatch_finished - dispatch_started) * 1000
+            start_log_ms = (dispatch_started - command_started) * 1000
             log_event(
                 _LOGGER,
                 logging.DEBUG
-                if command == "get_configuration" or dispatch_ms >= 1000
+                if command == "get_configuration" or start_log_ms + dispatch_ms >= 1000
                 else "TRACE",
                 "gui.command_finished",
                 "GUI 命令处理完成",
                 forward_to_gui=False,
                 request_id=request_id,
                 command=command,
+                start_log_ms=round(start_log_ms, 3),
                 dispatch_ms=round(dispatch_ms, 3),
             )
             gui_event(

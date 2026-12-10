@@ -4,6 +4,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.AppLifecycle;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using CapsWriter_WinUI.Pages;
 using CapsWriter_WinUI.Services;
@@ -291,11 +292,23 @@ public sealed partial class MainWindow : Window
         {
             _lastFunctionKeyToggleTimestamp = now;
         }
-        WinUiDiagnostics.Log(
+        DateTimeOffset observedAt = DateTimeOffset.UtcNow;
+        double observedMonotonicMs = Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency);
+        string? feedbackId = id == F15HotkeyId || id == F16HotkeyId
+            ? Guid.NewGuid().ToString("N")
+            : null;
+        _ = Task.Run(() => WinUiDiagnostics.Log(
             DiagnosticLevel.Debug,
             fromPoll ? "keyboard.function_key_polled" : "keyboard.global_hotkey_received",
             $"Received global {name} input",
-            new Dictionary<string, object?> { ["key"] = name, ["source"] = fromPoll ? "async_state" : "wm_hotkey" });
+            new Dictionary<string, object?>
+            {
+                ["key"] = name,
+                ["source"] = fromPoll ? "async_state" : "wm_hotkey",
+                ["observed_at_utc"] = observedAt,
+                ["observed_monotonic_ms"] = observedMonotonicMs,
+                ["feedback_id"] = feedbackId,
+            }));
         if (id == F14HotkeyId)
         {
             try
@@ -314,14 +327,14 @@ public sealed partial class MainWindow : Window
         }
         else if (id == F15HotkeyId)
         {
-            _ = ((App)Application.Current).ServiceClient.ToggleRecordingAsync("f15");
+            _ = ((App)Application.Current).ServiceClient.ToggleRecordingAsync("f15", feedbackId);
         }
         else if (id == F16HotkeyId)
         {
             PythonServiceClient client = ((App)Application.Current).ServiceClient;
             if (client.TranslationShortcutEnabled)
             {
-                _ = client.ToggleRecordingAsync("f16");
+                _ = client.ToggleRecordingAsync("f16", feedbackId);
             }
             else
             {

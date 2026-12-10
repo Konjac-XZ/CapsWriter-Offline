@@ -220,8 +220,10 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public async Task ToggleRecordingAsync(
         string shortcut,
+        string? feedbackId = null,
         CancellationToken cancellationToken = default) =>
-        await SendCommandAsync("toggle_recording", new { shortcut }, cancellationToken);
+        await SendCommandAsync(
+            "toggle_recording", new { shortcut, feedback_id = feedbackId }, cancellationToken, feedbackId);
 
     public async Task<string> GetLogLevelAsync(CancellationToken cancellationToken = default)
     {
@@ -631,6 +633,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         CancellationToken cancellationToken,
         string? diagnosticRequestId = null)
     {
+        string? feedbackId = command == "toggle_recording" ? diagnosticRequestId : null;
+        FeedbackTiming.Log(feedbackId, "command.started");
         Generation? generation = _generation;
         Process? process = generation?.Process;
         if (process is null || process.HasExited)
@@ -686,14 +690,18 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         await _writeLock.WaitAsync(cancellationToken);
         try
         {
+            FeedbackTiming.Log(feedbackId, "command.write_lock_acquired");
             if (traceTiming) LogTiming("write_lock_acquired");
             await process.StandardInput.WriteLineAsync(line.AsMemory(), cancellationToken);
+            FeedbackTiming.Log(feedbackId, "command.line_written");
             await process.StandardInput.FlushAsync(cancellationToken);
+            FeedbackTiming.Log(feedbackId, "command.flushed");
             if (traceTiming) LogTiming("sent");
         }
         catch
         {
             _pending.TryRemove(requestId, out _);
+            FeedbackTiming.Log(feedbackId, "command.write_failed");
             if (traceTiming) LogTiming("send_failed");
             throw;
         }
@@ -705,6 +713,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         try
         {
             JsonElement result = await completion.Task;
+            FeedbackTiming.Log(feedbackId, "command.acknowledged");
             if (traceTiming) LogTiming("completed");
             return result;
         }
@@ -894,6 +903,11 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                     StatusOverlayEvent? overlayEvent = root.Deserialize<StatusOverlayEvent>();
                     if (overlayEvent is not null)
                     {
+                        if (overlayEvent.FeedbackId is not null)
+                        {
+                            FeedbackTiming.LogReceived(
+                                overlayEvent.FeedbackId, "overlay.received", overlayEvent.EmittedAt);
+                        }
                         StatusOverlayReceived?.Invoke(this, overlayEvent);
                     }
                     break;
@@ -901,6 +915,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                     AudioCueEvent? audioCueEvent = root.Deserialize<AudioCueEvent>();
                     if (audioCueEvent is not null)
                     {
+                        FeedbackTiming.LogReceived(
+                            audioCueEvent.FeedbackId, "audio.received", audioCueEvent.EmittedAt);
                         AudioCueReceived?.Invoke(this, audioCueEvent);
                     }
                     break;

@@ -102,22 +102,27 @@ public partial class App : Application
         object? sender,
         Models.StatusOverlayEvent overlayEvent)
     {
-        _window?.DispatcherQueue.TryEnqueue(() =>
+        bool queued = _window?.DispatcherQueue.TryEnqueue(() =>
         {
+            FeedbackTiming.Log(overlayEvent.FeedbackId, "overlay.first_dispatch_entered");
             if (_statusOverlay is null)
             {
                 ServiceClient.StatusOverlayReceived -= ServiceClient_StatusOverlayReceived;
                 _statusOverlay = new StatusOverlayWindow(ServiceClient);
             }
             _statusOverlay.ApplyExternalEvent(overlayEvent);
-        });
+        }) == true;
+        if (!queued)
+        {
+            FeedbackTiming.Log(overlayEvent.FeedbackId, "overlay.dispatch_rejected");
+        }
     }
 
     private void ServiceClient_AudioCueReceived(
         object? sender,
         Models.AudioCueEvent audioCueEvent)
     {
-        if (!_feedbackSoundPlayer.TryPlay(audioCueEvent.Cue))
+        if (!_feedbackSoundPlayer.TryPlay(audioCueEvent.Cue, audioCueEvent.FeedbackId))
         {
             ServiceClient.ReportLocalLog(
                 $"无法播放原生提示音：{audioCueEvent.Cue}",

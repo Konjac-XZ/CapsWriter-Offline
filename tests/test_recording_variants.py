@@ -12,6 +12,7 @@ def test_archive_keeps_both_versions_and_playback_prefers_trimmed(
     monkeypatch, tmp_path
 ):
     monkeypatch.setattr(retry_cache, "RECORDINGS_DIR", tmp_path)
+    monkeypatch.setattr(retry_cache, "_schedule_recording_retention", Mock())
     full = retry_cache.write_recording_archive(
         b"full", "audio/mpeg", task_id="test", recorded_at=1.0
     )
@@ -31,6 +32,7 @@ def test_latest_untrimmed_recording_does_not_play_an_older_trimmed_one(
     monkeypatch, tmp_path
 ):
     monkeypatch.setattr(retry_cache, "RECORDINGS_DIR", tmp_path)
+    monkeypatch.setattr(retry_cache, "_schedule_recording_retention", Mock())
     retry_cache.write_recording_archive(
         b"old", "audio/mpeg", task_id="old", recorded_at=1.0
     )

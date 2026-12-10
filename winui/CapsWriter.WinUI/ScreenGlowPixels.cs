@@ -6,6 +6,50 @@ internal static class ScreenGlowPixels
 {
     internal readonly record struct Bounds(int X, int Y, int Width, int Height);
 
+    internal static float[] GetAxisDistances(int origin, int length, double screenLength, double scale)
+    {
+        float[] distances = new float[length];
+        for (int i = 0; i < distances.Length; i++)
+        {
+            double center = origin + i + 0.5;
+            distances[i] = (float)(Math.Min(center, screenLength - center) / scale);
+        }
+        return distances;
+    }
+
+    internal static byte[] BuildAlpha(float[] horizontalDistances, float[] verticalDistances, double width)
+    {
+        double[] horizontalTransparency = new double[horizontalDistances.Length];
+        for (int x = 0; x < horizontalTransparency.Length; x++)
+        {
+            horizontalTransparency[x] = 1 - SoftFalloff(horizontalDistances[x], width);
+        }
+
+        byte[] alpha = new byte[horizontalDistances.Length * verticalDistances.Length];
+        for (int y = 0; y < verticalDistances.Length; y++)
+        {
+            double verticalTransparency = 1 - SoftFalloff(verticalDistances[y], width);
+            int row = y * horizontalDistances.Length;
+            for (int x = 0; x < horizontalTransparency.Length; x++)
+            {
+                // Blend neighboring edges continuously at corners.
+                alpha[row + x] = (byte)(255 * (1 - horizontalTransparency[x] * verticalTransparency));
+            }
+        }
+        return alpha;
+    }
+
+    private static double SoftFalloff(double distance, double width)
+    {
+        if (distance >= width) return 0;
+        double normalized = distance / width;
+        double halo = 0.72 * Math.Exp(-Math.Pow(normalized / 0.31, 2))
+            + 0.12 * Math.Exp(-Math.Pow(normalized / 0.56, 2));
+        // Finish the tail smoothly before the edge surface ends.
+        double taper = Math.Clamp((1 - normalized) / 0.2, 0, 1);
+        return halo * taper * taper * (3 - 2 * taper);
+    }
+
     internal static Bounds FindBounds(byte[] alpha, int width, int height)
     {
         int left = width, top = height, right = -1, bottom = -1;

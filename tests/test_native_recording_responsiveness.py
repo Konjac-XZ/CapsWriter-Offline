@@ -10,6 +10,7 @@ import pytest
 
 from src.gui_api import service
 from src.keyboard import shortcut_handler
+from src.keyboard.play_music import play_feedback_sound
 
 
 @pytest.fixture
@@ -163,6 +164,56 @@ def isolated_recording(monkeypatch, recording_worker):
         ("queue_in", asyncio.Queue()),
     ):
         monkeypatch.setattr(shortcut_handler.Cosmic, name, value, raising=False)
+
+
+def test_native_feedback_links_both_start_frames_to_recording_command(
+    monkeypatch, isolated_recording
+):
+    frames = []
+    logs = []
+
+    def capture_frame(kind, **payload):
+        frames.append((kind, payload))
+
+    async def consume(_mode):
+        pass
+
+    monkeypatch.setenv("CAPSWRITER_GUI_PROTOCOL", "2")
+    monkeypatch.setenv("CAPSWRITER_NATIVE_HOTKEY", "f15,f16")
+    monkeypatch.setattr(shortcut_handler.Config, "speech_recognition_shortcut", "f15")
+    monkeypatch.setattr(shortcut_handler.Config, "show_listening_overlay", True)
+    monkeypatch.setattr(shortcut_handler.Config, "play_start_music", True)
+    monkeypatch.setattr(shortcut_handler, "gui_event", capture_frame)
+    monkeypatch.setattr("src.infra.gui_output.gui_event", capture_frame)
+    monkeypatch.setattr(
+        "src.keyboard.play_music.play_feedback_sound", play_feedback_sound
+    )
+    monkeypatch.setattr(shortcut_handler, "send_audio", consume)
+    monkeypatch.setattr(
+        shortcut_handler,
+        "log_event",
+        lambda _logger, _level, event, _message, **fields: logs.append((event, fields)),
+    )
+
+    async def scenario():
+        shortcut_handler.Cosmic.loop = asyncio.get_running_loop()
+        result = await service._dispatch_command(
+            "toggle_recording", {"shortcut": "f15", "feedback_id": "recording-1"}
+        )
+        assert result == {"accepted": True, "queued": True}
+        await shortcut_handler.run_recording_action(lambda: None)
+        assert shortcut_handler.task is not None
+        await asyncio.wrap_future(shortcut_handler.task)
+
+    asyncio.run(scenario())
+
+    assert [kind for kind, _ in frames] == ["audio_cue", "status_overlay"]
+    cue, overlay = [payload for _, payload in frames]
+    assert cue["cue"] == "start"
+    assert (overlay["action"], overlay["state"]) == ("show", "listening")
+    assert cue["feedback_id"] == overlay["feedback_id"] == "recording-1"
+    assert 0 < cue["emitted_at"] <= overlay["emitted_at"]
+    assert dict(logs)["recording.listening_started"]["feedback_id"] == "recording-1"
 
 
 def test_immediate_start_failure_cannot_reshow_listening(

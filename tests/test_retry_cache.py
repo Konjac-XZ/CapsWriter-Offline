@@ -119,6 +119,7 @@ class RetryCacheTest(unittest.TestCase):
             with (
                 mock.patch.object(retry_cache, "RECORDINGS_DIR", recordings_dir),
                 mock.patch.object(retry_cache, "RETRY_AUDIO_DIR", legacy_dir),
+                mock.patch.object(retry_cache, "_schedule_recording_retention"),
             ):
                 first = retry_cache.write_recording_archive(
                     b"first", "audio/mpeg", task_id="c1", recorded_at=10.0
@@ -133,6 +134,48 @@ class RetryCacheTest(unittest.TestCase):
                 self.assertEqual(retry_cache.get_latest_audio_path(), second)
                 self.assertEqual(second.read_bytes(), b"second")
                 self.assertEqual(len(list(recordings_dir.glob("*.mp3"))), 2)
+
+    def test_recording_archive_schedules_retention_without_waiting(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        rescanned = threading.Event()
+        scanned: list[Path] = []
+
+        def slow_retention(directory: Path) -> bool:
+            scanned.append(directory)
+            if len(scanned) == 1:
+                started.set()
+                release.wait(timeout=5)
+            else:
+                rescanned.set()
+            return True
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            recordings_dir = Path(temp_dir)
+            with (
+                mock.patch.object(retry_cache, "RECORDINGS_DIR", recordings_dir),
+                mock.patch.object(
+                    retry_cache, "cleanup_recording_retention", slow_retention
+                ),
+            ):
+                try:
+                    original = retry_cache.write_recording_archive(
+                        b"first", "audio/mpeg", task_id="one", recorded_at=10.0
+                    )
+                    self.assertTrue(started.wait(timeout=5))
+                    second = retry_cache.write_recording_archive(
+                        b"second", "audio/mpeg", task_id="two", recorded_at=11.0
+                    )
+                    trimmed = retry_cache.write_optional_trimmed_recording(
+                        original, b"trimmed", "audio/mpeg"
+                    )
+                    self.assertEqual(second.read_bytes(), b"second")
+                    self.assertEqual(trimmed.read_bytes(), b"trimmed")
+                    self.assertEqual(scanned, [recordings_dir])
+                finally:
+                    release.set()
+                self.assertTrue(rescanned.wait(timeout=5))
+                self.assertEqual(scanned, [recordings_dir, recordings_dir])
 
     def test_latest_audio_falls_back_to_legacy_cache(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
