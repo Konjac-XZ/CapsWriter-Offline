@@ -7,6 +7,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 
 from src.infra.finalized_history import (
     FinalizedHistoryItem,
@@ -22,6 +23,7 @@ _LOGGER = logging.getLogger("capswriter.polish.history")
 _finalized_history: list[FinalizedHistoryItem] = []
 _history_loaded = False
 _history_lock = threading.Lock()
+_persistence_lock = threading.Lock()
 
 
 def asr_context_policy(
@@ -85,7 +87,8 @@ def record_finalized_text(
     asr_text: str | None = None,
     polish_textbox_context: str | None = None,
     polish_history_context: list[str] | tuple[str, ...] | None = None,
-) -> None:
+    defer_save: bool = False,
+) -> Callable[[], None] | None:
     """Append *text* to the rolling history buffer (called from recv_result).
 
     The text should already be post-LLM-polish + regex + pangu + end-punctuation
@@ -143,17 +146,36 @@ def record_finalized_text(
         )
         if len(_finalized_history) > max_size:
             _finalized_history = _finalized_history[-max_size:]
-        if not save_finalized_history(_finalized_history):
-            log_event(
-                _LOGGER,
-                "WARNING",
-                "history.append_failed",
-                "最终文本已提交，但历史记录未能持久化",
-                session_id=session_id,
-            )
         item = _finalized_history[-1]
-        if personalization_enabled and session_id and item.tracking_status == "edited":
-            _journal_correction(session_id, item, current_text)
+
+    def persist() -> None:
+        # Serialize with edits and clear. Snapshot at write time so a queued
+        # append cannot resurrect old content. Readers never wait for this I/O.
+        with _persistence_lock:
+            with _history_lock:
+                if not any(entry is item for entry in _finalized_history):
+                    return
+                snapshot = [replace(entry) for entry in _finalized_history]
+            if not save_finalized_history(snapshot):
+                log_event(
+                    _LOGGER,
+                    "WARNING",
+                    "history.append_failed",
+                    "最终文本已提交，但历史记录未能持久化",
+                    session_id=session_id,
+                )
+            if (
+                personalization_enabled
+                and session_id
+                and item.modified_at is None
+                and item.tracking_status == "edited"
+            ):
+                _journal_correction(session_id, item, current_text)
+
+    if defer_save:
+        return persist
+    persist()
+    return None
 
 
 def _journal_correction(
@@ -237,7 +259,7 @@ def update_finalized_text(session_id: str, current_text: str) -> bool:
     """Apply a trusted TSF edit notification to a persisted history item."""
     if not session_id:
         return False
-    with _history_lock:
+    with _persistence_lock, _history_lock:
         _ensure_history_loaded_locked()
         for item in reversed(_finalized_history):
             if item.session_id != session_id:
@@ -288,7 +310,7 @@ def clear_finalized_history() -> int | None:
     """Clear the rolling history buffer and return the number of cleared items."""
     global _finalized_history, _history_loaded
 
-    with _history_lock:
+    with _persistence_lock, _history_lock:
         _ensure_history_loaded_locked()
         cleared = len(_finalized_history)
         if not save_finalized_history([]):
