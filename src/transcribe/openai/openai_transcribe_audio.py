@@ -214,7 +214,7 @@ async def make_audio_payload(
 
     Returns (buffer, mime, elapsed_ms, payload_sample_rate, payload_channels).
     """
-    t_start = time.time()
+    t_start = time.monotonic()
     in_channels = int(audio_concat.shape[1]) if audio_concat.ndim == 2 else 1
 
     ffmpeg = _ffmpeg_path()
@@ -258,7 +258,7 @@ async def make_audio_payload(
             ]
             returncode, stdout = await _run_encoder(args, f32)
             if returncode == 0 and stdout:
-                elapsed = (time.time() - t_start) * 1000.0
+                elapsed = (time.monotonic() - t_start) * 1000.0
                 return (
                     io.BytesIO(stdout),
                     "audio/mpeg",
@@ -300,7 +300,7 @@ async def make_audio_payload(
             ]
             returncode, stdout = await _run_encoder(args, f32)
             if returncode == 0 and stdout:
-                elapsed = (time.time() - t_start) * 1000.0
+                elapsed = (time.monotonic() - t_start) * 1000.0
                 return (
                     io.BytesIO(stdout),
                     "audio/wav",
@@ -316,7 +316,7 @@ async def make_audio_payload(
     np.nan_to_num(f32_clamped, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
     pcm = (f32_clamped * (2**15 - 1)).astype(np.int16).tobytes()
     wav_buf = _build_wav_buf_from_pcm(pcm, in_channels, actual_sr)
-    elapsed = (time.time() - t_start) * 1000.0
+    elapsed = (time.monotonic() - t_start) * 1000.0
     return wav_buf, "audio/wav", elapsed, int(actual_sr), int(in_channels)
 
 

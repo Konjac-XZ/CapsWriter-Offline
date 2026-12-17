@@ -103,6 +103,20 @@ class TranscriptionTiming:
     submitted_at: float | None
     completed_at: float
 
+    @classmethod
+    def from_wall_clock(
+        cls, started_at: float, submitted_at: float | None, completed_at: float
+    ) -> TranscriptionTiming:
+        """Keep a terminal result usable after a local system clock correction.
+
+        Preserve completion and discard an out-of-order submission. Local
+        durations come from the task's monotonic readings, never these repairs.
+        """
+        start = min(started_at, completed_at)
+        if submitted_at is not None and not start <= submitted_at <= completed_at:
+            submitted_at = None
+        return cls(start, submitted_at, completed_at)
+
     def __post_init__(self) -> None:
         if self.started_at > self.completed_at:
             raise ValueError("Transcription timing starts after completion")

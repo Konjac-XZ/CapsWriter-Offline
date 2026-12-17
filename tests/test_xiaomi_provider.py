@@ -2,7 +2,7 @@ import asyncio
 import base64
 import io
 import json
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 import httpx
 import pytest
@@ -272,7 +272,12 @@ def test_extract_stream_text_reads_openai_chat_delta():
     assert is_delta is True
 
 
-def test_stream_transcribe_joins_deltas_and_emits_cumulative_text(monkeypatch):
+@pytest.mark.parametrize(
+    "interval,expected", [(0.1, ["hello", "hello world"]), (0.01, ["hello"])]
+)
+def test_stream_transcribe_joins_deltas_and_emits_cumulative_text(
+    monkeypatch, interval, expected
+):
     events = [
         {"choices": [{"delta": {"content": "hello"}}]},
         {"choices": [{"delta": {"content": " world"}}]},
@@ -293,7 +298,14 @@ def test_stream_transcribe_joins_deltas_and_emits_cumulative_text(monkeypatch):
         emitted.append(revision)
 
     timestamps = iter([10.0, 10.0, 10.1, 10.2, 10.3])
-    monkeypatch.setattr(xiaomi.time, "time", lambda: next(timestamps, 10.3))
+    ticks = iter([1.0, 1.0 + interval])
+    monkeypatch.setattr(
+        xiaomi,
+        "time",
+        SimpleNamespace(
+            time=lambda: next(timestamps, 10.3), monotonic=lambda: next(ticks)
+        ),
+    )
 
     async def run_case():
         async with httpx.AsyncClient(transport=transport) as client:
@@ -313,7 +325,8 @@ def test_stream_transcribe_joins_deltas_and_emits_cumulative_text(monkeypatch):
     assert result.text == "hello world"
     assert result.timing.submitted_at == 10.0
     assert result.timing.completed_at >= 10.1
-    assert [revision.text for revision in emitted] == ["hello", "hello world"]
+    assert [revision.text for revision in emitted] == expected
+    assert all(revision.emitted_at >= 10 for revision in emitted)
     assert all(
         revision.stability is RevisionStability.REVISABLE for revision in emitted
     )

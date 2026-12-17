@@ -81,13 +81,6 @@ def trace(logger: logging.Logger, message: str, *args: object) -> None:
     logger.log(TRACE_LEVEL, message, *args)
 
 
-def configured_log_level(environ: Mapping[str, str] | None = None) -> int:
-    """Resolve the legacy shared threshold, defaulting safely to INFO."""
-    env = os.environ if environ is None else environ
-    configured = env.get(LOG_LEVEL_ENV, "INFO").strip().upper()
-    return LOG_LEVELS.get(configured, logging.INFO)
-
-
 def _configured_output_log_level(
     environment_name: str,
     environ: Mapping[str, str] | None = None,

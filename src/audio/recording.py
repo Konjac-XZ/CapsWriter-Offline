@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -35,6 +36,7 @@ class _Capture:
     started_at: float
     loop: asyncio.AbstractEventLoop
     on_input_ready: InputReady | None
+    started_tick: float | None
     first_audio_seen: bool = False
 
 
@@ -86,6 +88,7 @@ class AudioCapture:
         *,
         loop: asyncio.AbstractEventLoop,
         on_input_ready: InputReady | None = None,
+        started_tick: float | None = None,
     ) -> None:
         options = snapshot_recording_options()
         with self.lock:
@@ -95,9 +98,11 @@ class AudioCapture:
                 raise ValueError("Cannot start microphone capture for a retry")
             loop.call_soon_threadsafe(
                 job.audio_events.put_nowait,
-                RecordingStarted(job.task_id, started_at, options),
+                RecordingStarted(job.task_id, started_at, options, started_tick),
             )
-            self._current = _Capture(job, started_at, loop, on_input_ready)
+            self._current = _Capture(
+                job, started_at, loop, on_input_ready, started_tick
+            )
 
     def push(
         self,
@@ -110,7 +115,8 @@ class AudioCapture:
             current = self._current
             if current is None or current.job.cancelled or not len(data):
                 return
-            chunk = AudioChunk(current.job.task_id, captured_at, data)
+            tick = time.monotonic() if current.started_tick is not None else None
+            chunk = AudioChunk(current.job.task_id, captured_at, data, tick)
             try:
                 current.loop.call_soon_threadsafe(
                     self._enqueue, current.job.audio_events, chunk, on_queued
@@ -118,7 +124,7 @@ class AudioCapture:
                 if not current.first_audio_seen:
                     current.first_audio_seen = True
                     current.loop.call_soon_threadsafe(
-                        self.publish_input_ready, current.job.task_id, captured_at
+                        self.publish_input_ready, current.job.task_id, captured_at, tick
                     )
             except RuntimeError:
                 # A device callback may race process shutdown.
@@ -135,7 +141,9 @@ class AudioCapture:
         if on_queued is not None:
             on_queued()
 
-    def publish_input_ready(self, expected_id: str, captured_at: float) -> None:
+    def publish_input_ready(
+        self, expected_id: str, captured_at: float, tick: float | None = None
+    ) -> None:
         with self.lock:
             current = self._current
             if current is None or current.job.task_id != expected_id:
@@ -144,9 +152,15 @@ class AudioCapture:
             current.on_input_ready = None
         if callback is not None:
             callback(expected_id, captured_at)
+        elapsed = (
+            tick - current.started_tick
+            if tick is not None and current.started_tick is not None
+            else captured_at - current.started_at
+        )
         _LOGGER.debug(
-            "Recording received first audio block key_to_first_audio_ms=%.1f",
-            max(0.0, (captured_at - current.started_at) * 1000.0),
+            "Recording received first audio block task_id=%s key_to_first_audio_ms=%.1f",
+            expected_id,
+            max(0.0, elapsed * 1000.0),
         )
 
     def discard_input_ready(self, expected_id: str) -> None:
@@ -154,8 +168,10 @@ class AudioCapture:
             if self._current is not None and self._current.job.task_id == expected_id:
                 self._current.on_input_ready = None
 
-    def finish(self, task_id: str, stopped_at: float) -> bool:
-        return self._end(RecordingFinished(task_id, stopped_at))
+    def finish(
+        self, task_id: str, stopped_at: float, *, stopped_tick: float | None = None
+    ) -> bool:
+        return self._end(RecordingFinished(task_id, stopped_at, stopped_tick))
 
     def cancel(self, task_id: str, stopped_at: float) -> bool:
         return self._end(RecordingCancelled(task_id, stopped_at))
@@ -165,6 +181,15 @@ class AudioCapture:
             current = self._current
             if current is None or current.job.task_id != event.recording_id:
                 return False
+            if (
+                isinstance(event, RecordingFinished)
+                and current.started_tick is not None
+            ):
+                if event.tick is None:
+                    event = RecordingFinished(
+                        event.recording_id, event.time, time.monotonic()
+                    )
+                current.job.recording_stopped_tick = event.tick
             self._current = None
             try:
                 current.loop.call_soon_threadsafe(

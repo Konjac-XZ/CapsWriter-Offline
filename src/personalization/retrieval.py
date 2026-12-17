@@ -91,14 +91,6 @@ async def retrieve_rule_message(
     return RetrievedRuleMessage(message, included_ids)
 
 
-def render_rule_message(
-    rules: list[RetrievedRule],
-    max_chars: int,
-) -> str | None:
-    message, _ = _render_rule_message_with_ids(rules, max_chars)
-    return message
-
-
 def _render_rule_message_with_ids(
     rules: list[RetrievedRule],
     max_chars: int,

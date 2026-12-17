@@ -1,7 +1,10 @@
 import io
-import inspect
-from typing import Any
+import logging
+import time
 
+import httpx
+
+from src.infra.runtime_logging import bind_diagnostic_context, log_exception
 from src.provider.domain import (
     InputMode,
     ModelRef,
@@ -9,44 +12,19 @@ from src.provider.domain import (
     RevisionSink,
     TranscriptionRequest,
     TranscriptionResult,
+    TranscriptionTiming,
 )
-from src.infra.runtime_logging import bind_diagnostic_context
-from src.transcribe.contracts import RecognitionContext, RecognitionOptions
+from src.provider.provider_config import provider_manager
 from src.transcribe.context_builder import (
     build_recognition_context,
     build_recognition_options,
 )
-from src.transcribe.openai.openai_transcribe_http import (
-    is_incremental_results_enabled as _get_incremental_results_flag,
-)
-from src.transcribe.providers import make_provider
-from src.transcribe.providers import TranscriptionProvider
+from src.transcribe.contracts import RecognitionContext, RecognitionOptions
+from src.transcribe.failures import transport_failure
+from src.transcribe.providers import TranscriptionProvider, make_provider
+from src.transcribe.retry import attempt_limit
 
-# Import provider manager for dynamic configuration
-try:
-    from src.provider.provider_config import provider_manager
-
-    PROVIDER_MANAGER_AVAILABLE = True
-except ImportError:
-    provider_manager: Any | None = None
-    PROVIDER_MANAGER_AVAILABLE = False
-
-
-def get_incremental_results_flag() -> bool:
-    """Whether providers should request incremental transcript responses."""
-    return _get_incremental_results_flag()
-
-
-def get_stream_flag() -> bool:
-    """Backward-compatible alias for incremental transcript responses."""
-    return get_incremental_results_flag()
-
-
-def initialize_providers() -> None:
-    """Initialize provider configurations on startup."""
-    if provider_manager is not None:
-        provider_manager.load_providers()
-
+_LOGGER = logging.getLogger("capswriter.transcribe.api")
 
 _PREPARED_RUNTIME_KEY: tuple[ModelRef, str, InputMode] | None = None
 _PREPARED_PROVIDER: TranscriptionProvider | None = None
@@ -63,19 +41,14 @@ def prepare_provider_runtime(
     """Prepare the active adapter locally without performing network I/O."""
     global _PREPARED_PROVIDER, _PREPARED_RUNTIME_KEY
     if model is None:
-        manager = provider_manager
-        if manager is None:
-            raise RuntimeError("Transcription provider catalog is unavailable")
-        model = manager.resolve_model()
+        model = provider_manager.resolve_model()
     if model is None:
         raise RuntimeError("Transcription provider catalog has no active model")
     key = _runtime_key(model)
     if _PREPARED_PROVIDER is not None and _PREPARED_RUNTIME_KEY == key:
         return _PREPARED_PROVIDER
     provider = make_provider(model.adapter_type)
-    prepare = getattr(provider, "prepare_runtime", None)
-    if callable(prepare):
-        prepare(model)
+    provider.prepare_runtime(model)
     _PREPARED_PROVIDER = provider
     _PREPARED_RUNTIME_KEY = key
     return provider
@@ -87,11 +60,7 @@ async def close_provider_runtime() -> None:
     _PREPARED_PROVIDER = None
     _PREPARED_RUNTIME_KEY = None
     if provider is not None:
-        close = getattr(provider, "close_runtime", None)
-        if callable(close):
-            result = close()
-            if inspect.isawaitable(result):
-                await result
+        await provider.close_runtime()
 
 
 async def transcribe_audio(
@@ -117,10 +86,7 @@ async def transcribe_audio(
 
     model = resolved_model
     if model is None:
-        manager = provider_manager
-        if manager is None:
-            raise RuntimeError("Transcription provider catalog is unavailable")
-        model = manager.resolve_model()
+        model = provider_manager.resolve_model()
     provider = prepare_provider_runtime(model)
     resolved_context = context or build_recognition_context(model)
     resolved_options = options or build_recognition_options(model)
@@ -130,7 +96,7 @@ async def transcribe_audio(
         task_id=task_id,
         time_start=time_start,
         record_stop=record_stop,
-        max_retries=max_retries,
+        max_retries=attempt_limit(max_retries),
         base_delay=base_delay,
         model=model,
         context=resolved_context,
@@ -143,4 +109,33 @@ async def transcribe_audio(
         provider_id=model.ref.provider_id,
         model_id=model.ref.model_id,
     ):
-        return await provider.transcribe_request(request)
+        # The adapter owns retries. An escaped transport error still needs
+        # a typed terminal event, never another round of uploads.
+        submitted = time.time()
+        try:
+            return await provider.transcribe_request(request)
+        except (
+            httpx.TransportError,
+            httpx.HTTPStatusError,
+            TimeoutError,
+            ConnectionError,
+        ) as exc:
+            completed = time.time()
+            failure = transport_failure(exc)
+            log_exception(
+                _LOGGER,
+                "WARNING",
+                "transcription.transport_failed",
+                "转录传输失败",
+                exc,
+                task_id=task_id,
+                code=failure.code.value,
+            )
+            return TranscriptionResult.failure(
+                failure,
+                TranscriptionTiming.from_wall_clock(
+                    time_start,
+                    submitted,
+                    completed,
+                ),
+            ).with_model_metadata(model)

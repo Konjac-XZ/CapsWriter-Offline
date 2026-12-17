@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from src.transcribe.retry import attempt_limit, can_retry
 from src.provider.domain import (
     FailureCategory,
     FailureCode,
@@ -198,7 +199,7 @@ async def transcribe_with_retries(
     projection: BackendProjection,
 ) -> TranscriptionResult:
     """Upload audio, retry transient failures, then delete the file."""
-    max_retries = max(0, max_retries)
+    limit = attempt_limit(max_retries)
     api_key = get_api_key()
     if not api_key:
         return TranscriptionResult.failure(
@@ -208,7 +209,7 @@ async def transcribe_with_retries(
                 "Gemini API 密钥未配置",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, time.time()),
+            TranscriptionTiming.from_wall_clock(time_start, None, time.time()),
             transport=_transport_metadata(0, False, 0),
         )
     payload_buf.seek(0)
@@ -221,7 +222,7 @@ async def transcribe_with_retries(
                 "没有可转录的音频数据",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, time.time()),
+            TranscriptionTiming.from_wall_clock(time_start, None, time.time()),
             transport=_transport_metadata(0, False, 0),
         )
 
@@ -234,7 +235,7 @@ async def transcribe_with_retries(
     attempts = 0
     try:
         uri = ""
-        for upload_attempt in range(max_retries + 1):
+        for upload_attempt in range(limit):
             if submitted_at is None:
                 submitted_at = time.time()
             try:
@@ -248,12 +249,14 @@ async def transcribe_with_retries(
                 raise
             except Exception as exc:
                 failure, status = _failure_for_exception(exc), 0
-            if upload_attempt < max_retries and failure.retryable:
+            if can_retry(upload_attempt, limit, retryable=failure.retryable):
                 await asyncio.sleep(base_delay * (2**upload_attempt))
                 continue
             return TranscriptionResult.failure(
                 failure,
-                TranscriptionTiming(time_start, submitted_at, time.time()),
+                TranscriptionTiming.from_wall_clock(
+                    time_start, submitted_at, time.time()
+                ),
                 transport=_transport_metadata(status, False, 0),
             )
 
@@ -266,7 +269,7 @@ async def transcribe_with_retries(
             "input": [{"type": "audio", "uri": uri, "mime_type": payload_mime}],
             "generation_config": {"transcription_config": config},
         }
-        for attempt in range(max_retries + 1):
+        for attempt in range(limit):
             attempts = attempt + 1
             try:
                 response = await client.post(
@@ -284,7 +287,9 @@ async def transcribe_with_retries(
                         result_text = _interaction_text(data)
                     except (TypeError, ValueError):
                         result_text = None
-                    timing = TranscriptionTiming(time_start, submitted_at, time.time())
+                    timing = TranscriptionTiming.from_wall_clock(
+                        time_start, submitted_at, time.time()
+                    )
                     metadata = _transport_metadata(last_status, http2, attempts)
                     if result_text is None:
                         return TranscriptionResult.failure(
@@ -308,16 +313,18 @@ async def transcribe_with_retries(
                 _LOGGER.debug(
                     "Gemini interaction attempt failed attempt=%d/%d type=%s",
                     attempts,
-                    max_retries + 1,
+                    limit,
                     type(exc).__name__,
                     exc_info=True,
                 )
-            if attempt < max_retries and failure.retryable:
+            if can_retry(attempt, limit, retryable=failure.retryable):
                 await asyncio.sleep(base_delay * (2**attempt))
                 continue
             return TranscriptionResult.failure(
                 failure,
-                TranscriptionTiming(time_start, submitted_at, time.time()),
+                TranscriptionTiming.from_wall_clock(
+                    time_start, submitted_at, time.time()
+                ),
                 transport=_transport_metadata(last_status, http2, attempts),
             )
     finally:

@@ -249,13 +249,6 @@ def _as_int(value: Any, default: int) -> int:
         return default
 
 
-def _as_float(value: Any, default: float) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
 @dataclass(frozen=True, slots=True)
 class QwenAudio3Profile:
     def capabilities(

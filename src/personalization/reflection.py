@@ -490,6 +490,7 @@ async def _process_reflection_event(
 ) -> str | None:
     events = [event]
     started_at = time.time()
+    started_tick = time.monotonic()
     provider_name = context.provider_name
     model = context.model
     response_status_code: int | None = None
@@ -570,7 +571,7 @@ async def _process_reflection_event(
             applied_count=applied,
             stale_count=stale,
             stored_rule_count=stored_rules,
-            elapsed_ms=round((time.time() - started_at) * 1000, 1),
+            elapsed_ms=round((time.monotonic() - started_tick) * 1000, 1),
             response_status_code=response_status_code,
             response_chars=response_chars,
             response_hash=response_hash,

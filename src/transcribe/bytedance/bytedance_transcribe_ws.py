@@ -405,7 +405,7 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
         if self._websocket is None or self._receiver is None:
             now = time.time()
             return TranscriptionResult.empty(
-                TranscriptionTiming(self.time_start, None, now),
+                TranscriptionTiming.from_wall_clock(self.time_start, None, now),
                 transport=self._metadata(None),
             )
         try:
@@ -431,7 +431,7 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
             error = exc
         self.t_complete = time.time()
         await self._close()
-        timing = TranscriptionTiming(
+        timing = TranscriptionTiming.from_wall_clock(
             self.time_start, self.t_submit or None, self.t_complete
         )
         if error is not None:

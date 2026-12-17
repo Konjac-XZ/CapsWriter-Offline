@@ -23,7 +23,7 @@ from src.transcribe.provider_profiles.soniox import (
     SONIOX_REALTIME_PROFILE_ID,
     get_soniox_projection_payload,
 )
-
+from src.transcribe.retry import attempt_limit, can_retry
 
 logger = logging.getLogger("capswriter.transcribe.soniox.ws")
 
@@ -144,7 +144,7 @@ async def _ws_transcribe(
 
     t_submit = time.time()
     current_text = ""
-    last_emit = 0.0
+    last_emit = float("-inf")
     finished = False
 
     try:
@@ -240,14 +240,14 @@ async def _ws_transcribe(
                             and current_text
                             and revision_sink is not None
                         ):
-                            now = time.time()
+                            now = time.monotonic()
                             if now - last_emit >= 0.05:
                                 last_emit = now
                                 await revision_sink(
                                     TranscriptionRevision(
                                         current_text,
                                         RevisionStability.REVISABLE,
-                                        emitted_at=now,
+                                        emitted_at=time.time(),
                                     )
                                 )
 
@@ -259,7 +259,7 @@ async def _ws_transcribe(
         completed = time.time()
         return TranscriptionResult.cancelled(
             CancellationReason.INPUT_CANCELLED,
-            _timing(time_start, t_submit, completed),
+            TranscriptionTiming.from_wall_clock(time_start, t_submit, completed),
             transport={"websocket": True},
         )
     except Exception as exc:
@@ -287,18 +287,9 @@ async def _ws_transcribe(
         )
     return TranscriptionResult.success(
         current_text,
-        _timing(time_start, t_submit, t_complete),
+        TranscriptionTiming.from_wall_clock(time_start, t_submit, t_complete),
         transport={"websocket": True},
     )
-
-
-def _timing(
-    started: float, submitted: float | None, completed: float
-) -> TranscriptionTiming:
-    effective_start = started if started > 0 and started <= completed else completed
-    if submitted is not None and not (effective_start <= submitted <= completed):
-        submitted = None
-    return TranscriptionTiming(effective_start, submitted, completed)
 
 
 def _failed(
@@ -319,7 +310,7 @@ def _failed(
             retryable=retryable,
             provider_code=provider_code,
         ),
-        _timing(started, submitted, completed),
+        TranscriptionTiming.from_wall_clock(started, submitted, completed),
         transport={"websocket": True},
     )
 
@@ -378,7 +369,8 @@ async def transcribe_with_retries(
     """
     last_result: TranscriptionResult | None = None
 
-    for attempt in range(max_retries):
+    limit = attempt_limit(max_retries)
+    for attempt in range(limit):
         # Reset buffer position each attempt
         try:
             payload_buf.seek(0)
@@ -395,13 +387,15 @@ async def transcribe_with_retries(
                 extensions,
                 revision_sink,
             )
-            if last_result.failure is None or not last_result.failure.retryable:
+            if last_result.failure is None or not can_retry(
+                attempt, limit, retryable=last_result.failure.retryable
+            ):
                 return last_result
         except asyncio.CancelledError:
             completed = time.time()
             return TranscriptionResult.cancelled(
                 CancellationReason.INPUT_CANCELLED,
-                _timing(time_start, None, completed),
+                TranscriptionTiming.from_wall_clock(time_start, None, completed),
                 transport={"websocket": True},
             )
         except RuntimeError as exc:
@@ -435,8 +429,6 @@ async def transcribe_with_retries(
             )
             return last_result
 
-        if attempt + 1 >= max_retries:
-            break
         delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
         await asyncio.sleep(delay)
 

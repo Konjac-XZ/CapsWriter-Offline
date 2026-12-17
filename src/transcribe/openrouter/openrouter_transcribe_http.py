@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 import httpx
 
-from src.infra.user_lexicon import load_words
+from src.transcribe.retry import attempt_limit, can_retry
 from src.provider.domain import (
     FailureCategory,
     FailureCode,
@@ -25,10 +25,7 @@ from src.provider.domain import (
 )
 from src.provider.provider_settings import (
     get_float as ps_get_float,
-    get_context_prompt as ps_get_context_prompt,
-    get_prompt as ps_get_prompt,
     get_str as ps_get_str,
-    get_value as ps_get_value,
 )
 from src.transcribe.contracts import BackendProjection
 
@@ -92,54 +89,6 @@ def get_configured_audio_format() -> str | None:
     return ps_get_str("audio_format", env="OPENROUTER_AUDIO_FORMAT", default="auto")
 
 
-def get_prompt_provider_slug() -> str:
-    return (
-        ps_get_str(
-            "prompt_provider_slug",
-            env="OPENROUTER_PROMPT_PROVIDER_SLUG",
-            default="google-vertex",
-        )
-        or "google-vertex"
-    )
-
-
-def should_send_prompt() -> bool:
-    raw = ps_get_str("send_prompt", env="OPENROUTER_SEND_PROMPT", default="true")
-    return (raw or "").strip().lower() in {"1", "true", "yes", "on"}
-
-
-def get_prompt_option_shape() -> str:
-    shape = ps_get_str(
-        "prompt_option_shape",
-        env="OPENROUTER_PROMPT_OPTION_SHAPE",
-        default="auto",
-    )
-    return (shape or "auto").strip().lower()
-
-
-def infer_prompt_option_shape(
-    model: str | None = None, provider_slug: str | None = None
-) -> str:
-    """Resolve only explicitly configured or backend-slug-specific shapes.
-
-    ``model`` remains accepted for source compatibility but is deliberately
-    ignored: an OpenRouter model namespace is not evidence of the backend that
-    will execute the transcription.
-    """
-
-    del model
-    shape = get_prompt_option_shape()
-    if shape != "auto":
-        return shape
-
-    slug = (provider_slug or get_prompt_provider_slug()).strip().lower()
-    if slug in {"openai", "groq"}:
-        return "openai_transcription"
-    if slug == "google-vertex":
-        return "google_speech_v2"
-    return "flat"
-
-
 def _merge_nested_dict(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     for key, value in extra.items():
         if isinstance(value, dict) and isinstance(base.get(key), dict):
@@ -147,88 +96,6 @@ def _merge_nested_dict(base: dict[str, Any], extra: dict[str, Any]) -> dict[str,
         else:
             base[key] = value
     return base
-
-
-def build_google_speech_v2_options(prompt: str | None = None) -> dict[str, Any]:
-    config: dict[str, Any] = {}
-    if prompt:
-        config["features"] = {
-            "customPromptConfig": {
-                "customPrompt": prompt,
-            }
-        }
-    return {"config": config} if config else {}
-
-
-def build_prompt_provider_options(prompt: str) -> dict[str, Any]:
-    shape = infer_prompt_option_shape()
-    if shape in {
-        "prompt",
-        "flat",
-        "simple",
-        "openai",
-        "openai_transcription",
-        "openai_transcriptions",
-    }:
-        return {"prompt": prompt}
-    if shape in {"custom_prompt", "customprompt"}:
-        return {"customPrompt": prompt}
-    if shape in {"custom_prompt_config", "custompromptconfig"}:
-        return {"customPromptConfig": {"customPrompt": prompt}}
-
-    return build_google_speech_v2_options(prompt)
-
-
-def get_context_languages() -> list[str]:
-    raw = ps_get_value("languages", env=None, default=["zh-cn", "en"])
-    if isinstance(raw, str):
-        values = raw.split(",")
-    elif isinstance(raw, (list, tuple)):
-        values = raw
-    else:
-        return []
-    return [str(value).strip().lower() for value in values if str(value).strip()]
-
-
-def get_context_keywords() -> list[str]:
-    keywords: list[str] = []
-    for value in load_words():
-        keyword = str(value).strip()
-        if keyword and not any(char in keyword for char in "<>\r\n"):
-            keywords.append(keyword)
-    return list(dict.fromkeys(keywords))
-
-
-def build_gpt_transcribe_context_options() -> dict[str, Any]:
-    options: dict[str, Any] = {}
-    if should_send_prompt():
-        prompt = ps_get_context_prompt().strip()
-        if prompt:
-            options["prompt"] = prompt
-        keywords = get_context_keywords()
-        if keywords:
-            options["keywords"] = keywords
-    languages = get_context_languages()
-    if languages:
-        options["languages"] = languages
-    return options
-
-
-def build_provider_options() -> dict[str, Any] | None:
-    shape = infer_prompt_option_shape()
-    if shape == "gpt_transcribe_context":
-        return build_gpt_transcribe_context_options() or None
-
-    options: dict[str, Any] = {}
-    if shape == "google_speech_v2":
-        options = build_google_speech_v2_options()
-
-    if should_send_prompt():
-        prompt = ps_get_prompt()
-        if prompt:
-            _merge_nested_dict(options, build_prompt_provider_options(prompt))
-
-    return options or None
 
 
 def build_headers(api_key: str) -> dict[str, str]:
@@ -433,7 +300,7 @@ def _timing(
     submitted_at: float | None,
     completed_at: float | None = None,
 ) -> TranscriptionTiming:
-    return TranscriptionTiming(
+    return TranscriptionTiming.from_wall_clock(
         started_at=started_at,
         submitted_at=submitted_at,
         completed_at=completed_at if completed_at is not None else time.time(),
@@ -592,7 +459,7 @@ async def stream_transcribe(
 ) -> TranscriptionResult:
     t_submit = time.time()
     current_text = ""
-    last_emit = 0.0
+    last_emit = float("-inf")
     last_emitted_text = ""
     saw_delta = False
     saw_terminal = False
@@ -685,7 +552,7 @@ async def stream_transcribe(
                 saw_delta = saw_delta or is_delta
                 current_text = current_text + text_part if is_delta else text_part
 
-                now = time.time()
+                now = time.monotonic()
                 if is_delta and current_text and now - last_emit >= 0.05:
                     last_emit = now
                     await _emit_transcript_revision(revision_sink, current_text)
@@ -734,49 +601,6 @@ async def stream_transcribe(
             http_status=status_code,
             http2=http2_flag,
         )
-
-
-def _compact_json(value: Any, max_chars: int = 4000) -> str:
-    try:
-        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
-    except Exception:
-        text = str(value)
-    if len(text) > max_chars:
-        return text[: max_chars - 3] + "..."
-    return text
-
-
-def _safe_request_summary(request_body: dict[str, Any]) -> dict[str, Any]:
-    summary: dict[str, Any] = {
-        "model": request_body.get("model"),
-        "language": request_body.get("language"),
-    }
-    input_audio = request_body.get("input_audio")
-    if isinstance(input_audio, dict):
-        data = input_audio.get("data")
-        summary["input_audio"] = {
-            "format": input_audio.get("format"),
-            "data_b64_len": len(data) if isinstance(data, str) else None,
-        }
-    if "provider" in request_body:
-        provider = request_body.get("provider")
-        option_summary: dict[str, Any] = {}
-        if isinstance(provider, dict) and isinstance(provider.get("options"), dict):
-            for slug, options in provider["options"].items():
-                if not isinstance(options, dict):
-                    continue
-                option_summary[str(slug)] = {
-                    "keys": sorted(str(key) for key in options),
-                    "keywords_count": (
-                        len(options.get("keywords", []))
-                        if isinstance(options.get("keywords"), list)
-                        else 0
-                    ),
-                }
-        summary["provider"] = {"options": option_summary}
-    if "temperature" in request_body:
-        summary["temperature"] = request_body.get("temperature")
-    return summary
 
 
 def _with_attempt_count(
@@ -873,7 +697,7 @@ async def transcribe_with_retries(
             )
         )
 
-    retry_count = max(1, int(max_retries))
+    retry_count = attempt_limit(max_retries)
     for attempt in range(retry_count):
         request_id = _next_request_id()
         try:
@@ -903,10 +727,10 @@ async def transcribe_with_retries(
                 transport=_transport(http_status=None, http2=False),
             )
 
-        if result.failure is None or not result.failure.retryable:
+        if result.failure is None:
             return _with_attempt_count(result, attempt + 1)
 
-        if attempt + 1 < retry_count:
+        if can_retry(attempt, retry_count, retryable=result.failure.retryable):
             try:
                 await close_http_client()
             except Exception as exc:
@@ -933,7 +757,3 @@ async def transcribe_with_retries(
         return _with_attempt_count(result, attempt + 1)
 
     raise AssertionError("OpenRouter retry loop did not produce a result")
-
-
-def http2_enabled() -> bool:
-    return _HTTP2_ENABLED

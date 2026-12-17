@@ -90,7 +90,8 @@ async def _sender(
             )
             await machine.emit_result(
                 TranscriptionResult.failure(
-                    failure, TranscriptionTiming(started_at, None, time.time())
+                    failure,
+                    TranscriptionTiming.from_wall_clock(started_at, None, time.time()),
                 )
             )
     finally:
@@ -98,7 +99,7 @@ async def _sender(
             if not machine.terminal:
                 await machine.cancel(
                     CancellationReason.USER_ABORT,
-                    TranscriptionTiming(started_at, None, time.time()),
+                    TranscriptionTiming.from_wall_clock(started_at, None, time.time()),
                 )
         finally:
             channels.capture.discard_input_ready(job.task_id)
@@ -197,7 +198,9 @@ async def send_audio(*, job: DictationTask, channels: DictationChannels) -> None
             if not job.cancelled:
                 await machine.cancel(
                     CancellationReason.INPUT_CANCELLED,
-                    TranscriptionTiming(recording.started_at, None, time.time()),
+                    TranscriptionTiming.from_wall_clock(
+                        recording.started_at, None, time.time()
+                    ),
                 )
             return
 
@@ -304,7 +307,7 @@ async def _recognize_file(
         now = time.time()
         await machine.emit_result(
             TranscriptionResult.empty(
-                TranscriptionTiming(recording.started_at, None, now),
+                TranscriptionTiming.from_wall_clock(recording.started_at, None, now),
                 transport={"audio_preprocessing": skipped_diagnostics},
             )
         )

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import httpx
 
+from src.transcribe.retry import attempt_limit, can_retry
 from src.provider.domain import (
     FailureCategory,
     FailureCode,
@@ -300,10 +301,6 @@ def build_request_body_from_projection(
     return _build_request_body(payload_mime, audio_b64, prompt, model)
 
 
-def _should_retry(status_code: int) -> bool:
-    return status_code in (0, 408, 429, 500, 502, 503, 504)
-
-
 async def transcribe_with_retries(
     payload_buf: io.BytesIO,
     payload_mime: str,
@@ -325,7 +322,7 @@ async def transcribe_with_retries(
                 "Gemini API 密钥未配置",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, completed),
+            TranscriptionTiming.from_wall_clock(time_start, None, completed),
             transport=_transport_metadata(0, False, 0),
         )
 
@@ -343,7 +340,7 @@ async def transcribe_with_retries(
                     "没有可转录的音频数据",
                     retryable=False,
                 ),
-                TranscriptionTiming(time_start, None, completed),
+                TranscriptionTiming.from_wall_clock(time_start, None, completed),
                 transport=_transport_metadata(0, False, 0),
             )
         prompt_text = ps_get_prompt()
@@ -374,7 +371,7 @@ async def transcribe_with_retries(
                 "Gemini 转录请求准备失败",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, completed),
+            TranscriptionTiming.from_wall_clock(time_start, None, completed),
             transport=_transport_metadata(0, False, 0),
         )
 
@@ -385,7 +382,8 @@ async def transcribe_with_retries(
     last_submitted: float | None = None
     attempts = 0
 
-    for attempt in range(max_retries + 1):
+    limit = attempt_limit(max_retries)
+    for attempt in range(limit):
         t_submit = time.time()
         last_submitted = t_submit
         attempts = attempt + 1
@@ -395,7 +393,9 @@ async def transcribe_with_retries(
             http2_flag = resp.http_version == "HTTP/2"
             if resp.status_code == 200:
                 t_complete = time.time()
-                timing = TranscriptionTiming(time_start, t_submit, t_complete)
+                timing = TranscriptionTiming.from_wall_clock(
+                    time_start, t_submit, t_complete
+                )
                 metadata = _transport_metadata(last_status, http2_flag, attempts)
                 try:
                     data = resp.json()
@@ -448,25 +448,25 @@ async def transcribe_with_retries(
             last_status = 0
             log = (
                 _LOGGER.debug
-                if last_failure.retryable and attempt < max_retries
+                if can_retry(attempt, limit, retryable=last_failure.retryable)
                 else _LOGGER.error
             )
             log(
                 "Gemini request attempt failed attempt=%d/%d exception_type=%s",
                 attempts,
-                max_retries + 1,
+                limit,
                 type(exc).__name__,
                 exc_info=True,
             )
         t_complete = time.time()
 
-        if attempt < max_retries and last_failure.retryable:
+        if can_retry(attempt, limit, retryable=last_failure.retryable):
             await asyncio.sleep(base_delay * (2**attempt))
             continue
 
         return TranscriptionResult.failure(
             last_failure,
-            TranscriptionTiming(time_start, t_submit, t_complete),
+            TranscriptionTiming.from_wall_clock(time_start, t_submit, t_complete),
             transport=_transport_metadata(last_status, http2_flag, attempts),
         )
 
@@ -479,10 +479,6 @@ async def transcribe_with_retries(
             "Gemini 转录处理失败",
             retryable=False,
         ),
-        TranscriptionTiming(time_start, last_submitted, completed),
+        TranscriptionTiming.from_wall_clock(time_start, last_submitted, completed),
         transport=_transport_metadata(last_status, http2_flag, attempts),
     )
-
-
-def http2_enabled() -> bool:
-    return _HTTP2_ENABLED

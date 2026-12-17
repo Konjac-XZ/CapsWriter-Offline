@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from time import monotonic
 
 import clipman
 
@@ -110,11 +111,18 @@ async def _handle_final(
         await _cancel_composition(tsf_bridge, event.task_id)
         return
 
+    delivery_started = monotonic()
     await _delivery_service(tsf_bridge).deliver(job, text)
     if job.phase is not Phase.DELIVERED:
         return
 
-    job.metrics = processing.metrics()
+    delivered = monotonic()
+    job.metrics.update(processing.metrics())
+    job.metrics["delivery_elapsed_ms"] = round((delivered - delivery_started) * 1000, 1)
+    if job.recording_stopped_tick is not None:
+        job.metrics["stop_to_delivery_ms"] = round(
+            (delivered - job.recording_stopped_tick) * 1000, 1
+        )
     return processing
 
 

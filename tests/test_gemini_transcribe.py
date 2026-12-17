@@ -39,7 +39,7 @@ def _model(tmp_path: Path):
     return manager.resolve_model(ModelRef("gemini", "gemini-3.5-transcribe"))
 
 
-def _run_provider(model, *, context=None, options=None):
+def _run_provider(model, *, context=None, options=None, attempts=1):
     started = time.time()
     request = TranscriptionRequest(
         payload_buf=io.BytesIO(b"audio bytes"),
@@ -47,7 +47,7 @@ def _run_provider(model, *, context=None, options=None):
         task_id="gemini-3.5-test",
         time_start=started,
         record_stop=started,
-        max_retries=1,
+        max_retries=attempts,
         base_delay=0.0,
         model=model,
         context=context or RecognitionContext(),
@@ -354,7 +354,7 @@ def test_interaction_retries_rate_limit_without_reupload(monkeypatch, tmp_path) 
 
     client = _mock_client(monkeypatch, handler)
     try:
-        result = _run_provider(_model(tmp_path))
+        result = _run_provider(_model(tmp_path), attempts=2)
     finally:
         asyncio.run(client.aclose())
     assert result.outcome is TranscriptionOutcome.SUCCESS
@@ -424,3 +424,19 @@ def test_word_annotations_are_preserved(monkeypatch, tmp_path) -> None:
             "end_offset": "0.450s",
         }
     ]
+
+
+def test_upload_limit_includes_first_attempt(monkeypatch, tmp_path):
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        return httpx.Response(503)
+
+    client = _mock_client(monkeypatch, handler)
+    try:
+        result = _run_provider(_model(tmp_path), attempts=1)
+    finally:
+        asyncio.run(client.aclose())
+    assert result.failure is not None and result.failure.retryable
+    assert paths == ["/upload/v1beta/files"]

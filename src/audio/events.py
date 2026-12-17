@@ -22,6 +22,13 @@ class RecordingStarted:
     recording_id: str
     time: float
     options: RecordingOptions
+    tick: float | None = None
+
+    def elapsed_until(self, event: AudioChunk | RecordingFinished) -> float:
+        # Replayed events may contain only wall-clock timestamps.
+        if self.tick is not None and event.tick is not None:
+            return event.tick - self.tick
+        return event.time - self.time
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -29,12 +36,14 @@ class AudioChunk:
     recording_id: str
     time: float
     data: np.ndarray
+    tick: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class RecordingFinished:
     recording_id: str
     time: float
+    tick: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

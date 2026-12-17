@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from src.transcribe.retry import attempt_limit, can_retry
 from src.infra.runtime_logging import log_exception
 from src.provider.domain import (
     FailureCategory,
@@ -327,7 +328,7 @@ async def transcribe_with_retries(
                 "豆包转录服务凭据未配置",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, now),
+            TranscriptionTiming.from_wall_clock(time_start, None, now),
             transport={"provider": "bytedance"},
         )
 
@@ -354,11 +355,11 @@ async def transcribe_with_retries(
                 "音频输入无效",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, complete),
+            TranscriptionTiming.from_wall_clock(time_start, None, complete),
             transport={"provider": "bytedance"},
         )
 
-    attempts = max(1, max_retries + 1)
+    attempts = attempt_limit(max_retries)
     timeout = httpx.Timeout(get_timeout_seconds())
     last_error: Exception = RuntimeError("unknown ByteDance ASR error")
     async with httpx.AsyncClient(http2=True, timeout=timeout) as client:
@@ -375,7 +376,9 @@ async def transcribe_with_retries(
                 submitted = attempt_result.submitted_at
                 completed = attempt_result.completed_at
                 meta = attempt_result.metadata
-                timing = TranscriptionTiming(time_start, submitted, completed)
+                timing = TranscriptionTiming.from_wall_clock(
+                    time_start, submitted, completed
+                )
                 if text:
                     return TranscriptionResult.success(text, timing, transport=meta)
                 if meta.get("api_status_code") == _SILENT_AUDIO_CODE:
@@ -397,7 +400,7 @@ async def transcribe_with_retries(
                 raise
             except Exception as exc:
                 last_error = exc
-                if attempt + 1 >= attempts or not _should_retry(exc):
+                if not can_retry(attempt, attempts, retryable=_should_retry(exc)):
                     break
                 await asyncio.sleep(base_delay * (2**attempt))
 
@@ -418,7 +421,7 @@ async def transcribe_with_retries(
             _failure_from_exception(last_error, status_code),
             event_id=event_id,
         ),
-        TranscriptionTiming(time_start, now, complete),
+        TranscriptionTiming.from_wall_clock(time_start, now, complete),
         transport={
             "provider": "bytedance",
             "resource_id": get_resource_id(),

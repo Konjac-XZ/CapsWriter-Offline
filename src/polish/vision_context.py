@@ -204,8 +204,8 @@ class VisionContextService:
         ttl = max(
             interval * 2.0, float(_cfg().get("summary_ttl_seconds", interval * 2.0))
         )
-        captured_at = float(payload.get("captured_at") or 0.0)
-        if captured_at and time.time() - captured_at > ttl:
+        captured_tick = payload.get("captured_tick")
+        if captured_tick is not None and time.monotonic() - captured_tick > ttl:
             return None
 
         max_chars = max(64, int(_cfg().get("summary_max_chars", 800)))
@@ -305,6 +305,7 @@ class VisionContextService:
 
         self.payload = {
             "captured_at": time.time(),
+            "captured_tick": time.monotonic(),
             "summary": summary,
             "title": capture.title,
             "class_name": capture.class_name,

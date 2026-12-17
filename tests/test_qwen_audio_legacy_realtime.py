@@ -64,8 +64,13 @@ def test_realtime_url_prefers_explicit_then_workspace_then_public(monkeypatch):
 def test_downmix_resample_to_pcm16_outputs_16k_little_endian():
     import numpy as np
 
-    audio = np.ones((48000, 2), dtype=np.float32) * 0.5
-    pcm = realtime._downmix_resample_to_pcm16(audio, 16000)
+    from src.audio.pcm import StreamingPCM16
+
+    audio = np.zeros((48000, 2), dtype=np.float32)
+    audio[:, 0] = 1
+    converter = StreamingPCM16(16000)
+    pcm = converter.process(audio[:17001]) + converter.process(audio[17001:])
+    pcm += converter.finish()
 
     assert len(pcm) == 16000 * 2
     samples = np.frombuffer(pcm, dtype="<i2")

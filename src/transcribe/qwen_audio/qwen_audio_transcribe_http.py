@@ -11,6 +11,8 @@ from typing import Any, Mapping, Optional
 
 import httpx
 
+from src.transcribe.failures import classify_http_status
+from src.transcribe.retry import attempt_limit, can_retry
 from src.infra.user_lexicon import load_words as load_user_lexicon_words
 from src.infra.runtime_logging import log_exception
 from src.polish.textbox_context import has_meaningful_textbox_text
@@ -285,30 +287,6 @@ def get_language_hints() -> list[str]:
         )
         configured = legacy
     return _parse_language_hints(configured)
-
-
-def _parse_vocabulary(value: Any) -> dict[str, int]:
-    if value is None or value == "":
-        return {}
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except Exception:
-            return {}
-    if not isinstance(value, dict):
-        return {}
-    result: dict[str, int] = {}
-    for raw_word, raw_weight in value.items():
-        word = _clean_str(raw_word)
-        if not word:
-            continue
-        try:
-            weight = int(raw_weight)
-        except Exception:
-            continue
-        if weight == 50 or 1 <= weight <= 5:
-            result[word] = weight
-    return result
 
 
 def should_use_user_lexicon() -> bool:
@@ -786,7 +764,7 @@ async def transcribe_with_retries(
                 "Qwen Audio API key 未配置",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, now),
+            TranscriptionTiming.from_wall_clock(time_start, None, now),
             transport={"provider": "qwen-audio", "http2": False},
         )
 
@@ -830,7 +808,7 @@ async def transcribe_with_retries(
                 "音频输入无效",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, complete),
+            TranscriptionTiming.from_wall_clock(time_start, None, complete),
             transport={"provider": "qwen-audio", "http2": False},
         )
 
@@ -858,7 +836,7 @@ async def transcribe_with_retries(
         "http2": False,
     }
 
-    retry_count = max(1, int(max_retries))
+    retry_count = attempt_limit(max_retries)
     for attempt in range(retry_count):
         last_exception = None
         response: Optional[httpx.Response] = None
@@ -886,7 +864,9 @@ async def transcribe_with_retries(
                 if transcript:
                     return TranscriptionResult.success(
                         transcript,
-                        TranscriptionTiming(time_start, t_submit, t_complete),
+                        TranscriptionTiming.from_wall_clock(
+                            time_start, t_submit, t_complete
+                        ),
                         transport=meta,
                     )
                 _report_error("Qwen Audio returned no transcript")
@@ -898,7 +878,9 @@ async def transcribe_with_retries(
                         retryable=False,
                         http_status=response.status_code,
                     ),
-                    TranscriptionTiming(time_start, t_submit, t_complete),
+                    TranscriptionTiming.from_wall_clock(
+                        time_start, t_submit, t_complete
+                    ),
                     transport={**meta, "empty_response": True},
                 )
 
@@ -930,7 +912,7 @@ async def transcribe_with_retries(
             except Exception:
                 pass
 
-        if attempt + 1 < retry_count and _should_retry(last_status):
+        if can_retry(attempt, retry_count, retryable=_should_retry(last_status)):
             await asyncio.sleep(base_delay * (2**attempt))
             continue
         if last_exception is not None:
@@ -980,51 +962,16 @@ def _http_failure_result(
     completed_at: float,
     transport: Mapping[str, Any],
 ) -> TranscriptionResult:
-    if status == 401:
-        category, code, retryable = (
-            FailureCategory.AUTHENTICATION,
-            FailureCode.AUTHENTICATION_FAILED,
-            False,
-        )
-    elif status == 403:
-        category, code, retryable = (
-            FailureCategory.AUTHORIZATION,
-            FailureCode.PERMISSION_DENIED,
-            False,
-        )
-    elif status == 408:
-        category, code, retryable = (
-            FailureCategory.TIMEOUT,
-            FailureCode.TIMED_OUT,
-            True,
-        )
-    elif status == 429:
-        category, code, retryable = (
-            FailureCategory.RATE_LIMIT,
-            FailureCode.RATE_LIMITED,
-            True,
-        )
-    elif status >= 500 or status == 0:
-        category, code, retryable = (
-            FailureCategory.HTTP,
-            FailureCode.UPSTREAM_UNAVAILABLE,
-            True,
-        )
-    else:
-        category, code, retryable = (
-            FailureCategory.HTTP,
-            FailureCode.HTTP_ERROR,
-            False,
-        )
+    category, code, _ = classify_http_status(status or 503)
     return TranscriptionResult.failure(
         TranscriptionFailure.create(
             category,
             code,
             "Qwen Audio 转录服务请求失败",
-            retryable=retryable,
+            retryable=_should_retry(status),
             http_status=status or None,
         ),
-        TranscriptionTiming(started_at, submitted_at, completed_at),
+        TranscriptionTiming.from_wall_clock(started_at, submitted_at, completed_at),
         transport=transport,
     )
 
@@ -1056,6 +1003,6 @@ def _exception_failure_result(
         failure = replace(failure, event_id=event_id)
     return TranscriptionResult.failure(
         failure,
-        TranscriptionTiming(started_at, submitted_at, completed_at),
+        TranscriptionTiming.from_wall_clock(started_at, submitted_at, completed_at),
         transport=transport,
     )

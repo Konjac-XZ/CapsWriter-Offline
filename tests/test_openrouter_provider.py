@@ -77,7 +77,6 @@ def test_build_request_body_includes_openrouter_audio_shape(monkeypatch):
     monkeypatch.setattr(openrouter, "get_language", lambda: None)
     monkeypatch.setattr(openrouter, "get_temperature", lambda: 0.0)
     monkeypatch.setattr(openrouter, "get_configured_audio_format", lambda: "auto")
-    monkeypatch.setattr(openrouter, "should_send_prompt", lambda: False)
 
     audio_b64 = base64.b64encode(b"audio").decode("ascii")
     body = openrouter.build_request_body("audio/wav", audio_b64)
@@ -134,8 +133,20 @@ def test_build_request_body_uses_google_vertex_route_projection(monkeypatch):
     assert body["language"] == "zh"
 
 
-def test_build_google_speech_v2_options_omits_decoding_and_language_without_prompt():
-    assert openrouter.build_google_speech_v2_options() == {}
+def test_empty_google_projection_omits_decoding_and_language():
+    target = BackendTarget(
+        gateway="openrouter",
+        endpoint="file_upload",
+        provider_slug="google-vertex",
+        profile_id="openrouter.google-vertex",
+    )
+    projection = OPENROUTER_PROFILES["openrouter.google-vertex"].project(
+        target,
+        _resolved_model("google/chirp-3"),
+        RecognitionContext(),
+        RecognitionOptions(),
+    )
+    assert openrouter.build_provider_options_from_projections((projection,)) == {}
 
 
 def test_model_prefix_never_selects_provider_options_backend(monkeypatch):
@@ -636,7 +647,12 @@ def test_stream_transcribe_distinguishes_confirmed_empty_from_missing_completion
     assert incomplete_result.failure.code is FailureCode.PROTOCOL_ERROR
 
 
-def test_stream_transcribe_maps_empty_network_exception_without_error_text():
+def test_stream_transcribe_maps_empty_network_exception_without_error_text(monkeypatch):
+    from unittest.mock import Mock
+
+    log = Mock()
+    monkeypatch.setattr(openrouter._LOGGER, "debug", log)
+
     class _Response:
         async def __aenter__(self):
             raise httpx.ReadError("")
@@ -653,7 +669,17 @@ def test_stream_transcribe_maps_empty_network_exception_without_error_text():
             cast(Any, _Client()),
             "https://example.test",
             {},
-            {"stream": True},
+            {
+                "stream": True,
+                "provider": {
+                    "options": {
+                        "openai": {
+                            "prompt": "private meeting context",
+                            "keywords": ["secret-product"],
+                        }
+                    }
+                },
+            },
             1.0,
         )
     )
@@ -664,6 +690,9 @@ def test_stream_transcribe_maps_empty_network_exception_without_error_text():
     assert result.failure.category is FailureCategory.CONNECTION
     assert result.failure.code is FailureCode.CONNECT_FAILED
     assert result.failure.safe_message
+    log.assert_called_once()
+    assert "private meeting context" not in str(log.call_args)
+    assert "secret-product" not in str(log.call_args)
 
 
 def test_transcribe_with_retries_returns_missing_credential_failure(monkeypatch):
@@ -763,38 +792,17 @@ def test_transcribe_with_retries_marks_reset_revision_as_revisable(monkeypatch):
     ]
 
 
-def test_build_prompt_provider_options_supports_flat_prompt(monkeypatch):
-    monkeypatch.setattr(openrouter, "get_prompt_option_shape", lambda: "flat")
-
-    assert openrouter.build_prompt_provider_options("vocab") == {"prompt": "vocab"}
-
-
-def test_safe_request_summary_does_not_log_context_or_keywords():
-    summary = openrouter._safe_request_summary(
-        {
-            "model": "openai/gpt-transcribe",
-            "provider": {
-                "options": {
-                    "openai": {
-                        "prompt": "private meeting context",
-                        "keywords": ["secret-product", "AC-42"],
-                        "languages": ["zh-cn", "en"],
-                    }
-                }
-            },
-        }
+def test_flat_prompt_survives_route_projection():
+    target = BackendTarget(
+        gateway="openrouter",
+        endpoint="file_upload",
+        provider_slug="groq",
+        profile_id="openrouter.groq",
     )
-
-    assert summary["provider"] == {
-        "options": {
-            "openai": {
-                "keys": ["keywords", "languages", "prompt"],
-                "keywords_count": 2,
-            }
-        }
+    projection = BackendProjection(target=target, payload={"prompt": "vocab"})
+    assert openrouter.build_provider_options_from_projections((projection,)) == {
+        "groq": {"prompt": "vocab"}
     }
-    assert "private meeting context" not in str(summary)
-    assert "secret-product" not in str(summary)
 
 
 def test_build_headers_adds_optional_openrouter_metadata(monkeypatch):

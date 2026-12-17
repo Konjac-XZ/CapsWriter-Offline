@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from enum import StrEnum
+from time import monotonic
 from typing import Any, Mapping
 
 from src.pipeline.dictation import DictationTask
@@ -96,6 +97,8 @@ class TranscriptionTaskMachine:
                 )
             self._state = TranscriptionTaskState.FALLBACK_ACTIVE
             self._first_revision_at = None
+            self.job.first_text_tick = None
+            self.job.asr_submitted_tick = None
 
     async def emit_live_revision(self, revision: TranscriptionRevision) -> None:
         """A retired live provider can still have callbacks queued on the loop."""
@@ -132,6 +135,7 @@ class TranscriptionTaskMachine:
             self._last_revision = revision.text
             if self._first_revision_at is None:
                 self._first_revision_at = revision.emitted_at
+                self.job.first_text_tick = monotonic()
             if self._state is not TranscriptionTaskState.FALLBACK_ACTIVE:
                 self._state = TranscriptionTaskState.ACTIVE_WITH_REVISION
             await self._queue.put(
@@ -204,8 +208,15 @@ class TranscriptionTaskMachine:
                     reason=result.cancellation,
                     timing=result.timing,
                 )
+            completed_tick = monotonic()
             await self._queue.put(event)
             # A cancelled, blocked put did not hand off ownership to the receiver.
+            self.job.asr_completed_tick = completed_tick
+            if (
+                self.job.first_text_tick is None
+                and result.outcome is TranscriptionOutcome.SUCCESS
+            ):
+                self.job.first_text_tick = completed_tick
             self._state = terminal_state
             self.job.asr_text = result.text or ""
             return True

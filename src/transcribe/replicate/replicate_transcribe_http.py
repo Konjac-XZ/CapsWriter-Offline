@@ -10,6 +10,8 @@ from typing import cast
 
 import httpx
 
+from src.transcribe.failures import classify_http_status
+from src.transcribe.retry import attempt_limit, can_retry
 from src.provider.domain import (
     CancellationReason,
     FailureCategory,
@@ -230,15 +232,15 @@ async def _incremental_results_run(
 
     t_submit = time.time()
     current = ""
-    last_emit = 0.0
+    last_emit = float("-inf")
     try:
-        for event in replicate.stream(model, input=inputs):
+        async for event in await replicate.async_stream(model, input=inputs):
             # Each event renders to the next chunk of text
             chunk = _normalize_output(event)
             if not chunk:
                 continue
             current += chunk
-            now = time.time()
+            now = time.monotonic()
             if now - last_emit >= 0.05:
                 last_emit = now
                 if revision_sink is not None:
@@ -246,7 +248,7 @@ async def _incremental_results_run(
                         TranscriptionRevision(
                             current,
                             RevisionStability.APPEND_ONLY,
-                            emitted_at=now,
+                            emitted_at=time.time(),
                         )
                     )
     except Exception as exc:
@@ -263,7 +265,7 @@ async def _incremental_results_run(
     t_complete = time.time()
     return TranscriptionResult.success(
         current,
-        _timing(time_start, t_submit, t_complete),
+        TranscriptionTiming.from_wall_clock(time_start, t_submit, t_complete),
         transport={"streaming": True},
     )
 
@@ -291,12 +293,14 @@ async def _nonstream_run(
 
     t_submit = time.time()
     try:
-        text = replicate.run(model, input=inputs)
+        text = await replicate.async_run(model, input=inputs)
+        if hasattr(text, "__aiter__"):
+            text = [part async for part in text]
         t_complete = time.time()
         text = _normalize_output(text)
         return TranscriptionResult.success(
             text,
-            _timing(time_start, t_submit, t_complete),
+            TranscriptionTiming.from_wall_clock(time_start, t_submit, t_complete),
             transport={"streaming": False},
         )
     except Exception as exc:
@@ -311,18 +315,6 @@ async def _nonstream_run(
         )
 
 
-def _timing(
-    started: float, submitted: float | None, completed: float
-) -> TranscriptionTiming:
-    effective_start = started if started > 0 and started <= completed else completed
-    effective_submit = submitted
-    if effective_submit is not None and not (
-        effective_start <= effective_submit <= completed
-    ):
-        effective_submit = None
-    return TranscriptionTiming(effective_start, effective_submit, completed)
-
-
 def _failure_result(
     exc: BaseException,
     started: float,
@@ -334,7 +326,7 @@ def _failure_result(
     status = getattr(exc, "status", None)
     http_status = status if isinstance(status, int) else None
     if http_status is not None:
-        category, code, retryable = _http_failure(http_status)
+        category, code, retryable = classify_http_status(http_status)
     elif isinstance(
         exc,
         (TimeoutError, asyncio.TimeoutError, httpx.ReadTimeout, httpx.ConnectTimeout),
@@ -381,23 +373,9 @@ def _failure_result(
         failure_transport["http_status"] = http_status
     return TranscriptionResult.failure(
         failure,
-        _timing(started, submitted, completed),
+        TranscriptionTiming.from_wall_clock(started, submitted, completed),
         transport=failure_transport,
     )
-
-
-def _http_failure(status: int) -> tuple[FailureCategory, FailureCode, bool]:
-    if status == 401:
-        return FailureCategory.AUTHENTICATION, FailureCode.AUTHENTICATION_FAILED, False
-    if status == 403:
-        return FailureCategory.AUTHORIZATION, FailureCode.PERMISSION_DENIED, False
-    if status == 408:
-        return FailureCategory.TIMEOUT, FailureCode.TIMED_OUT, True
-    if status == 429:
-        return FailureCategory.RATE_LIMIT, FailureCode.RATE_LIMITED, True
-    if status >= 500:
-        return FailureCategory.HTTP, FailureCode.UPSTREAM_UNAVAILABLE, True
-    return FailureCategory.HTTP, FailureCode.HTTP_ERROR, False
 
 
 async def transcribe_with_retries(
@@ -440,7 +418,8 @@ async def transcribe_with_retries(
     # Send audio directly to Replicate. Incremental result delivery is attempted once;
     # fall back to sync with retries.
     last_result: TranscriptionResult | None = None
-    for attempt in range(max_retries):
+    limit = attempt_limit(max_retries)
+    for attempt in range(limit):
         try:
             if enable_incremental_results and attempt == 0:
                 incremental_input = _build_audio_input()
@@ -455,25 +434,20 @@ async def transcribe_with_retries(
                     extensions,
                     revision_sink,
                 )
-                if last_result.failure is None:
-                    return last_result
-            # Non-incremental path or retry after incremental result delivery failure
-            run_input = _build_audio_input()
-            last_result = await _nonstream_run(
-                run_input,
-                language,
-                prompt,
-                temperature,
-                extensions,
-                time_start,
-            )
-            if last_result.failure is None or not last_result.failure.retryable:
-                return last_result
+            else:
+                last_result = await _nonstream_run(
+                    _build_audio_input(),
+                    language,
+                    prompt,
+                    temperature,
+                    extensions,
+                    time_start,
+                )
         except asyncio.CancelledError:
             completed = time.time()
             return TranscriptionResult.cancelled(
                 CancellationReason.INPUT_CANCELLED,
-                _timing(time_start, None, completed),
+                TranscriptionTiming.from_wall_clock(time_start, None, completed),
             )
         except Exception as exc:
             completed = time.time()
@@ -483,7 +457,9 @@ async def transcribe_with_retries(
             )
             last_result = _failure_result(exc, time_start, None, completed)
 
-        if attempt + 1 >= max_retries:
+        if last_result.failure is None or not can_retry(
+            attempt, limit, retryable=last_result.failure.retryable
+        ):
             break
         delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
         await asyncio.sleep(delay)

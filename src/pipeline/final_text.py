@@ -241,12 +241,24 @@ class FinalText:
             if event.recording_stopped_at is not None
             else event.timing.submitted_at or event.timing.started_at
         )
-        asr_elapsed = max(0.0, event.timing.completed_at - asr_started_at)
+        start_tick = self.job.recording_stopped_tick
+        if start_tick is None:
+            start_tick = self.job.asr_submitted_tick
+        if start_tick is not None and self.job.asr_completed_tick is not None:
+            asr_elapsed = max(0.0, self.job.asr_completed_tick - start_tick)
+        else:
+            asr_elapsed = max(0.0, event.timing.completed_at - asr_started_at)
         translation_elapsed_seconds = self.translation.elapsed
         total_elapsed = asr_elapsed + self.polish_elapsed + translation_elapsed_seconds
-        timing_message = f"总耗时：{total_elapsed:.2f}s = {asr_elapsed:.2f}s + {self.polish_elapsed:.2f}s"
+        if start_tick is not None:
+            total_elapsed = max(0.0, time.monotonic() - start_tick)
+        self.job.metrics.update(
+            total_elapsed_ms=round(total_elapsed * 1000, 1),
+            asr_elapsed_ms=round(asr_elapsed * 1000, 1),
+        )
+        timing_message = f"总耗时：{total_elapsed:.2f}s，识别 {asr_elapsed:.2f}s，润色 {self.polish_elapsed:.2f}s"
         if self.translation_requested:
-            timing_message += f" + {translation_elapsed_seconds:.2f}s"
+            timing_message += f"，翻译 {translation_elapsed_seconds:.2f}s"
         log_event(
             logger,
             "INFO",
@@ -268,10 +280,18 @@ class FinalText:
     def metrics(self) -> dict[str, float | None]:
         event = self.event
         assert event.timing is not None
-        asr_elapsed_ms = _elapsed_ms(
-            event.timing.submitted_at,
-            event.timing.completed_at,
-        )
+        if (
+            self.job.asr_submitted_tick is not None
+            and self.job.asr_completed_tick is not None
+        ):
+            submitted = self.job.asr_submitted_tick
+            asr_elapsed_ms = _elapsed_ms(submitted, self.job.asr_completed_tick)
+            ttft_ms = _elapsed_ms(submitted, self.job.first_text_tick)
+        else:
+            asr_elapsed_ms = _elapsed_ms(
+                event.timing.submitted_at, event.timing.completed_at
+            )
+            ttft_ms = _elapsed_ms(event.timing.submitted_at, event.first_text_at)
         audio_duration = event.audio_duration_seconds
         return {
             "transcription_speed_ratio": (
@@ -283,10 +303,7 @@ class FinalText:
                 and asr_elapsed_ms > 0
                 else None
             ),
-            "transcription_ttft_ms": _elapsed_ms(
-                event.timing.submitted_at,
-                event.first_text_at,
-            ),
+            "transcription_ttft_ms": ttft_ms,
             "polish_elapsed_ms": _elapsed_ms(
                 self.polish.started_at, self.polish.completed_at
             ),

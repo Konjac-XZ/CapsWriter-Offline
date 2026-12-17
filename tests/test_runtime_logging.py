@@ -7,26 +7,24 @@ import pytest
 from src.infra import runtime_logging
 
 
-def test_trace_level_is_registered_and_configurable() -> None:
+@pytest.mark.parametrize(
+    ("resolve", "key"),
+    [
+        (runtime_logging.configured_gui_log_level, "CAPSWRITER_GUI_LOG_LEVEL"),
+        (runtime_logging.configured_file_log_level, "CAPSWRITER_FILE_LOG_LEVEL"),
+    ],
+)
+def test_trace_level_is_registered_and_configurable(resolve, key) -> None:
     assert logging.getLevelName(runtime_logging.TRACE_LEVEL) == "TRACE"
-    assert runtime_logging.configured_log_level({}) == logging.INFO
+    assert resolve({}) == logging.INFO
+    assert resolve({"CAPSWRITER_LOG_LEVEL": "trace"}) == runtime_logging.TRACE_LEVEL
+    assert resolve({"CAPSWRITER_LOG_LEVEL": "invalid"}) == logging.INFO
+    assert resolve({"CAPSWRITER_LOG_LEVEL": "warning"}) == logging.WARNING
     assert (
-        runtime_logging.configured_log_level({"CAPSWRITER_LOG_LEVEL": "trace"})
-        == runtime_logging.TRACE_LEVEL
-    )
-    assert (
-        runtime_logging.configured_log_level({"CAPSWRITER_LOG_LEVEL": "invalid"})
-        == logging.INFO
-    )
-    assert (
-        runtime_logging.configured_gui_log_level({"CAPSWRITER_LOG_LEVEL": "warning"})
-        == logging.WARNING
-    )
-    assert (
-        runtime_logging.configured_file_log_level(
+        resolve(
             {
                 "CAPSWRITER_LOG_LEVEL": "warning",
-                "CAPSWRITER_FILE_LOG_LEVEL": "debug",
+                key: "debug",
             }
         )
         == logging.DEBUG

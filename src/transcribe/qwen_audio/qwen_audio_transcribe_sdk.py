@@ -552,7 +552,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         if not self._started or self._recognition is None:
             now = time.time()
             return TranscriptionResult.empty(
-                TranscriptionTiming(self.time_start, None, now),
+                TranscriptionTiming.from_wall_clock(self.time_start, None, now),
                 transport=self._metadata(204),
             )
 
@@ -583,7 +583,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 completed = time.time()
                 return TranscriptionResult.failure(
                     replace(_stream_failure(self._error), event_id=event_id),
-                    TranscriptionTiming(
+                    TranscriptionTiming.from_wall_clock(
                         self.time_start,
                         self.t_submit or None,
                         completed,
@@ -638,7 +638,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         text = self._current_full_text()
         self.t_complete = time.time()
         self._closed = True
-        timing = TranscriptionTiming(
+        timing = TranscriptionTiming.from_wall_clock(
             self.time_start,
             self.t_submit or None,
             self.t_complete,

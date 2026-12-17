@@ -66,6 +66,11 @@ class DictationTask:
     final_text: str = ""
     delivery: DeliveryOutcome | None = None
     metrics: dict[str, float | None] = field(default_factory=dict)
+    # Local intervals only. Never mix these monotonic readings with provider timestamps.
+    recording_stopped_tick: float | None = None
+    asr_submitted_tick: float | None = None
+    first_text_tick: float | None = None
+    asr_completed_tick: float | None = None
     _abort: threading.Event = field(default_factory=threading.Event, init=False)
     _sender_done: Future[None] = field(default_factory=Future, init=False, repr=False)
     _result_done: bool = field(default=False, init=False)

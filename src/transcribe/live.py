@@ -108,10 +108,14 @@ async def open_recording_session(
         streaming_session = None
         try:
             policy = provider.context_capture_policy(resolved_model)
+            waiting = time.monotonic()
             context = await recognition_snapshot(
                 build_recognition_context(resolved_model),
                 context_task,
                 policy.timeout_seconds if policy is not None else None,
+            )
+            machine.job.metrics["asr_live_context_wait_ms"] = round(
+                (time.monotonic() - waiting) * 1000, 2
             )
             if machine.job.cancelled:
                 return resolved_model, None
@@ -126,6 +130,7 @@ async def open_recording_session(
                 context=context,
                 revision_sink=machine.emit_live_revision,
             )
+            machine.job.asr_submitted_tick = time.monotonic()
             await streaming_session.start()
         except BaseException as exc:
             if streaming_session is not None:

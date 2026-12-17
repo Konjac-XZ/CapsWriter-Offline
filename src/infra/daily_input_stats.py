@@ -67,23 +67,6 @@ def _read_state(path: Path) -> dict[str, int | str]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _state_for_today(path: Path, today: date) -> dict[str, int | str]:
-    state = _read_state(path)
-    if state.get("date") != today.isoformat():
-        return {"date": today.isoformat(), "character_count": 0, "last_logged_count": 0}
-    try:
-        character_count = max(0, int(state.get("character_count", 0)))
-        last_logged_count = max(0, int(state.get("last_logged_count", 0)))
-    except (TypeError, ValueError):
-        character_count = 0
-        last_logged_count = 0
-    return {
-        "date": today.isoformat(),
-        "character_count": character_count,
-        "last_logged_count": last_logged_count,
-    }
-
-
 def _migrate_legacy_daily_input() -> None:
     if state_db.migration_completed("daily_input_json"):
         return

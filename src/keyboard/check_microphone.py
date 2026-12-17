@@ -7,24 +7,16 @@ from src.infra.config import config as Config
 
 
 _check_lock = threading.RLock()
-_last_check_time = 0.0
+_last_check_time = float("-inf")
 _cached_result = False
 
 
 def read_qword_value(root_key, sub_path, value_name):
     try:
-        reg_key = winreg.OpenKey(root_key, sub_path)
-        value, reg_type = winreg.QueryValueEx(reg_key, value_name)
-        if reg_type == winreg.REG_QWORD:
-            return value
-        else:
-            # print(f"Value {value_name} is not a QWORD.")
-            return None
-    except FileNotFoundError:
-        # print("Registry key or value not found.")
-        return None
-    except Exception:
-        # print(f"An error occurred: {e}")
+        with winreg.OpenKey(root_key, sub_path) as reg_key:
+            value, reg_type = winreg.QueryValueEx(reg_key, value_name)
+            return value if reg_type == winreg.REG_QWORD else None
+    except OSError:
         return None
 
 
@@ -44,7 +36,7 @@ def is_microphone_in_use():
 def check_by_registry():
     global _last_check_time, _cached_result
 
-    now = time.time()
+    now = time.monotonic()
     with _check_lock:
         if now - _last_check_time >= 1:
             try:
@@ -78,10 +70,7 @@ def check_by_registry():
 def assume_by_keypress():
     import keyboard
 
-    if keyboard.is_pressed(Config.speech_recognition_shortcut):
-        return True
-    else:
-        return False
+    return keyboard.is_pressed(Config.speech_recognition_shortcut)
 
 
 def test():

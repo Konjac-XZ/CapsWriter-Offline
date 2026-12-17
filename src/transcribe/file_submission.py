@@ -62,11 +62,13 @@ async def transcribe_file(
             name=f"request_context:{task_id}",
         )
         job.context_prefetch = context_task
+    waiting = time.monotonic()
     recognition_context = await recognition_snapshot(
         build_recognition_context(resolved_model),
         context_task,
         policy.timeout_seconds if policy is not None else None,
     )
+    job.metrics["asr_context_wait_ms"] = round((time.monotonic() - waiting) * 1000, 2)
     asr_context_timed_out = (
         recognition_context.capture_status is ContextCaptureStatus.TIMED_OUT
     )
@@ -77,7 +79,8 @@ async def transcribe_file(
     )
     if job.cancelled:
         return None
-    t_presubmit = time.time()
+    submitted_tick = time.monotonic()
+    job.asr_submitted_tick = submitted_tick
     result = await transcribe_audio(
         io.BytesIO(audio.data),
         audio.mime,
@@ -92,25 +95,26 @@ async def transcribe_file(
         revision_sink=machine.emit_revision,
     )
 
+    request_ms = (time.monotonic() - submitted_tick) * 1000
+    job.metrics["asr_file_request_ms"] = round(request_ms, 2)
     if os.getenv("CAPSWRITER_DEBUG_TIMING"):
-        submitted = result.timing.submitted_at or result.timing.completed_at
-        pre_submit_ms = (submitted - t_presubmit) * 1000.0
-        queue_delay_ms = (upload.finish_received_at - upload.stopped_at) * 1000.0
-        upload_s = result.timing.completed_at - submitted
-        total_s = result.timing.completed_at - upload.stopped_at
-        http2_flag = result.transport.get("http2")
+        queue_delay_ms = job.metrics.get("recording_queue_delay_ms")
+        if queue_delay_ms is None:
+            queue_delay_ms = (
+                max(0.0, upload.finish_received_at - upload.stopped_at) * 1000
+            )
         logger.debug(
-            "transcription timing queue_ms=%.0f encode_ms=%.0f pre_submit_ms=%.0f upload_s=%.2f total_s=%.2f size_kb=%.1f sample_rate=%s channels=%s mime=%s http2=%s",
+            "transcription timing task_id=%s queue_ms=%.0f encode_ms=%.0f context_ms=%.0f request_ms=%.0f size_kb=%.1f sample_rate=%s channels=%s mime=%s http2=%s",
+            task_id,
             queue_delay_ms,
             audio.encode_ms,
-            pre_submit_ms,
-            upload_s,
-            total_s,
+            job.metrics["asr_context_wait_ms"],
+            request_ms,
             len(audio.data) / 1024,
             audio.sample_rate,
             audio.channels,
             audio.mime,
-            http2_flag,
+            result.transport.get("http2"),
         )
 
     model_meta = dict(result.model)

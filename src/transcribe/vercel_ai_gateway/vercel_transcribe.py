@@ -15,6 +15,7 @@ import numpy as np
 import websockets
 from websockets.typing import Subprotocol
 
+from src.transcribe.retry import attempt_limit, can_retry
 from src.provider.domain import (
     FailureCategory,
     FailureCode,
@@ -210,7 +211,7 @@ async def transcribe_with_retries(
                 "Vercel AI Gateway API 密钥未配置",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, completed),
+            TranscriptionTiming.from_wall_clock(time_start, None, completed),
             transport=_file_metadata(get_model(), http2, status, attempts),
         )
     try:
@@ -226,7 +227,7 @@ async def transcribe_with_retries(
                     "没有可转录的音频数据",
                     retryable=False,
                 ),
-                TranscriptionTiming(time_start, None, completed),
+                TranscriptionTiming.from_wall_clock(time_start, None, completed),
                 transport=_file_metadata(model, http2, status, attempts),
             )
         body = build_file_request_body(audio, payload_mime, extensions)
@@ -244,11 +245,12 @@ async def transcribe_with_retries(
                 "Vercel AI Gateway 转录请求准备失败",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, completed),
+            TranscriptionTiming.from_wall_clock(time_start, None, completed),
             transport=_file_metadata(get_model(), http2, status, attempts),
         )
 
-    for attempt in range(max(1, max_retries)):
+    limit = attempt_limit(max_retries)
+    for attempt in range(limit):
         attempts = attempt + 1
         try:
             submitted = time.time()
@@ -262,12 +264,14 @@ async def transcribe_with_retries(
             status = response.status_code
             if status >= 400:
                 last_failure = _failure_for_status(status)
-                if last_failure.retryable and attempt + 1 < max(1, max_retries):
+                if can_retry(attempt, limit, retryable=last_failure.retryable):
                     await asyncio.sleep(base_delay * (2**attempt))
                     continue
                 return TranscriptionResult.failure(
                     last_failure,
-                    TranscriptionTiming(time_start, submitted, completed),
+                    TranscriptionTiming.from_wall_clock(
+                        time_start, submitted, completed
+                    ),
                     transport=_file_metadata(model, http2, status, attempts),
                 )
             try:
@@ -281,7 +285,9 @@ async def transcribe_with_retries(
                         retryable=False,
                         http_status=status,
                     ),
-                    TranscriptionTiming(time_start, submitted, completed),
+                    TranscriptionTiming.from_wall_clock(
+                        time_start, submitted, completed
+                    ),
                     transport=_file_metadata(model, http2, status, attempts),
                 )
             text = data.get("text") if isinstance(data, Mapping) else None
@@ -294,12 +300,14 @@ async def transcribe_with_retries(
                         retryable=False,
                         http_status=status,
                     ),
-                    TranscriptionTiming(time_start, submitted, completed),
+                    TranscriptionTiming.from_wall_clock(
+                        time_start, submitted, completed
+                    ),
                     transport=_file_metadata(model, http2, status, attempts),
                 )
             return TranscriptionResult.success(
                 text,
-                TranscriptionTiming(time_start, submitted, completed),
+                TranscriptionTiming.from_wall_clock(time_start, submitted, completed),
                 transport=_file_metadata(model, http2, status, attempts),
             )
         except asyncio.CancelledError:
@@ -309,22 +317,22 @@ async def transcribe_with_retries(
             last_failure = _failure_for_exception(exc)
             log = (
                 _LOGGER.debug
-                if last_failure.retryable and attempt + 1 < max(1, max_retries)
+                if can_retry(attempt, limit, retryable=last_failure.retryable)
                 else _LOGGER.error
             )
             log(
                 "Vercel AI Gateway request attempt failed attempt=%d/%d exception_type=%s",
                 attempts,
-                max(1, max_retries),
+                limit,
                 type(exc).__name__,
                 exc_info=True,
             )
-            if last_failure.retryable and attempt + 1 < max(1, max_retries):
+            if can_retry(attempt, limit, retryable=last_failure.retryable):
                 await asyncio.sleep(base_delay * (2**attempt))
                 continue
             return TranscriptionResult.failure(
                 last_failure,
-                TranscriptionTiming(time_start, submitted, completed),
+                TranscriptionTiming.from_wall_clock(time_start, submitted, completed),
                 transport=_file_metadata(model, http2, status, attempts),
             )
 
@@ -337,7 +345,7 @@ async def transcribe_with_retries(
             "Vercel AI Gateway 转录处理失败",
             retryable=False,
         ),
-        TranscriptionTiming(time_start, submitted, completed),
+        TranscriptionTiming.from_wall_clock(time_start, submitted, completed),
         transport=_file_metadata(model, http2, status, attempts),
     )
 
@@ -638,7 +646,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
         if self._websocket is None or self._receiver is None:
             now = time.time()
             return TranscriptionResult.empty(
-                TranscriptionTiming(self.time_start, None, now),
+                TranscriptionTiming.from_wall_clock(self.time_start, None, now),
                 transport=self._metadata(),
             )
         try:
@@ -670,14 +678,18 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
             await self._close()
             return TranscriptionResult.failure(
                 failure,
-                TranscriptionTiming(self.time_start, self.t_submit, self.t_complete),
+                TranscriptionTiming.from_wall_clock(
+                    self.time_start, self.t_submit, self.t_complete
+                ),
                 transport=self._metadata(),
             )
         self.t_complete = time.time()
         await self._close()
         return TranscriptionResult.success(
             self._final_text,
-            TranscriptionTiming(self.time_start, self.t_submit, self.t_complete),
+            TranscriptionTiming.from_wall_clock(
+                self.time_start, self.t_submit, self.t_complete
+            ),
             transport=self._metadata(),
         )
 

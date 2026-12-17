@@ -144,7 +144,8 @@ class RecordingController:
                     forward_to_gui=True,
                     started_at=started_at,
                     input_ready_at=captured_at,
-                    key_to_listening_ms=max(0.0, (time.time() - started_at) * 1000.0),
+                    task_id=expected_id,
+                    key_to_listening_ms=(time.monotonic() - started_tick) * 1000.0,
                     **feedback,
                 )
 
@@ -157,13 +158,18 @@ class RecordingController:
                     **feedback,
                 )
         started_at = time.time()
+        started_tick = time.monotonic()
         with self._feedback_lock:
             with timed_step("launch:queue_begin"):
                 self.channels.capture.begin(
-                    job, started_at, loop=loop, on_input_ready=show_listening
+                    job,
+                    started_at,
+                    loop=loop,
+                    on_input_ready=show_listening,
+                    started_tick=started_tick,
                 )
             emit_status_overlay("show", "starting", **feedback)
-        return started_at
+        return started_tick
 
     def start(self, mode: RecordingMode, *, feedback_id: str | None = None) -> None:
         action_start = time.perf_counter()
@@ -188,7 +194,7 @@ class RecordingController:
         if job is None or loop is None:
             return
         try:
-            started_at = self._begin(job, loop, feedback_id)
+            started_tick = self._begin(job, loop, feedback_id)
         except Exception:
             self._abort_start(job)
             raise
@@ -203,7 +209,8 @@ class RecordingController:
                 "recording.stream_started" if reused else "recording.waiting_for_input",
                 "录音流已启动" if reused else "等待默认输入设备就绪",
                 stream_reused=reused,
-                key_to_stream_started_ms=max(0.0, (time.time() - started_at) * 1000.0),
+                task_id=job.task_id,
+                key_to_stream_started_ms=(time.monotonic() - started_tick) * 1000.0,
             )
         except Exception as exc:
             job.request_cancel()
@@ -241,6 +248,7 @@ class RecordingController:
     def _stop(self, owner: str, *, cancelled: bool) -> None:
         action_start = time.perf_counter()
         stopped_at = time.time()
+        stopped_tick = time.monotonic()
         with self._feedback_lock:
             if self.channels.capture.recording_id != owner:
                 return
@@ -256,7 +264,9 @@ class RecordingController:
                 if self.channels.loop is not None:
                     with timed_step("finish:overlay_show_transcribing"):
                         emit_status_overlay("show", "transcribing")
-                self.channels.capture.finish(owner, stopped_at)
+                self.channels.capture.finish(
+                    owner, stopped_at, stopped_tick=stopped_tick
+                )
         label = "cancel" if cancelled else "finish"
         try:
             with timed_step(f"{label}:status_stop"):

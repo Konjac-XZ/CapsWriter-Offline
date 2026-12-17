@@ -8,6 +8,8 @@ import time
 
 import httpx
 
+from src.transcribe.failures import classify_http_status
+from src.transcribe.retry import attempt_limit, can_retry
 from src.provider.domain import (
     CancellationReason,
     FailureCategory,
@@ -227,29 +229,6 @@ async def _do_transcribe(
     return text, status, t_complete, False
 
 
-def _timing(
-    started: float, submitted: float | None, completed: float
-) -> TranscriptionTiming:
-    effective_start = started if started > 0 and started <= completed else completed
-    if submitted is not None and not (effective_start <= submitted <= completed):
-        submitted = None
-    return TranscriptionTiming(effective_start, submitted, completed)
-
-
-def _http_failure(status: int) -> tuple[FailureCategory, FailureCode, bool]:
-    if status == 401:
-        return FailureCategory.AUTHENTICATION, FailureCode.AUTHENTICATION_FAILED, False
-    if status == 403:
-        return FailureCategory.AUTHORIZATION, FailureCode.PERMISSION_DENIED, False
-    if status == 408:
-        return FailureCategory.TIMEOUT, FailureCode.TIMED_OUT, True
-    if status == 429:
-        return FailureCategory.RATE_LIMIT, FailureCode.RATE_LIMITED, True
-    if status >= 500:
-        return FailureCategory.HTTP, FailureCode.UPSTREAM_UNAVAILABLE, True
-    return FailureCategory.HTTP, FailureCode.HTTP_ERROR, False
-
-
 def _failed(
     *,
     started: float,
@@ -270,7 +249,7 @@ def _failed(
             http_status=http_status,
             provider_code=provider_code,
         ),
-        _timing(started, submitted, completed),
+        TranscriptionTiming.from_wall_clock(started, submitted, completed),
         transport={"http2": _HTTP2_ENABLED, "http_status": http_status},
     )
 
@@ -342,7 +321,8 @@ async def transcribe_with_retries(
         RemoteProtocolError,
     )
 
-    for attempt in range(max_retries):
+    limit = attempt_limit(max_retries)
+    for attempt in range(limit):
         try:
             payload_buf.seek(0)
         except Exception:
@@ -396,10 +376,12 @@ async def transcribe_with_retries(
             if status_code < 400:
                 return TranscriptionResult.success(
                     text_result or "",
-                    _timing(time_start, t_submit, t_complete),
+                    TranscriptionTiming.from_wall_clock(
+                        time_start, t_submit, t_complete
+                    ),
                     transport={"http2": _HTTP2_ENABLED, "http_status": status_code},
                 )
-            category, code, retryable = _http_failure(status_code)
+            category, code, retryable = classify_http_status(status_code)
             last_result = _failed(
                 started=time_start,
                 submitted=t_submit,
@@ -415,7 +397,7 @@ async def transcribe_with_retries(
             t_complete = time.time()
             return TranscriptionResult.cancelled(
                 CancellationReason.INPUT_CANCELLED,
-                _timing(time_start, t_submit, t_complete),
+                TranscriptionTiming.from_wall_clock(time_start, t_submit, t_complete),
                 transport={"http2": _HTTP2_ENABLED},
             )
         except (
@@ -463,7 +445,11 @@ async def transcribe_with_retries(
                 provider_code=type(exc).__name__,
             )
 
-        if attempt + 1 < max_retries:
+        if (
+            last_result
+            and last_result.failure
+            and can_retry(attempt, limit, retryable=last_result.failure.retryable)
+        ):
             delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
             await asyncio.sleep(delay)
 
@@ -477,7 +463,3 @@ async def transcribe_with_retries(
         code=FailureCode.INTERNAL_ERROR,
         retryable=False,
     )
-
-
-def http2_enabled() -> bool:
-    return _HTTP2_ENABLED

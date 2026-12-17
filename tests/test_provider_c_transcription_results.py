@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock
 import io
 import sys
 from types import SimpleNamespace
@@ -87,12 +88,16 @@ def test_elevenlabs_malformed_success_is_response_failure(monkeypatch):
 
 
 def test_replicate_stream_uses_revision_sink(monkeypatch):
+    async def stream():
+        yield "hello"
+        yield " world"
+
     monkeypatch.setattr(replicate_transport, "_ensure_token", lambda: None)
     monkeypatch.setattr(replicate_transport, "_replicate_debug", lambda: False)
     monkeypatch.setitem(
         sys.modules,
         "replicate",
-        SimpleNamespace(stream=lambda *_args, **_kwargs: iter(("hello", " world"))),
+        SimpleNamespace(async_stream=AsyncMock(return_value=stream())),
     )
     revisions = []
 
@@ -126,7 +131,7 @@ def test_replicate_error_payload_never_becomes_text(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "replicate",
-        SimpleNamespace(run=lambda *_args, **_kwargs: {"error": "upstream detail"}),
+        SimpleNamespace(async_run=AsyncMock(return_value={"error": "upstream detail"})),
     )
 
     result = asyncio.run(
@@ -161,7 +166,7 @@ def test_replicate_http_status_maps_to_stable_failure(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "replicate",
-        SimpleNamespace(run=raise_rate_limit),
+        SimpleNamespace(async_run=AsyncMock(side_effect=raise_rate_limit)),
     )
 
     result = asyncio.run(

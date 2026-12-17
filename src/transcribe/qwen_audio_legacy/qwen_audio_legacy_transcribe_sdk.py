@@ -12,7 +12,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, cast
 
 import numpy as np
-from src.audio.pcm import StreamingPCM16, audio_to_pcm16
+from src.audio.pcm import StreamingPCM16
 
 from src.infra.runtime_logging import log_event, log_exception
 from src.provider.domain import (
@@ -130,10 +130,6 @@ def _text_field_lengths(message: Dict[str, Any]) -> Dict[str, int]:
 
     walk(message, "")
     return lengths
-
-
-def _downmix_resample_to_pcm16(audio_chunk: np.ndarray, target_sr: int) -> bytes:
-    return audio_to_pcm16(audio_chunk, target_sr)
 
 
 def build_realtime_url() -> str:
@@ -396,7 +392,9 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             self.t_submit = time.time()
             self.t_complete = self.t_submit
             return TranscriptionResult.empty(
-                TranscriptionTiming(self.time_start, None, self.t_complete),
+                TranscriptionTiming.from_wall_clock(
+                    self.time_start, None, self.t_complete
+                ),
                 transport=self._metadata(),
             )
 
@@ -469,7 +467,7 @@ class QwenAudioLegacyRealtimeSession(StreamingTranscriptionSession):
             f"audio_bytes_sent={self._audio_bytes_sent} events={self._event_types} error={self._error}",
             style="bright_yellow" if not text else "bright_black",
         )
-        timing = TranscriptionTiming(
+        timing = TranscriptionTiming.from_wall_clock(
             self.time_start, self.t_submit or None, self.t_complete
         )
         if self._error:

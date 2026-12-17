@@ -4,10 +4,7 @@ import time
 
 from src.infra.runtime_logging import TRACE_LEVEL
 from src.personalization import retrieval
-from src.personalization.retrieval import (
-    get_retrieval_settings,
-    render_rule_message,
-)
+from src.personalization.retrieval import get_retrieval_settings
 from src.personalization.store import RetrievedRule
 from src.polish import foreground
 from src.polish import llm_polish
@@ -40,7 +37,23 @@ def test_personalization_is_opt_in():
     assert not disabled_fallbacks.pinyin_enabled
 
 
-def test_rendered_preferences_are_labeled_reference_data_before_asr():
+def _retrieve(monkeypatch, rules: list[RetrievedRule], max_chars: int):
+    monkeypatch.setattr(retrieval, "search_rules", lambda *_args, **_kwargs: rules)
+    return asyncio.run(
+        retrieval.retrieve_rule_message(
+            cfg={
+                "personalization": {
+                    "enabled": True,
+                    "retrieval": {"max_prompt_chars": max_chars},
+                }
+            },
+            asr_text="Type Script",
+            textbox_context=None,
+        )
+    )
+
+
+def test_rendered_preferences_are_labeled_reference_data_before_asr(monkeypatch):
     preference = RetrievedRule(
         id=1,
         preferred_value="TypeScript",
@@ -49,8 +62,10 @@ def test_rendered_preferences_are_labeled_reference_data_before_asr():
         evidence_count=1,
         score=5,
     )
-    rendered = render_rule_message([preference], 1000)
-    assert rendered is not None
+    result = _retrieve(monkeypatch, [preference], 1000)
+    assert result is not None
+    assert result.rule_ids == (preference.id,)
+    rendered = result.text
     assert '首选值="TypeScript"' in rendered
     assert '避免值=["Type Script"]' in rendered
     assert "internal-lookup-only" not in rendered
@@ -114,7 +129,7 @@ def test_stable_lexicon_precedes_dynamic_context_and_preferences_follow_history(
     assert messages[-1]["content"].endswith("ASR 原文")
 
 
-def test_rendering_drops_whole_entries_instead_of_truncating_data():
+def test_rendering_drops_whole_entries_instead_of_truncating_data(monkeypatch):
     preference = RetrievedRule(
         id=1,
         preferred_value="x" * 500,
@@ -124,7 +139,7 @@ def test_rendering_drops_whole_entries_instead_of_truncating_data():
         score=5,
     )
 
-    assert render_rule_message([preference], 200) is None
+    assert _retrieve(monkeypatch, [preference], 200) is None
 
 
 def test_usage_counts_only_preferences_in_rendered_prompt(monkeypatch):
@@ -144,22 +159,7 @@ def test_usage_counts_only_preferences_in_rendered_prompt(monkeypatch):
         evidence_count=2,
         score=4,
     )
-    monkeypatch.setattr(
-        retrieval, "search_rules", lambda *_args, **_kwargs: [short, oversized]
-    )
-
-    message = asyncio.run(
-        retrieval.retrieve_rule_message(
-            cfg={
-                "personalization": {
-                    "enabled": True,
-                    "retrieval": {"max_prompt_chars": 200},
-                }
-            },
-            asr_text="Type Script",
-            textbox_context=None,
-        )
-    )
+    message = _retrieve(monkeypatch, [short, oversized], 200)
 
     assert message is not None
     assert "TypeScript" in message.text

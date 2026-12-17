@@ -11,6 +11,7 @@ from typing import cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from src.transcribe.retry import attempt_limit, can_retry
 from src.provider.domain import (
     RevisionSink,
     RevisionStability,
@@ -99,11 +100,6 @@ def build_transcriptions_url(base_url: str) -> str:
     else:
         endpoint_path = f"{path}/v1/audio/transcriptions"
     return urlunsplit((parts.scheme, parts.netloc, endpoint_path, parts.query, ""))
-
-
-def _is_dashscope_compatible_base() -> bool:
-    base = get_api_base().lower()
-    return "dashscope.aliyuncs.com" in base or "aliyuncs.com/compatible-mode" in base
 
 
 def get_api_key() -> str:
@@ -364,10 +360,10 @@ async def sse_transcribe_incremental_results(
 
     Returns (final_text, status_code, t_complete).
     """
-    t_submit = time.time()
+    stream_started = time.monotonic()
     current_text = ""
     emitted_text = ""
-    last_emit = 0.0
+    last_emit = float("-inf")
     status_code = 0
     saw_completion = False
     _log_request_event(
@@ -451,7 +447,7 @@ async def sse_transcribe_incremental_results(
                 current_text = obj
                 new_text = current_text
 
-            now = time.time()
+            now = time.monotonic()
             if new_text is not None and (now - last_emit >= 0.05) and len(new_text) > 0:
                 last_emit = now
                 stability = (
@@ -476,7 +472,7 @@ async def sse_transcribe_incremental_results(
         attempt=attempt,
         incremental_results=True,
         status=status_code,
-        elapsed_ms=(t_complete - t_submit) * 1000,
+        elapsed_ms=(time.monotonic() - stream_started) * 1000,
         detail=f"text_len={len(current_text)}",
     )
     return current_text, status_code, t_complete
@@ -491,7 +487,7 @@ async def nonstream_transcribe(
     attempt: int,
 ) -> tuple[str, int, float]:
     """Perform one non-streaming transcription request."""
-    t0 = time.time()
+    t0 = time.monotonic()
     _log_request_event(
         request_id,
         "post_begin",
@@ -511,7 +507,7 @@ async def nonstream_transcribe(
         attempt=attempt,
         incremental_results=False,
         status=status_code,
-        elapsed_ms=(t_complete - t0) * 1000,
+        elapsed_ms=(time.monotonic() - t0) * 1000,
     )
     if resp.status_code >= 400:
         raise httpx.HTTPStatusError(
@@ -585,7 +581,7 @@ async def transcribe_with_retries(
             timing(time_start, None),
             transport={"provider": "openai", "attempts": 0},
         )
-    attempts = max(1, int(max_retries))
+    attempts = attempt_limit(max_retries)
     last_failure = None
 
     for attempt in range(attempts):
@@ -615,6 +611,8 @@ async def transcribe_with_retries(
                 pass
         client: httpx.AsyncClient | None = None
         close_after_request = False
+        attempt_started = time.monotonic()
+        t_submit = None
         request_id = _next_request_id()
         attempt_incremental_results = enable_incremental_results and attempt <= 1
         data_form = dict(prepared_data_form)
@@ -659,7 +657,7 @@ async def transcribe_with_retries(
                 attempt=attempt + 1,
                 incremental_results=attempt_incremental_results,
                 status=status_code,
-                elapsed_ms=(t_complete - t_submit) * 1000,
+                elapsed_ms=(time.monotonic() - attempt_started) * 1000,
                 detail=f"text_len={len(text_result)}",
             )
             request_timing = timing(time_start, t_submit, t_complete)
@@ -724,14 +722,16 @@ async def transcribe_with_retries(
                 attempt=attempt + 1,
                 incremental_results=attempt_incremental_results,
                 status=last_failure.http_status,
-                elapsed_ms=(t_complete - t_submit) * 1000 if t_submit else None,
+                elapsed_ms=(time.monotonic() - attempt_started) * 1000
+                if t_submit
+                else None,
                 detail=exc.__class__.__name__,
             )
             try:
                 await close_http_client(reason=f"error:{exc.__class__.__name__}")
             except Exception:
                 pass
-            if not last_failure.retryable or attempt + 1 >= attempts:
+            if not can_retry(attempt, attempts, retryable=last_failure.retryable):
                 return TranscriptionResult.failure(
                     last_failure,
                     timing(time_start, t_submit, t_complete),
@@ -770,7 +770,3 @@ async def transcribe_with_retries(
             "attempts": attempts,
         },
     )
-
-
-def http2_enabled() -> bool:
-    return _HTTP2_ENABLED

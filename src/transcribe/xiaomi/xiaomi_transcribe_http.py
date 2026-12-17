@@ -11,6 +11,7 @@ from typing import Any, Optional, Protocol
 
 import httpx
 
+from src.transcribe.retry import attempt_limit, can_retry
 from src.provider.domain import (
     FailureCategory,
     FailureCode,
@@ -401,7 +402,7 @@ async def stream_transcribe(
     """Consume one Xiaomi SSE attempt and return one structured outcome."""
     t_submit = time.time()
     current_text = ""
-    last_emit = 0.0
+    last_emit = float("-inf")
     saw_done = False
     saw_json_event = False
     saw_malformed_event = False
@@ -422,7 +423,7 @@ async def stream_transcribe(
                     provider_code=provider_code,
                     log_id=log_id,
                 ),
-                TranscriptionTiming(time_start, t_submit, completed),
+                TranscriptionTiming.from_wall_clock(time_start, t_submit, completed),
                 transport=_transport_metadata(
                     status_code, http2_flag, attempt, stream=True
                 ),
@@ -458,7 +459,9 @@ async def stream_transcribe(
                 completed = time.time()
                 return TranscriptionResult.failure(
                     provider_failure,
-                    TranscriptionTiming(time_start, t_submit, completed),
+                    TranscriptionTiming.from_wall_clock(
+                        time_start, t_submit, completed
+                    ),
                     transport=_transport_metadata(
                         status_code, http2_flag, attempt, stream=True
                     ),
@@ -472,19 +475,19 @@ async def stream_transcribe(
             else:
                 current_text = text_part
 
-            now = time.time()
+            now = time.monotonic()
             if revision_sink is not None and current_text and now - last_emit >= 0.05:
                 last_emit = now
                 await revision_sink(
                     TranscriptionRevision(
                         current_text,
                         RevisionStability.REVISABLE,
-                        emitted_at=now,
+                        emitted_at=time.time(),
                     )
                 )
 
     completed = time.time()
-    timing = TranscriptionTiming(time_start, t_submit, completed)
+    timing = TranscriptionTiming.from_wall_clock(time_start, t_submit, completed)
     transport = _transport_metadata(status_code, http2_flag, attempt, stream=True)
     if not saw_done:
         return TranscriptionResult.failure(
@@ -536,7 +539,7 @@ async def transcribe_with_retries(
                 "Xiaomi API 密钥未配置",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, now),
+            TranscriptionTiming.from_wall_clock(time_start, None, now),
             transport=_transport_metadata(0, False, 0, stream=False),
         )
 
@@ -552,7 +555,7 @@ async def transcribe_with_retries(
                     "音频输入无效",
                     retryable=False,
                 ),
-                TranscriptionTiming(time_start, None, completed),
+                TranscriptionTiming.from_wall_clock(time_start, None, completed),
                 transport=_transport_metadata(0, False, 0, stream=False),
             )
         stream_enabled = is_streaming_enabled()
@@ -570,7 +573,7 @@ async def transcribe_with_retries(
                 "Xiaomi 转录请求准备失败",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, None, completed),
+            TranscriptionTiming.from_wall_clock(time_start, None, completed),
             transport=_transport_metadata(0, False, 0, stream=False),
         )
 
@@ -581,7 +584,7 @@ async def transcribe_with_retries(
     last_failure: TranscriptionFailure | None = None
     attempts = 0
 
-    retry_count = max(1, int(max_retries))
+    retry_count = attempt_limit(max_retries)
     for attempt in range(retry_count):
         t_submit = time.time()
         last_submitted = t_submit
@@ -610,7 +613,9 @@ async def transcribe_with_retries(
                 last_completed = time.time()
                 last_status = resp.status_code
                 http2_flag = resp.http_version == "HTTP/2"
-                timing = TranscriptionTiming(time_start, t_submit, last_completed)
+                timing = TranscriptionTiming.from_wall_clock(
+                    time_start, t_submit, last_completed
+                )
                 transport = _transport_metadata(
                     last_status, http2_flag, attempts, stream=False
                 )
@@ -682,7 +687,9 @@ async def transcribe_with_retries(
                 exc_info=True,
             )
 
-        if attempt + 1 < retry_count and last_failure and last_failure.retryable:
+        if last_failure and can_retry(
+            attempt, retry_count, retryable=last_failure.retryable
+        ):
             await asyncio.sleep(base_delay * (2**attempt))
             continue
 
@@ -694,7 +701,9 @@ async def transcribe_with_retries(
                 "Xiaomi 转录处理失败",
                 retryable=False,
             ),
-            TranscriptionTiming(time_start, last_submitted, last_completed),
+            TranscriptionTiming.from_wall_clock(
+                time_start, last_submitted, last_completed
+            ),
             transport=_transport_metadata(
                 last_status, http2_flag, attempts, stream=stream_enabled
             ),
@@ -709,12 +718,8 @@ async def transcribe_with_retries(
             "Xiaomi 转录处理失败",
             retryable=False,
         ),
-        TranscriptionTiming(time_start, last_submitted, completed),
+        TranscriptionTiming.from_wall_clock(time_start, last_submitted, completed),
         transport=_transport_metadata(
             last_status, http2_flag, attempts, stream=stream_enabled
         ),
     )
-
-
-def http2_enabled() -> bool:
-    return _HTTP2_ENABLED

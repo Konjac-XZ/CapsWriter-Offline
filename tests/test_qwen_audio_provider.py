@@ -277,10 +277,18 @@ def test_language_hints_accept_yaml_list_and_cap_at_four():
     ]
 
 
-def test_vocabulary_rejects_invalid_weights():
-    assert qwen_audio._parse_vocabulary(
-        {"CapsWriter": 5, "super": 50, "too-high": 6, "bad": "no"}
-    ) == {"CapsWriter": 5, "super": 50}
+def test_vocabulary_rejects_invalid_weights(monkeypatch):
+    monkeypatch.setattr(qwen_audio, "should_use_user_lexicon", lambda: False)
+    monkeypatch.setattr(
+        qwen_audio,
+        "_raw_provider_vocabulary",
+        lambda: {"CapsWriter": 5, "super": 50, "too-high": 6, "bad": "no"},
+    )
+    vocabulary, issues = qwen_audio.resolve_vocabulary()
+    assert vocabulary == {"CapsWriter": 5, "super": 50}
+    assert len(issues) == 2
+    assert any("too-high" in issue for issue in issues)
+    assert any("bad" in issue for issue in issues)
 
 
 def test_normalize_hotword_text_unwraps_only_whole_markdown_wrappers():
@@ -415,7 +423,16 @@ def test_transcribe_api_dispatches_qwen_audio_3_provider(monkeypatch):
         def resolve_model():
             return resolved
 
+    lifecycle = []
+
     class FakeProvider:
+        def prepare_runtime(self, model):
+            assert model is resolved
+            lifecycle.append("prepare")
+
+        async def close_runtime(self):
+            lifecycle.append("close")
+
         async def transcribe_request(self, request):
             assert request.model is resolved
             assert isinstance(request.context, RecognitionContext)
@@ -434,6 +451,8 @@ def test_transcribe_api_dispatches_qwen_audio_3_provider(monkeypatch):
 
     monkeypatch.setattr(transcribe_api, "provider_manager", FakeManager())
     monkeypatch.setattr(transcribe_api, "make_provider", fake_make_provider)
+    monkeypatch.setattr(transcribe_api, "_PREPARED_PROVIDER", None)
+    monkeypatch.setattr(transcribe_api, "_PREPARED_RUNTIME_KEY", None)
 
     result = asyncio.run(
         transcribe_api.transcribe_audio(
@@ -447,6 +466,8 @@ def test_transcribe_api_dispatches_qwen_audio_3_provider(monkeypatch):
         )
     )
 
+    asyncio.run(transcribe_api.close_provider_runtime())
+    assert lifecycle == ["prepare", "close"]
     assert selected == [resolved.adapter_type]
     assert result.text == "已接入"
     assert result.transport["provider"] == "qwen-audio"

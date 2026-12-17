@@ -127,7 +127,7 @@ async def _read_blocks(
             if job.cancelled or not len(event.data):
                 continue
             pending.append(event.data)
-            if event.time - recording.start.time < threshold:
+            if recording.start.elapsed_until(event) < threshold:
                 continue
             await recording.append(
                 np.concatenate(pending) if len(pending) > 1 else pending[0]
@@ -135,10 +135,14 @@ async def _read_blocks(
             pending.clear()
             continue
         received_at = time.time()
+        if isinstance(event, RecordingFinished) and event.tick is not None:
+            job.metrics["recording_queue_delay_ms"] = round(
+                (time.monotonic() - event.tick) * 1000, 1
+            )
         if (
             isinstance(event, RecordingCancelled)
             or job.cancelled
-            or event.time - recording.start.time < threshold
+            or recording.start.elapsed_until(event) < threshold
         ):
             return RecordingCancelled(job.task_id, event.time), received_at
         # The last frame may have arrived just before the key-up threshold.
