@@ -12,7 +12,6 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from src.infra.config import config as Config
-from src.infra.cosmic import Cosmic
 from src.infra.runtime_logging import TRACE_LEVEL, log_event, trace
 from src.polish.textbox_context import GUITHREADINFO, _get_window_process_id
 
@@ -35,10 +34,8 @@ from .protocol import (
 from .text_reconciler import (
     IncrementalTextTracker,
     ReconciledText,
-    TrackingProposal,
     has_meaningful_tracking_anchor,
     is_plausible_tracking_edit,
-    reconcile_tracked_text,
 )
 from .windows_pipe import BrokerReply, WindowsNamedPipeBroker
 
@@ -117,9 +114,44 @@ class _CompositionState:
 
 @dataclass(frozen=True, slots=True)
 class _TrackingRebaseRequest:
-    session_id: str
     revision: int
     physical_text: str
+
+
+@dataclass(slots=True)
+class _TrackedCommit:
+    """One host range, live from just before COMMIT through the last edit."""
+
+    session_id: str
+    client_handle: int
+    processor: HostProcessor
+    started_at: float
+    committed_text: str
+    text: str
+    tail_replacement_open: bool = False
+    baseline: TsfContextSnapshot | None = None
+    tracker: IncrementalTextTracker | None = None
+    current: TsfContextSnapshot | None = None
+    revision: int = 0
+    rejections: int = 0
+    flush_handle: asyncio.TimerHandle | None = None
+    pending_rebase: _TrackingRebaseRequest | None = None
+    rebase_task: asyncio.Task[None] | None = None
+
+    def set_baseline(self, snapshot: TsfContextSnapshot, revision: int) -> None:
+        self.tracker = IncrementalTextTracker(snapshot)
+        self.baseline = snapshot
+        self.revision = revision
+        self.rejections = 0
+
+    def close(self) -> None:
+        if self.flush_handle is not None:
+            self.flush_handle.cancel()
+            self.flush_handle = None
+        self.pending_rebase = None
+        if self.rebase_task is not None:
+            self.rebase_task.cancel()
+            self.rebase_task = None
 
 
 class TsfSpeechTipBridge:
@@ -140,21 +172,7 @@ class TsfSpeechTipBridge:
         self._rollback_confirmed_tasks: set[str] = set()
         self._rollback_failed_tasks: set[str] = set()
         self._committed_sessions: dict[str, str] = {}
-        self._tracked_text: dict[str, str] = {}
-        self._tracking_committed_text: dict[str, str] = {}
-        self._tracking_tail_replacement_open: set[str] = set()
-        self._tracking_processors: dict[str, HostProcessor] = {}
-        self._active_tracked_session_id: str | None = None
-        self._active_tracked_client_handle = 0
-        self._tracking_started_at = 0.0
-        self._tracking_baselines: dict[str, TsfContextSnapshot] = {}
-        self._tracking_incremental: dict[str, IncrementalTextTracker] = {}
-        self._tracking_current: dict[str, TsfContextSnapshot] = {}
-        self._tracking_snapshot_revisions: dict[str, int] = {}
-        self._tracking_rejections: dict[str, int] = {}
-        self._tracking_flush_handle: asyncio.TimerHandle | None = None
-        self._tracking_rebase_pending: dict[str, _TrackingRebaseRequest] = {}
-        self._tracking_rebase_tasks: dict[str, asyncio.Task[None]] = {}
+        self._tracking: _TrackedCommit | None = None
         set_event_handler = getattr(self._broker, "set_event_handler", None)
         if set_event_handler is not None:
             set_event_handler(self._handle_event)
@@ -228,7 +246,7 @@ class TsfSpeechTipBridge:
                 frame.revision,
                 len(frame.text),
                 hashlib.sha256(frame.text.encode("utf-8")).hexdigest()[:8],
-                session_id == self._active_tracked_session_id,
+                self._tracking is not None and session_id == self._tracking.session_id,
                 frame.text,
             )
             return
@@ -282,40 +300,20 @@ class TsfSpeechTipBridge:
             snapshot.selection_end,
             snapshot.text,
         )
-        if kind is TrackingSnapshotKind.BASELINE:
-            if session_id != self._active_tracked_session_id:
-                _LOGGER.warning(
-                    "已忽略非活动会话的 TSF 跟踪基线 session=%s active_session=%s",
-                    frame.session_id.hex[:8],
-                    (
-                        self._active_tracked_session_id[:8]
-                        if self._active_tracked_session_id
-                        else "-"
-                    ),
-                )
-                return
-            self._tracking_baselines.clear()
-            self._tracking_baselines[session_id] = snapshot
-            self._tracking_incremental.clear()
-            self._tracking_incremental[session_id] = IncrementalTextTracker(snapshot)
-            self._tracking_snapshot_revisions[session_id] = frame.revision
-            self._tracking_rejections[session_id] = 0
-            return
-        if session_id != self._active_tracked_session_id:
+        tracking = self._tracking
+        if tracking is None or session_id != tracking.session_id:
             _LOGGER.warning(
                 "已忽略非活动会话的 TSF 跟踪快照 session=%s active_session=%s",
                 frame.session_id.hex[:8],
-                (
-                    self._active_tracked_session_id[:8]
-                    if self._active_tracked_session_id
-                    else "-"
-                ),
+                tracking.session_id[:8] if tracking else "-",
             )
             return
+        if kind is TrackingSnapshotKind.BASELINE:
+            tracking.set_baseline(snapshot, frame.revision)
+            return
         if (
-            self._tracking_started_at > 0
-            and time.monotonic() - self._tracking_started_at
-            >= TRACKING_MAX_LIFETIME_SECONDS
+            tracking.started_at > 0
+            and time.monotonic() - tracking.started_at >= TRACKING_MAX_LIFETIME_SECONDS
         ):
             self._stop_tracking(session_id, reason="lifetime_expired")
             return
@@ -323,55 +321,37 @@ class TsfSpeechTipBridge:
         if not target_text.strip():
             self._stop_tracking(session_id, reason="range_empty")
             return
-        self._tracking_current[session_id] = snapshot
-        self._tracking_snapshot_revisions[session_id] = frame.revision
-        if self._tracking_flush_handle is not None:
-            self._tracking_flush_handle.cancel()
+        tracking.current = snapshot
+        tracking.revision = frame.revision
+        if tracking.flush_handle is not None:
+            tracking.flush_handle.cancel()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._tracking_flush_handle = loop.call_later(
+        tracking.flush_handle = loop.call_later(
             0.35, self._flush_tracking_snapshot, session_id
         )
 
     def _flush_tracking_snapshot(self, session_id: str) -> None:
-        self._tracking_flush_handle = None
-        if session_id != self._active_tracked_session_id:
+        tracking = self._tracking
+        if tracking is None or session_id != tracking.session_id:
             return
-        baseline = self._tracking_baselines.get(session_id)
-        current = self._tracking_current.get(session_id)
-        if baseline is None or current is None:
+        if tracking.flush_handle is not None:
+            tracking.flush_handle.cancel()
+            tracking.flush_handle = None
+        baseline = tracking.baseline
+        current = tracking.current
+        tracker = tracking.tracker
+        if baseline is None or current is None or tracker is None:
             return
-        tracker = self._tracking_incremental.get(session_id)
-        proposal = None
-        mode = "incremental" if tracker is not None else "baseline_recovery"
-        if tracker is not None:
-            proposal = tracker.propose(current)
-        else:
-            result = reconcile_tracked_text(baseline, current)
-            if result is not None:
-                tracker = IncrementalTextTracker(baseline)
-                self._tracking_incremental[session_id] = tracker
-                proposal = TrackingProposal(
-                    result=result,
-                    next_snapshot=TsfContextSnapshot(
-                        text=current.text,
-                        caret_offset=result.end,
-                        selection_start=result.start,
-                        selection_end=result.end,
-                        process_id=current.process_id,
-                        process_name=current.process_name,
-                    ),
-                )
-        if proposal is None or tracker is None:
-            previous = self._tracked_text.get(session_id)
+        previous = tracking.text
+        proposal = tracker.propose(current)
+        if proposal is None:
             target_text = current.text[current.selection_start : current.selection_end]
-            if (
-                previous is not None
-                and not has_meaningful_tracking_anchor(baseline)
-                and not is_plausible_tracking_edit(previous, target_text)
-            ):
+            if not has_meaningful_tracking_anchor(
+                baseline
+            ) and not is_plausible_tracking_edit(previous, target_text):
                 log_event(
                     _LOGGER,
                     "DEBUG",
@@ -382,90 +362,64 @@ class TsfSpeechTipBridge:
                     source="unresolved",
                     previous_chars=len(previous),
                     candidate_chars=len(target_text),
-                    consecutive_rejections=self._tracking_rejections.get(session_id, 0),
+                    consecutive_rejections=tracking.rejections,
                 )
                 self._stop_tracking(session_id, reason="content_discontinuity")
                 return
             self._record_tracking_rejection(
-                session_id,
+                tracking,
                 reason="reconciliation_rejected",
             )
             return
         result = proposal.result
-        previous = self._tracked_text.get(session_id)
-        processor = self._tracking_processors.get(session_id)
-        opens_tail_replacement = (
-            processor is not None
-            and previous is not None
-            and processor.opens_tail_replacement(previous, result.text)
-        )
-        if (
-            opens_tail_replacement
-            and session_id not in self._tracking_tail_replacement_open
+        processor = tracking.processor
+        if not tracking.tail_replacement_open and processor.opens_tail_replacement(
+            previous, result.text
         ):
-            self._tracking_tail_replacement_open.add(session_id)
+            tracking.tail_replacement_open = True
             trace(
                 _LOGGER,
                 "TSF tracking tail replacement opened session=%s",
                 session_id[:8],
             )
-        normalization = (
-            processor.normalize_tracked_text(
-                previous,
-                result.text,
-                committed_text=self._tracking_committed_text.get(session_id),
-                preceding_text=current.text[: result.start],
-                following_text=current.text[result.end :],
-                tail_replacement_open=(
-                    session_id in self._tracking_tail_replacement_open
-                ),
-            )
-            if processor is not None and previous is not None
-            else None
+        normalization = processor.normalize_tracked_text(
+            previous,
+            result.text,
+            committed_text=tracking.committed_text,
+            preceding_text=current.text[: result.start],
+            following_text=current.text[result.end :],
+            tail_replacement_open=tracking.tail_replacement_open,
         )
-        normalized_text = (
-            normalization.text if normalization is not None else result.text
-        )
+        normalized_text = normalization.text
         if normalized_text != result.text:
             trace(
                 _LOGGER,
                 "TSF tracking host normalization session=%s processor=%s "
                 "observed_chars=%d normalized_chars=%d",
                 session_id[:8],
-                processor.name if processor is not None else "default",
+                processor.name,
                 len(result.text),
                 len(normalized_text),
             )
-        representation_only = previous is not None and normalized_text == previous
-        if representation_only:
+        if normalized_text == previous:
             tracker.accept(proposal)
-            self._tracking_rejections[session_id] = 0
+            tracking.rejections = 0
             trace(
                 _LOGGER,
                 "TSF tracking reconciliation session=%s mode=%s "
                 "alignment_score=%.3f history_matched=False "
                 "representation_normalized=True",
                 session_id[:8],
-                mode,
+                "incremental",
                 result.alignment_score,
             )
-            return
-        if previous is None:
-            self._log_tracking_candidate_rejected(
-                session_id,
-                result,
-                reason="history_unmatched",
-                previous="",
-                candidate=normalized_text,
-            )
-            self._stop_tracking(session_id, reason="history_unmatched")
             return
         if not (
             is_plausible_tracking_edit(previous, normalized_text)
             or self._has_strong_tracking_position_evidence(result)
         ):
             self._log_tracking_candidate_rejected(
-                session_id,
+                tracking,
                 result,
                 reason="content_discontinuity",
                 previous=previous,
@@ -474,7 +428,7 @@ class TsfSpeechTipBridge:
             self._stop_tracking(session_id, reason="content_discontinuity")
             return
         try:
-            from src.polish.llm_polish import update_finalized_text
+            from src.polish.history import update_finalized_text
 
             matched = update_finalized_text(session_id, normalized_text)
         except Exception:  # noqa: BLE001 - edit feedback is best-effort
@@ -485,7 +439,7 @@ class TsfSpeechTipBridge:
             return
         if not matched:
             self._log_tracking_candidate_rejected(
-                session_id,
+                tracking,
                 result,
                 reason="history_unmatched",
                 previous=previous,
@@ -494,22 +448,20 @@ class TsfSpeechTipBridge:
             self._stop_tracking(session_id, reason="history_unmatched")
             return
         tracker.accept(proposal)
-        self._tracking_rejections[session_id] = 0
-        self._tracked_text[session_id] = normalized_text
-        if normalization is not None:
-            self._schedule_tracking_rebase(
-                session_id,
-                revision=self._tracking_snapshot_revisions.get(session_id, 0),
-                current=current,
-                result=result,
-                extension_characters=normalization.tail_extension_characters,
-            )
+        tracking.rejections = 0
+        tracking.text = normalized_text
+        self._schedule_tracking_rebase(
+            tracking,
+            current=current,
+            result=result,
+            extension_characters=normalization.tail_extension_characters,
+        )
         trace(
             _LOGGER,
             "TSF tracking reconciliation session=%s mode=%s alignment_score=%.3f "
             "history_matched=%s text=%r",
             session_id[:8],
-            mode,
+            "incremental",
             result.alignment_score,
             matched,
             normalized_text,
@@ -535,9 +487,12 @@ class TsfSpeechTipBridge:
             return anchors[0] >= TRACKING_SINGLE_ANCHOR_THRESHOLD
         return False
 
-    def _record_tracking_rejection(self, session_id: str, *, reason: str) -> None:
-        consecutive = self._tracking_rejections.get(session_id, 0) + 1
-        self._tracking_rejections[session_id] = consecutive
+    def _record_tracking_rejection(
+        self, tracking: _TrackedCommit, *, reason: str
+    ) -> None:
+        session_id = tracking.session_id
+        tracking.rejections += 1
+        consecutive = tracking.rejections
         log_event(
             _LOGGER,
             "DEBUG",
@@ -555,7 +510,7 @@ class TsfSpeechTipBridge:
 
     def _log_tracking_candidate_rejected(
         self,
-        session_id: str,
+        tracking: _TrackedCommit,
         result: ReconciledText,
         *,
         reason: str,
@@ -567,7 +522,7 @@ class TsfSpeechTipBridge:
             "DEBUG",
             "tsf.tracking_candidate_rejected",
             "TSF tracking candidate was rejected before history update",
-            session_id=session_id[:8],
+            session_id=tracking.session_id[:8],
             reason=reason,
             source=result.source,
             previous_chars=len(previous),
@@ -590,21 +545,21 @@ class TsfSpeechTipBridge:
             mapped_native_end_delta=abs(
                 result.mapped_interval[1] - result.native_interval[1]
             ),
-            consecutive_rejections=self._tracking_rejections.get(session_id, 0),
+            consecutive_rejections=tracking.rejections,
         )
 
     def _schedule_tracking_rebase(
         self,
-        session_id: str,
+        tracking: _TrackedCommit,
         *,
-        revision: int,
         current: TsfContextSnapshot,
         result: ReconciledText,
         extension_characters: int,
     ) -> None:
+        revision = tracking.revision
         if (
-            session_id != self._active_tracked_session_id
-            or session_id not in self._tracking_tail_replacement_open
+            tracking is not self._tracking
+            or not tracking.tail_replacement_open
             or extension_characters <= 0
             or revision <= 0
         ):
@@ -630,21 +585,21 @@ class TsfSpeechTipBridge:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        request = _TrackingRebaseRequest(session_id, revision, physical_text)
-        pending = self._tracking_rebase_pending.get(session_id)
+        pending = tracking.pending_rebase
         if pending is not None and revision <= pending.revision:
             return
-        self._tracking_rebase_pending[session_id] = request
-        task = self._tracking_rebase_tasks.get(session_id)
+        tracking.pending_rebase = _TrackingRebaseRequest(revision, physical_text)
+        task = tracking.rebase_task
         if task is None or task.done():
-            self._tracking_rebase_tasks[session_id] = loop.create_task(
-                self._run_tracking_rebase_worker(session_id)
+            tracking.rebase_task = loop.create_task(
+                self._run_tracking_rebase_worker(tracking)
             )
 
-    async def _run_tracking_rebase_worker(self, session_id: str) -> None:
+    async def _run_tracking_rebase_worker(self, tracking: _TrackedCommit) -> None:
+        session_id = tracking.session_id
         try:
-            while session_id == self._active_tracked_session_id:
-                request = self._tracking_rebase_pending.pop(session_id, None)
+            while tracking is self._tracking:
+                request, tracking.pending_rebase = tracking.pending_rebase, None
                 if request is None:
                     return
                 trace(
@@ -661,7 +616,7 @@ class TsfSpeechTipBridge:
                         request.revision,
                         request.physical_text,
                     ),
-                    client_handle=self._active_tracked_client_handle,
+                    client_handle=tracking.client_handle,
                 )
                 if ack is None:
                     _LOGGER.debug(
@@ -674,30 +629,19 @@ class TsfSpeechTipBridge:
         except Exception:  # noqa: BLE001 - tracking recovery is best-effort
             _LOGGER.exception("TSF 跟踪重定位任务失败 session=%s", session_id[:8])
         finally:
-            current_task = asyncio.current_task()
-            if self._tracking_rebase_tasks.get(session_id) is current_task:
-                self._tracking_rebase_tasks.pop(session_id, None)
-            if (
-                session_id == self._active_tracked_session_id
-                and session_id in self._tracking_rebase_pending
-            ):
-                loop = asyncio.get_running_loop()
-                self._tracking_rebase_tasks[session_id] = loop.create_task(
-                    self._run_tracking_rebase_worker(session_id)
-                )
-
-    def _cancel_tracking_rebases(self) -> None:
-        self._tracking_rebase_pending.clear()
-        tasks = tuple(self._tracking_rebase_tasks.values())
-        self._tracking_rebase_tasks.clear()
-        for task in tasks:
-            task.cancel()
+            if tracking.rebase_task is asyncio.current_task():
+                tracking.rebase_task = None
+                if tracking is self._tracking and tracking.pending_rebase is not None:
+                    tracking.rebase_task = asyncio.create_task(
+                        self._run_tracking_rebase_worker(tracking)
+                    )
 
     def _stop_tracking(self, session_id: str, *, reason: str) -> None:
-        if session_id != self._active_tracked_session_id:
+        tracking = self._tracking
+        if tracking is None or session_id != tracking.session_id:
             return
-        client_handle = self._active_tracked_client_handle
-        revision = self._tracking_snapshot_revisions.get(session_id, 0) + 1
+        client_handle = tracking.client_handle
+        revision = tracking.revision + 1
         if client_handle:
             try:
                 asyncio.get_running_loop().create_task(
@@ -708,22 +652,8 @@ class TsfSpeechTipBridge:
                 )
             except RuntimeError:
                 pass
-        if self._tracking_flush_handle is not None:
-            self._tracking_flush_handle.cancel()
-            self._tracking_flush_handle = None
-        self._active_tracked_session_id = None
-        self._active_tracked_client_handle = 0
-        self._cancel_tracking_rebases()
-        self._tracking_started_at = 0.0
-        self._tracked_text.clear()
-        self._tracking_committed_text.clear()
-        self._tracking_tail_replacement_open.clear()
-        self._tracking_processors.clear()
-        self._tracking_baselines.clear()
-        self._tracking_incremental.clear()
-        self._tracking_current.clear()
-        self._tracking_snapshot_revisions.clear()
-        self._tracking_rejections.clear()
+        self._tracking = None
+        tracking.close()
         _LOGGER.debug(
             "TSF tracking stopped session=%s reason=%s", session_id[:8], reason
         )
@@ -767,12 +697,8 @@ class TsfSpeechTipBridge:
 
     def stop(self) -> None:
         self._lifecycle_epoch += 1
-        if self._active_tracked_session_id is not None:
-            self._stop_tracking(
-                self._active_tracked_session_id, reason="bridge_stopped"
-            )
-        else:
-            self._cancel_tracking_rebases()
+        if self._tracking is not None:
+            self._stop_tracking(self._tracking.session_id, reason="bridge_stopped")
         self._broker.stop()
         self._retire_disconnected_composition()
 
@@ -873,7 +799,12 @@ class TsfSpeechTipBridge:
         return session_id
 
     def get_tracked_text(self, session_id: str) -> str | None:
-        return self._tracked_text.get(session_id)
+        tracking = self._tracking
+        return (
+            tracking.text
+            if tracking is not None and tracking.session_id == session_id
+            else None
+        )
 
     @staticmethod
     def _ack_timeout() -> float:
@@ -1276,10 +1207,8 @@ class TsfSpeechTipBridge:
             # Once a new speech task starts, no later edit event may revise the
             # preceding history item. This also protects against hosts whose
             # committed TSF range has forward gravity.
-            if self._active_tracked_session_id is not None:
-                self._stop_tracking(
-                    self._active_tracked_session_id, reason="new_speech_task"
-                )
+            if self._tracking is not None:
+                self._stop_tracking(self._tracking.session_id, reason="new_speech_task")
 
             if self._state is not None and self._state.captured:
                 previous = self._state
@@ -1447,17 +1376,21 @@ class TsfSpeechTipBridge:
             self._state = None
         return False
 
-    async def commit(self, task_id: str, final_text: str | None = None) -> bool:
+    async def commit(
+        self,
+        task_id: str,
+        final_text: str | None = None,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
         async with self._lock:
             self._retire_disconnected_composition()
             state = self._state
             if state is None or state.task_id != task_id or not state.captured:
                 return False
-            if state.defer_final:
+            if state.defer_final or (cancelled is not None and cancelled()):
                 return False
             if final_text is not None:
-                if state.defer_final:
-                    return False
                 if (
                     state.processor.process_revision(final_text, state.style)
                     is RevisionDecision.DEFER_FINAL
@@ -1489,21 +1422,21 @@ class TsfSpeechTipBridge:
                 state.text = final_text
             # Escape can arrive while the host acknowledges the final REVISE.
             # Let the caller roll back the composition instead of committing it.
-            if Cosmic.is_abandoned(task_id):
+            if cancelled is not None and cancelled():
                 return False
             state.revision += 1
             session_id = str(state.session_id)
-            self._active_tracked_session_id = session_id
-            self._active_tracked_client_handle = state.client_handle
-            self._tracking_started_at = time.monotonic()
-            self._tracked_text.clear()
-            self._tracked_text[session_id] = state.text
-            self._tracking_committed_text.clear()
-            self._tracking_committed_text[session_id] = state.text
-            self._tracking_tail_replacement_open.clear()
-            self._cancel_tracking_rebases()
-            self._tracking_processors.clear()
-            self._tracking_processors[session_id] = state.processor
+            # The host can send a baseline before acknowledging COMMIT.
+            if self._tracking is not None:
+                self._tracking.close()
+            self._tracking = _TrackedCommit(
+                session_id=session_id,
+                client_handle=state.client_handle,
+                processor=state.processor,
+                started_at=time.monotonic(),
+                committed_text=state.text,
+                text=state.text,
+            )
             committed = await self._request_applied(
                 Frame(Operation.COMMIT, state.session_id, state.revision),
                 client_handle=state.client_handle,

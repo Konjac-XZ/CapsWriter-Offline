@@ -1,5 +1,6 @@
 import asyncio
 
+from src.pipeline.dictation import DictationTask
 from src.pipeline.transcription_state import (
     TranscriptionTaskMachine,
     TranscriptionTaskState,
@@ -20,7 +21,9 @@ from src.transcribe.events import (
 def test_task_machine_emits_revisions_then_exactly_one_terminal():
     async def scenario():
         queue = asyncio.Queue()
-        machine = TranscriptionTaskMachine("task", queue)
+        machine = TranscriptionTaskMachine(
+            DictationTask("task", RecordingMode.POLISH), queue
+        )
         await machine.begin()
         await machine.emit_revision(
             TranscriptionRevision("one", RevisionStability.APPEND_ONLY, 10.5)
@@ -51,7 +54,9 @@ def test_task_machine_emits_revisions_then_exactly_one_terminal():
 def test_append_only_contract_downgrades_non_prefix_revision():
     async def scenario():
         queue = asyncio.Queue()
-        machine = TranscriptionTaskMachine("task", queue)
+        machine = TranscriptionTaskMachine(
+            DictationTask("task", RecordingMode.POLISH), queue
+        )
         await machine.begin()
         await machine.emit_revision(
             TranscriptionRevision("prefix", RevisionStability.APPEND_ONLY)
@@ -70,7 +75,9 @@ def test_append_only_contract_downgrades_non_prefix_revision():
 def test_file_fallback_discards_first_text_time_from_failed_stream():
     async def scenario():
         queue = asyncio.Queue()
-        machine = TranscriptionTaskMachine("task", queue)
+        machine = TranscriptionTaskMachine(
+            DictationTask("task", RecordingMode.POLISH), queue
+        )
         await machine.begin()
         await machine.emit_revision(
             TranscriptionRevision("stream", RevisionStability.REVISABLE, 10.0)
@@ -94,7 +101,7 @@ def test_translation_mode_survives_transcription_event():
     async def scenario():
         queue = asyncio.Queue()
         machine = TranscriptionTaskMachine(
-            "task", queue, recording_mode=RecordingMode.TRANSLATE
+            DictationTask("task", RecordingMode.TRANSLATE), queue
         )
         await machine.begin()
         await machine.emit_result(

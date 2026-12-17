@@ -55,13 +55,3 @@ async def type_result(
             return False
         keyboard.write(text)
     return True
-
-
-# 直打（用于增量转录结果输出）。不改动 Config.paste，以调用方控制"键入"与"粘贴"。
-async def type_keys(text: str):
-    keyboard.write(text)
-
-
-# 明确走粘贴（用于最终合并输出）。
-async def type_paste(text: str):
-    await type_result(text)

@@ -9,6 +9,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from src.transcribe.events import RecordingMode
+from src.pipeline.dictation import DictationTask
 from src.audio import send_audio, silence
 from src.audio.recording_decode import payload_duration_seconds
 from src.gui_api import service
@@ -158,8 +160,6 @@ def test_real_acceleration_preserves_pitch_and_uses_final_payload_duration(monke
     monkeypatch.setattr(
         silence, "speech_ranges", lambda *_: [(0, 16000), (64000, 96000)]
     )
-    monkeypatch.setattr(Cosmic, "abandon_requested", False)
-    monkeypatch.setattr(Cosmic, "abandoned_task_ids", set())
     monkeypatch.setattr(send_audio, "preprocess_audio", lambda data: (data, 48000))
     logs = Mock()
     monkeypatch.setattr(send_audio, "log_event", logs)
@@ -177,13 +177,12 @@ def test_real_acceleration_preserves_pitch_and_uses_final_payload_duration(monke
     payload, result = asyncio.run(
         send_audio._prepare_file_upload(
             audio,
-            (b"original", "audio/wav", 0.0, 48000, 1),
-            trim_enabled=True,
-            task_id="speed",
+            send_audio.EncodedAudio(b"original", "audio/wav", 0.0, 48000, 1),
+            job=DictationTask("speed", RecordingMode.POLISH),
             options=send_audio.RecordingOptions(True, auto_speed=1.5),
         )
     )
-    with wave.open(io.BytesIO(payload[0]), "rb") as output:
+    with wave.open(io.BytesIO(payload.data), "rb") as output:
         rate = output.getframerate()
         decoded = np.frombuffer(output.readframes(output.getnframes()), dtype="<i2")
     assert result.trimmed_duration_seconds == 3.3
@@ -220,8 +219,6 @@ def test_real_mp3_upload_duration_includes_encoded_padding(monkeypatch, speed):
     monkeypatch.setattr(
         silence, "speech_ranges", lambda *_: [(0, 16000), (64000, 96000)]
     )
-    monkeypatch.setattr(Cosmic, "abandon_requested", False)
-    monkeypatch.setattr(Cosmic, "abandoned_task_ids", set())
     monkeypatch.setattr(send_audio, "preprocess_audio", lambda data: (data, 48000))
 
     async def encode(data, rate):
@@ -258,15 +255,14 @@ def test_real_mp3_upload_duration_includes_encoded_padding(monkeypatch, speed):
     payload, analysis = asyncio.run(
         send_audio._prepare_file_upload(
             audio,
-            (b"original", "audio/mpeg", 0.0, 16000, 1),
-            trim_enabled=True,
-            task_id="mp3-duration",
+            send_audio.EncodedAudio(b"original", "audio/mpeg", 0.0, 16000, 1),
+            job=DictationTask("mp3-duration", RecordingMode.POLISH),
             options=send_audio.RecordingOptions(True, auto_speed=speed),
         )
     )
-    assert payload[1] == "audio/mpeg"
+    assert payload.mime == "audio/mpeg"
     assert analysis.submitted_duration_seconds == payload_duration_seconds(
-        payload[0], payload[1]
+        payload.data, payload.mime
     )
     assert analysis.submitted_duration_seconds == pytest.approx(3.3 / speed, abs=0.15)
 
@@ -281,7 +277,7 @@ def test_recording_begin_snapshots_all_postprocessing_settings(monkeypatch):
         monkeypatch.setattr(recording, "_recording_id", None)
         monkeypatch.setattr(client_config.config, "auto_speed", 1.35)
         monkeypatch.setattr(client_config.config, "long_pause_ms", 1700)
-        recording.begin_recording(1.0)
+        recording.begin_recording(1.0, task_id="snapshot")
         monkeypatch.setattr(client_config.config, "auto_speed", 1.5)
         monkeypatch.setattr(client_config.config, "long_pause_ms", 2200)
         recording.end_recording("finish", 2.0)

@@ -5,6 +5,9 @@ import uuid
 
 import pytest
 
+from src.pipeline.dictation import DictationTask
+from src.transcribe.events import RecordingMode
+
 from src.infra.runtime_logging import TRACE_LEVEL
 from src.polish.workspace_symbols import (
     WORKSPACE_SYMBOL_CACHE,
@@ -25,6 +28,104 @@ from src.tsf_ipc.text_reconciler import (
     TrackingProposal,
 )
 from src.tsf_ipc.windows_pipe import BrokerReply
+
+
+@pytest.mark.parametrize("commit_ok", [True, False])
+def test_tracking_baseline_precedes_commit_ack(enable_bridge, monkeypatch, commit_ok):
+    class EarlyBaseline(FakeBroker):
+        async def request(self, frame, timeout, **kwargs):
+            if frame.operation == Operation.COMMIT:
+                self.emit_event(
+                    Frame(
+                        Operation.TRACKING_SNAPSHOT,
+                        frame.session_id,
+                        3,
+                        encode_context_snapshot("前文", "需要校验", "后文"),
+                        TrackingSnapshotKind.BASELINE,
+                    )
+                )
+            return await super().request(frame, timeout, **kwargs)
+
+    broker = EarlyBaseline(
+        responses={int(Operation.COMMIT): [Status.APPLIED if commit_ok else None]}
+    )
+    bridge = TsfSpeechTipBridge(broker)
+    edits = []
+    monkeypatch.setattr(
+        "src.polish.history.update_finalized_text",
+        lambda sid, text: edits.append((sid, text)) or True,
+    )
+
+    async def exercise():
+        assert await bridge.begin_or_revise("task", "需要校验")
+        assert await bridge.commit("task") is commit_ok
+        session = next(
+            f.session_id for f in broker.frames if f.operation == Operation.COMMIT
+        )
+        assert bridge.take_committed_session_id("task") == (
+            str(session) if commit_ok else None
+        )
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                session,
+                4,
+                encode_context_snapshot("前文", "需要校对", "后文"),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        bridge._flush_tracking_snapshot(str(session))
+        assert edits == ([(str(session), "需要校对")] if commit_ok else [])
+        assert bridge.get_tracked_text(str(session)) == (
+            "需要校对" if commit_ok else None
+        )
+        bridge.stop()
+
+    asyncio.run(exercise())
+
+
+def test_stale_flush_does_not_orphan_active_session_timer(enable_bridge, monkeypatch):
+    broker = FakeBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("first", "first text")
+        assert await bridge.commit("first")
+        old = bridge.take_committed_session_id("first")
+        assert old
+        assert await bridge.begin_or_revise("second", "second text")
+        assert await bridge.commit("second")
+        current = bridge.take_committed_session_id("second")
+        assert current
+        loop = asyncio.get_running_loop()
+        schedule = loop.call_later
+        timers = []
+
+        def observe(delay, callback, *args, **kwargs):
+            timer = schedule(delay, callback, *args, **kwargs)
+            if callback == bridge._flush_tracking_snapshot:
+                timers.append(timer)
+            return timer
+
+        monkeypatch.setattr(loop, "call_later", observe)
+        broker.emit_event(
+            Frame(
+                Operation.TRACKING_SNAPSHOT,
+                uuid.UUID(current),
+                4,
+                encode_context_snapshot("", "edited", ""),
+                TrackingSnapshotKind.CURRENT,
+            )
+        )
+        assert len(timers) == 1
+        bridge._flush_tracking_snapshot(old)
+        assert bridge.get_tracked_text(current) == "second text"
+        assert not timers[0].cancelled()
+        bridge.stop()
+        assert timers[0].cancelled()
+        assert bridge.get_tracked_text(current) is None
+
+    asyncio.run(exercise())
 
 
 class FakeBroker:
@@ -237,13 +338,13 @@ def test_disconnect_suppresses_old_final_but_new_task_can_commit(
     async def exercise():
         assert await bridge.begin_or_revise("old", "draft")
         broker.connection = 88
-        assert await pipeline._deliver_final(bridge, "old", "final") is (
-            pipeline.DeliveryOutcome.SUPPRESSED
-        )
+        assert await pipeline._deliver_final(
+            bridge, DictationTask("old", RecordingMode.POLISH), "final"
+        ) is (pipeline.DeliveryOutcome.SUPPRESSED)
         assert await bridge.begin_or_revise("new", "next")
-        assert await pipeline._deliver_final(bridge, "new", "next final") is (
-            pipeline.DeliveryOutcome.COMMITTED
-        )
+        assert await pipeline._deliver_final(
+            bridge, DictationTask("new", RecordingMode.POLISH), "next final"
+        ) is (pipeline.DeliveryOutcome.COMMITTED)
 
     asyncio.run(exercise())
     assert pasted == []
@@ -269,9 +370,9 @@ def test_uncertain_begin_and_failed_cancel_never_authorize_paste(
         assert not await bridge.begin_or_revise("old", "possibly inserted")
         if disconnect:
             broker.connection = 88
-        assert await pipeline._deliver_final(bridge, "old", "final") is (
-            pipeline.DeliveryOutcome.SUPPRESSED
-        )
+        assert await pipeline._deliver_final(
+            bridge, DictationTask("old", RecordingMode.POLISH), "final"
+        ) is (pipeline.DeliveryOutcome.SUPPRESSED)
         if disconnect:
             assert await bridge.begin_or_revise("new", "next")
         else:
@@ -325,9 +426,9 @@ def test_residual_native_composition_rejection_cannot_fallback(
 
     async def exercise():
         assert not await bridge.begin_or_revise("new", "draft")
-        assert await pipeline._deliver_final(bridge, "new", "final") is (
-            pipeline.DeliveryOutcome.SUPPRESSED
-        )
+        assert await pipeline._deliver_final(
+            bridge, DictationTask("new", RecordingMode.POLISH), "final"
+        ) is (pipeline.DeliveryOutcome.SUPPRESSED)
 
     asyncio.run(exercise())
 
@@ -369,9 +470,9 @@ def test_successful_internal_cancel_overrides_concurrent_retirement(
         if defer_final:
             assert await bridge.begin_or_revise("old", "first line")
         assert not await bridge.begin_or_revise("old", "line 1\nline 2")
-        assert await pipeline._deliver_final(bridge, "old", "final") is (
-            pipeline.DeliveryOutcome.FALLBACK_PASTED
-        )
+        assert await pipeline._deliver_final(
+            bridge, DictationTask("old", RecordingMode.POLISH), "final"
+        ) is (pipeline.DeliveryOutcome.FALLBACK_PASTED)
 
     asyncio.run(exercise())
     assert pasted == ["final"]
@@ -456,7 +557,9 @@ def test_failed_acquire_cannot_bypass_unresolved_native_recovery(
         broker.connected = connected
         broker.recovering = True
         assert not await bridge.begin_or_revise("new", "new draft")
-        result = await pipeline._deliver_final(bridge, "new", "new final")
+        result = await pipeline._deliver_final(
+            bridge, DictationTask("new", RecordingMode.POLISH), "new final"
+        )
         expected = (
             pipeline.DeliveryOutcome.FALLBACK_PASTED
             if status == Status.NO_CONTEXT
@@ -485,9 +588,9 @@ def test_failed_previous_cancel_also_suppresses_new_task_final(
         assert await bridge.begin_or_revise("old", "old draft")
         broker.fail_requests = True
         assert not await bridge.begin_or_revise("new", "new draft")
-        assert await pipeline._deliver_final(bridge, "new", "new final") is (
-            pipeline.DeliveryOutcome.SUPPRESSED
-        )
+        assert await pipeline._deliver_final(
+            bridge, DictationTask("new", RecordingMode.POLISH), "new final"
+        ) is (pipeline.DeliveryOutcome.SUPPRESSED)
 
     asyncio.run(exercise())
 
@@ -655,7 +758,7 @@ def test_live_range_event_is_diagnostic_only(enable_bridge, monkeypatch):
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -677,7 +780,7 @@ def test_stable_snapshot_reconciles_and_updates_history(enable_bridge, monkeypat
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -720,7 +823,7 @@ def test_consecutive_stable_snapshots_advance_incremental_range(
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -771,7 +874,7 @@ def test_low_confidence_native_drift_does_not_update_history(
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
     committed = (
@@ -866,7 +969,7 @@ def test_one_reconciliation_rejection_can_recover(enable_bridge, monkeypatch):
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
     original_propose = IncrementalTextTracker.propose
@@ -930,7 +1033,7 @@ def test_two_reconciliation_rejections_stop_tracking(enable_bridge, monkeypatch)
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
     monkeypatch.setattr(IncrementalTextTracker, "propose", lambda _self, _current: None)
@@ -979,7 +1082,7 @@ def test_whole_rewrite_with_one_strong_anchor_updates_history(
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -1046,7 +1149,7 @@ def test_new_task_rejects_late_event_from_previous_session(enable_bridge, monkey
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -1071,7 +1174,7 @@ def test_empty_snapshot_stops_tracking_without_marking_history_deleted(
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -1173,7 +1276,7 @@ def test_unanchored_unrelated_replacement_stops_previous_session(
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -1215,7 +1318,7 @@ def test_unanchored_local_edit_still_updates_history(enable_bridge, monkeypatch)
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -1260,7 +1363,7 @@ def test_obsidian_tail_replacement_requests_one_physical_rebase(
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -1324,7 +1427,7 @@ def test_rebase_confirmation_advances_selection_and_terminal_replacement_updates
     bridge = TsfSpeechTipBridge(broker)
     updates = []
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 
@@ -1365,7 +1468,10 @@ def test_rebase_confirmation_advances_selection_and_terminal_replacement_updates
             )
         )
         await asyncio.sleep(0.45)
-        tracker = bridge._tracking_incremental[session_id]
+        tracking = bridge._tracking
+        assert tracking is not None and tracking.session_id == session_id
+        tracker = tracking.tracker
+        assert tracker is not None
         assert tracker.snapshot.selection_end - tracker.snapshot.selection_start == len(
             replacement_body
         )
@@ -1400,7 +1506,7 @@ def test_tracking_lifetime_expiry_rejects_late_snapshot(enable_bridge, monkeypat
     now = [10.0]
     monkeypatch.setattr("src.tsf_ipc.bridge.time.monotonic", lambda: now[0])
     monkeypatch.setattr(
-        "src.polish.llm_polish.update_finalized_text",
+        "src.polish.history.update_finalized_text",
         lambda session_id, text: updates.append((session_id, text)) or True,
     )
 

@@ -5,7 +5,9 @@ from typing import Any, cast
 import pytest
 
 from src.infra.cosmic import Cosmic
+from src.pipeline import final_text
 from src.pipeline import recv_result as pipeline
+from src.pipeline.dictation import LastResult
 from src.provider.domain import (
     CancellationReason,
     FailureCategory,
@@ -60,7 +62,7 @@ class FakeBridge:
     def owns_task(self, task_id):
         return self.owned == task_id
 
-    async def commit(self, task_id, text):
+    async def commit(self, task_id, text, *, cancelled=None):
         self.commits.append((task_id, text))
         if self.commit_result:
             self.owned = None
@@ -72,6 +74,15 @@ class FakeBridge:
             self.owned = None
         return self.cancel_result
 
+    def can_fallback_to_foreground(self, task_id):
+        return True
+
+    def release_input_target(self, task_id):
+        pass
+
+    def get_tracked_text(self, session_id):
+        return None
+
     def take_failed_termination_rollback(self, _task_id):
         return False
 
@@ -81,17 +92,14 @@ class FakeBridge:
 
 def _run_one(monkeypatch, event, bridge, *, metrics=None):
     Cosmic.queue_out = cast(Any, OneEventThenStopQueue(event))
-    Cosmic.active_task_id = None
-    Cosmic.active_polish_task = None
-    Cosmic.last_request_final_text = ""
-    Cosmic.last_request_metrics = metrics or {
-        "transcription_speed_ratio": None,
-        "transcription_ttft_ms": None,
-        "polish_elapsed_ms": None,
-        "polish_ttft_ms": None,
-    }
-    Cosmic.abandon_requested = False
-    Cosmic.abandoned_task_ids.clear()
+    job = Cosmic.dictation.claim(
+        getattr(event, "recording_mode", RecordingMode.POLISH), task_id=event.task_id
+    )
+    assert job is not None
+    job.start_recognition()
+    Cosmic.dictation.finish_sender(job)
+    if metrics:
+        Cosmic.dictation.latest = LastResult(metrics=metrics)
     monkeypatch.setattr(pipeline, "get_tsf_speech_tip_bridge", lambda: bridge)
     with __import__("pytest").raises(asyncio.CancelledError):
         asyncio.run(pipeline.recv_result())
@@ -101,7 +109,7 @@ def test_revision_only_updates_tsf_composition(monkeypatch):
     bridge = FakeBridge(begin=False)
     typed = []
     monkeypatch.setattr(pipeline, "type_result", lambda text: typed.append(text))
-    monkeypatch.setattr(pipeline, "apply_regex_replacements", pytest.fail)
+    monkeypatch.setattr(final_text, "apply_regex_replacements", pytest.fail)
     _run_one(
         monkeypatch,
         TranscriptionRevisionEvent(
@@ -146,7 +154,7 @@ def test_failure_cancels_composition_and_has_no_delivery_side_effects(monkeypatc
     )
     assert bridge.cancels == ["task"]
     assert typed == [] and history == []
-    assert Cosmic.last_request_metrics == previous_metrics
+    assert Cosmic.dictation.latest.metrics == previous_metrics
 
 
 def test_empty_cancels_composition_without_paste(monkeypatch):
@@ -201,7 +209,7 @@ def test_target_change_holds_final_without_paste(monkeypatch, change_during_copy
         raising=False,
     )
     monkeypatch.setattr(bridge, "release_input_target", released.append, raising=False)
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _: False)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _: False)
     monkeypatch.setattr(pipeline.Config, "paste", True)
     monkeypatch.setattr(pipeline.clipman, "init", lambda: None)
     monkeypatch.setattr(pipeline.clipman, "get", lambda: "old")
@@ -220,10 +228,10 @@ def test_target_change_holds_final_without_paste(monkeypatch, change_during_copy
         bridge,
     )
     assert released == ["task"]
-    assert not sent and copied[-1] == Cosmic.last_request_final_text == "result"
+    assert not sent and copied[-1] == Cosmic.dictation.latest.text == "result"
 
 
-def test_auxiliary_failures_do_not_stop_next_delivery(monkeypatch):
+def test_auxiliary_failures_do_not_stop_next_delivery(monkeypatch, tmp_path):
     from src.keyboard import play_music
 
     bridge = FakeBridge()
@@ -233,10 +241,9 @@ def test_auxiliary_failures_do_not_stop_next_delivery(monkeypatch):
         calls.append(args)
         raise OSError("storage unavailable")
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _: False)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _: False)
     monkeypatch.setattr(pipeline.Config, "save_audio", True)
     monkeypatch.setattr(pipeline.Config, "save_markdown", True)
-    monkeypatch.setattr(Cosmic, "audio_files", {"first": "first", "second": "second"})
     for name in (
         "rename_audio",
         "write_md",
@@ -251,25 +258,30 @@ def test_auxiliary_failures_do_not_stop_next_delivery(monkeypatch):
     async def run():
         queue = asyncio.Queue()
         Cosmic.queue_out = queue
-        for task_id in ("first", "second"):
-            queue.put_nowait(
-                TranscriptionRevisionEvent(
-                    task_id=task_id,
-                    revision=TranscriptionRevision(
-                        "draft", RevisionStability.REVISABLE
-                    ),
-                )
-            )
-            queue.put_nowait(
-                TranscriptionFinalEvent(
-                    task_id=task_id,
-                    timing=TranscriptionTiming(now - 1, now, now),
-                    text=task_id,
-                )
-            )
         consumer = asyncio.create_task(pipeline.recv_result())
         try:
-            await asyncio.wait_for(queue.join(), timeout=2)
+            for task_id in ("first", "second"):
+                job = Cosmic.dictation.claim(RecordingMode.POLISH, task_id=task_id)
+                assert job
+                job.saved_audio_path = tmp_path / f"{task_id}.wav"
+                job.start_recognition()
+                Cosmic.dictation.finish_sender(job)
+                queue.put_nowait(
+                    TranscriptionRevisionEvent(
+                        task_id=task_id,
+                        revision=TranscriptionRevision(
+                            "draft", RevisionStability.REVISABLE
+                        ),
+                    )
+                )
+                queue.put_nowait(
+                    TranscriptionFinalEvent(
+                        task_id=task_id,
+                        timing=TranscriptionTiming(now - 1, now, now),
+                        text=task_id,
+                    )
+                )
+                await asyncio.wait_for(queue.join(), timeout=2)
         finally:
             consumer.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -283,9 +295,8 @@ def test_auxiliary_failures_do_not_stop_next_delivery(monkeypatch):
 def test_rename_audio_removes_control_characters(monkeypatch, tmp_path):
     source = tmp_path / "audio.wav"
     source.write_bytes(b"audio")
-    monkeypatch.setattr(Cosmic, "audio_files", {"task": source})
     monkeypatch.setattr(pipeline.Config, "audio_name_len", 30)
-    renamed = pipeline.rename_audio("task", "a\nb\tc\r\nd\x00e", time.time())
+    renamed = pipeline.rename_audio(source, "a\nb\tc\r\nd\x00e", time.time())
     assert renamed is not None and renamed.name.endswith("a b c d e.wav")
     assert renamed.read_bytes() == b"audio"
 
@@ -296,7 +307,7 @@ def test_final_commit_gates_history_stats_and_completion_sound(monkeypatch):
     bridge.owned = "task"
     recorded: list[Any] = []
     stats: list[dict[str, Any]] = []
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: False)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: False)
     monkeypatch.setattr(
         pipeline,
         "record_input_characters",
@@ -346,7 +357,7 @@ def test_translation_follows_polish_and_records_only_polished_fallback(
         records.append((level, event, message, fields))
         return event
 
-    monkeypatch.setattr(pipeline, "log_event", capture_log)
+    monkeypatch.setattr(final_text, "log_event", capture_log)
     monkeypatch.setattr(
         pipeline, "record_finalized_text", lambda *args, **kwargs: history.append(args)
     )
@@ -354,10 +365,10 @@ def test_translation_follows_polish_and_records_only_polished_fallback(
         pipeline, "record_input_characters", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(
-        pipeline, "apply_regex_replacements", lambda text, *, stage: text
+        final_text, "apply_regex_replacements", lambda text, *, stage: text
     )
-    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(final_text.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: True)
     monkeypatch.setattr(
         pipeline,
         "_emit_status_overlay",
@@ -397,8 +408,8 @@ def test_translation_follows_polish_and_records_only_polished_fallback(
             raise RuntimeError("provider failed")
         return " English！ "
 
-    monkeypatch.setattr(pipeline, "polish_text", polish)
-    monkeypatch.setattr(pipeline, "translate_text", translate)
+    monkeypatch.setattr(final_text, "polish_text", polish)
+    monkeypatch.setattr(final_text, "translate_text", translate)
     _run_one(
         monkeypatch,
         TranscriptionFinalEvent(
@@ -426,8 +437,8 @@ def test_translation_follows_polish_and_records_only_polished_fallback(
     assert bridge.revisions[0][2] is CompositionStyle.TRANSCRIPTION
     assert ("task", "润色标题", CompositionStyle.POLISHING) in bridge.revisions
     assert ("task", "English！", CompositionStyle.POLISHING) in bridge.revisions
-    assert Cosmic.last_request_metrics["polish_elapsed_ms"] is not None
-    assert Cosmic.last_request_metrics["translation_elapsed_ms"] is not None
+    assert Cosmic.dictation.latest.metrics["polish_elapsed_ms"] is not None
+    assert Cosmic.dictation.latest.metrics["translation_elapsed_ms"] is not None
     assert overlay_events == [
         ("show", "polishing"),
         ("show", "translating"),
@@ -444,25 +455,25 @@ def test_translation_uses_cleaned_asr_without_successful_polishing(
     source = []
     records = []
     monkeypatch.setattr(
-        pipeline,
+        final_text,
         "log_event",
         lambda _logger, level, event, message, **_fields: records.append(
             (level, event, message)
         ),
     )
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: polish_failed)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: polish_failed)
 
     async def polish(_text, **_kwargs):
         raise RuntimeError("polishing provider failed")
 
-    monkeypatch.setattr(pipeline, "polish_text", polish)
+    monkeypatch.setattr(final_text, "polish_text", polish)
 
     def replace_asr(text, *, stage):
         assert (text, stage) == ("raw source", "asr")
         return "cleaned source"
 
-    monkeypatch.setattr(pipeline, "apply_regex_replacements", replace_asr)
-    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(final_text, "apply_regex_replacements", replace_asr)
+    monkeypatch.setattr(final_text.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(pipeline.Config, "save_audio", False)
     monkeypatch.setattr(pipeline.Config, "save_markdown", False)
     monkeypatch.setattr(
@@ -475,7 +486,7 @@ def test_translation_uses_cleaned_asr_without_successful_polishing(
         await on_text("translated")
         return "translated"
 
-    monkeypatch.setattr(pipeline, "translate_text", translate)
+    monkeypatch.setattr(final_text, "translate_text", translate)
     _run_one(
         monkeypatch,
         TranscriptionFinalEvent(
@@ -526,7 +537,7 @@ def test_unchanged_polish_and_truncated_fallback_have_distinct_status(
     monkeypatch.setattr(llm_polish, "prefetch_polish_request_context", prepare)
     monkeypatch.setattr(litellm_provider, "acompletion", complete)
     monkeypatch.setattr(
-        pipeline,
+        final_text,
         "log_event",
         lambda _l, _level, event, _m, **kw: records.update({event: kw}),
     )
@@ -553,7 +564,7 @@ def test_unchanged_polish_and_truncated_fallback_have_distinct_status(
 
 
 def test_final_output_constraint_removes_only_sentence_end_punctuation():
-    apply = pipeline._apply_final_output_constraints
+    apply = final_text._apply_final_output_constraints
 
     assert apply("标题？！  ", strip_trailing_sentence_punctuation=True) == "标题"
     assert apply("标题……", strip_trailing_sentence_punctuation=True) == "标题"
@@ -584,12 +595,12 @@ def test_context_rule_guards_success_and_provider_fallback(
             raise RuntimeError("provider unavailable")
         return "润色标题？！"
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
-    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(final_text, "polish_text", fake_polish)
     monkeypatch.setattr(
-        pipeline, "apply_regex_replacements", lambda text, *, stage: text
+        final_text, "apply_regex_replacements", lambda text, *, stage: text
     )
-    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(final_text.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(
         pipeline, "record_input_characters", lambda *_args, **_kwargs: None
     )
@@ -612,7 +623,7 @@ def test_context_rule_guards_success_and_provider_fallback(
 
     expected = "ASR 标题" if provider_failed else "润色标题"
     assert bridge.commits == [("task", expected)]
-    assert Cosmic.last_request_final_text == expected
+    assert Cosmic.dictation.latest.text == expected
 
 
 @pytest.mark.parametrize("empty_stage", ["asr", "polish", "constraint"])
@@ -639,14 +650,14 @@ def test_empty_final_output_is_cancelled_without_side_effects(monkeypatch, empty
         kwargs["on_request_context"](context)
         return "？！"
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
-    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(final_text, "polish_text", fake_polish)
     monkeypatch.setattr(
-        pipeline,
+        final_text,
         "apply_regex_replacements",
         lambda text, *, stage: "" if empty_stage == "asr" else text,
     )
-    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(final_text.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(
         pipeline,
         "record_input_characters",
@@ -677,7 +688,7 @@ def test_empty_final_output_is_cancelled_without_side_effects(monkeypatch, empty
     assert bridge.commits == []
     assert bridge.cancels == ["task-empty"]
     assert recorded == [] and played == []
-    assert Cosmic.last_request_final_text == ""
+    assert Cosmic.dictation.latest.text == ""
 
 
 def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
@@ -706,9 +717,9 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
         records.append((level, event, message, fields))
         return event
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
-    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
-    monkeypatch.setattr(pipeline, "log_event", capture_log)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(final_text, "polish_text", fake_polish)
+    monkeypatch.setattr(final_text, "log_event", capture_log)
     monkeypatch.setattr(
         pipeline, "record_input_characters", lambda *_args, **_kwargs: 3
     )
@@ -750,10 +761,10 @@ def test_final_emits_user_visible_asr_polish_and_timing_timeline(monkeypatch):
     )
     assert timing["asr_elapsed_ms"] == 300.0
     assert timing["total_elapsed_ms"] >= timing["asr_elapsed_ms"]
-    assert Cosmic.last_request_metrics["transcription_speed_ratio"] == 6.0
-    assert Cosmic.last_request_metrics["transcription_ttft_ms"] == 100.0
-    polish_elapsed_ms = Cosmic.last_request_metrics["polish_elapsed_ms"]
-    polish_ttft_ms = Cosmic.last_request_metrics["polish_ttft_ms"]
+    assert Cosmic.dictation.latest.metrics["transcription_speed_ratio"] == 6.0
+    assert Cosmic.dictation.latest.metrics["transcription_ttft_ms"] == 100.0
+    polish_elapsed_ms = Cosmic.dictation.latest.metrics["polish_elapsed_ms"]
+    polish_ttft_ms = Cosmic.dictation.latest.metrics["polish_ttft_ms"]
     assert polish_elapsed_ms is not None
     assert polish_ttft_ms is not None
     assert polish_ttft_ms <= polish_elapsed_ms
@@ -773,8 +784,8 @@ def test_polish_without_streamed_text_has_no_ttft(monkeypatch):
         kwargs["on_request_ready"]()
         return "润色完成"
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
-    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(final_text, "polish_text", fake_polish)
     monkeypatch.setattr(
         pipeline, "record_input_characters", lambda *_args, **_kwargs: None
     )
@@ -795,8 +806,8 @@ def test_polish_without_streamed_text_has_no_ttft(monkeypatch):
         bridge,
     )
 
-    assert Cosmic.last_request_metrics["polish_elapsed_ms"] is not None
-    assert Cosmic.last_request_metrics["polish_ttft_ms"] is None
+    assert Cosmic.dictation.latest.metrics["polish_elapsed_ms"] is not None
+    assert Cosmic.dictation.latest.metrics["polish_ttft_ms"] is None
 
 
 def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
@@ -812,7 +823,7 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
             self.order.append(("revision", text, style))
             return await super().begin_or_revise(task_id, text, style)
 
-        async def commit(self, task_id, text):
+        async def commit(self, task_id, text, *, cancelled=None):
             self.order.append(("commit", text))
             return await super().commit(task_id, text)
 
@@ -838,8 +849,8 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
         await on_text("润色完成")
         return "润色完成（后处理）"
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
-    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(final_text, "polish_text", fake_polish)
     monkeypatch.setattr(
         pipeline,
         "_emit_status_overlay",
@@ -856,8 +867,8 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
         assert (text, stage) == ("最终 ASR 原文", "asr")
         return "替换后的 ASR 原文"
 
-    monkeypatch.setattr(pipeline, "apply_regex_replacements", replace_asr)
-    monkeypatch.setattr(pipeline.pangu, "spacing_text", lambda text: text)
+    monkeypatch.setattr(final_text, "apply_regex_replacements", replace_asr)
+    monkeypatch.setattr(final_text.pangu, "spacing_text", lambda text: text)
     monkeypatch.setattr(pipeline.Config, "save_audio", False)
     monkeypatch.setattr(pipeline.Config, "save_markdown", False)
     monkeypatch.setattr("src.keyboard.play_music.play_completion_sound", lambda: None)
@@ -892,7 +903,7 @@ def test_polish_streams_cumulative_revisions_before_final_commit(monkeypatch):
         ("show", "polishing"),
         ("hide", None),
     ]
-    assert Cosmic.active_polish_task is None
+    assert Cosmic.dictation.current is None
 
 
 def test_abandon_during_polish_cancels_revision_stream_and_composition(monkeypatch):
@@ -902,12 +913,13 @@ def test_abandon_during_polish_cancels_revision_stream_and_composition(monkeypat
     async def fake_polish(_text, *, on_text=None, **_kwargs):
         assert on_text is not None
         await on_text("部分润色")
-        Cosmic.abandon_requested = True
-        Cosmic.abandoned_task_ids.add("task-polish-cancel")
+        job = Cosmic.dictation.current
+        assert job is not None and job.task_id == "task-polish-cancel"
+        job.request_cancel()
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
-    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(final_text, "polish_text", fake_polish)
 
     _run_one(
         monkeypatch,
@@ -921,9 +933,7 @@ def test_abandon_during_polish_cancels_revision_stream_and_composition(monkeypat
 
     assert bridge.cancels == ["task-polish-cancel"]
     assert bridge.commits == []
-    assert Cosmic.active_polish_task is None
-    assert Cosmic.abandon_requested is False
-    assert "task-polish-cancel" not in Cosmic.abandoned_task_ids
+    assert Cosmic.dictation.current is None
 
 
 def test_abandon_during_translation_cancels_composition(monkeypatch):
@@ -935,13 +945,14 @@ def test_abandon_during_translation_cancels_composition(monkeypatch):
 
     async def fake_translate(_text, *, on_text):
         await on_text("partial translation")
-        Cosmic.abandon_requested = True
-        Cosmic.abandoned_task_ids.add("task-translation-cancel")
+        job = Cosmic.dictation.current
+        assert job is not None and job.task_id == "task-translation-cancel"
+        job.request_cancel()
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: True)
-    monkeypatch.setattr(pipeline, "polish_text", fake_polish)
-    monkeypatch.setattr(pipeline, "translate_text", fake_translate)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: True)
+    monkeypatch.setattr(final_text, "polish_text", fake_polish)
+    monkeypatch.setattr(final_text, "translate_text", fake_translate)
 
     _run_one(
         monkeypatch,
@@ -956,9 +967,7 @@ def test_abandon_during_translation_cancels_composition(monkeypatch):
 
     assert bridge.cancels == ["task-translation-cancel"]
     assert bridge.commits == []
-    assert Cosmic.active_polish_task is None
-    assert Cosmic.abandon_requested is False
-    assert "task-translation-cancel" not in Cosmic.abandoned_task_ids
+    assert Cosmic.dictation.current is None
 
 
 def test_unconfirmed_rollback_suppresses_final_paste_and_history(monkeypatch):
@@ -975,7 +984,7 @@ def test_unconfirmed_rollback_suppresses_final_paste_and_history(monkeypatch):
         typed.append(text)
 
     monkeypatch.setattr(pipeline, "type_result", fake_type)
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _text: False)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _text: False)
     monkeypatch.setattr(
         pipeline, "record_finalized_text", lambda *args, **kwargs: recorded.append(args)
     )
@@ -990,7 +999,7 @@ def test_unconfirmed_rollback_suppresses_final_paste_and_history(monkeypatch):
     )
     assert typed == [] and recorded == []
     assert copied == ["final text"]
-    assert Cosmic.last_request_final_text == "final text"
+    assert Cosmic.dictation.latest.text == "final text"
 
 
 @pytest.mark.parametrize("translate", [False, True])
@@ -1029,9 +1038,9 @@ def test_failed_delivery_copies_completed_result_without_insertion(
             raise RuntimeError("clipboard unavailable")
         copied.append(text)
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda _: True)
-    monkeypatch.setattr(pipeline, "polish_text", polish)
-    monkeypatch.setattr(pipeline, "translate_text", translation)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda _: True)
+    monkeypatch.setattr(final_text, "polish_text", polish)
+    monkeypatch.setattr(final_text, "translate_text", translation)
     monkeypatch.setattr(pipeline, "type_result", paste)
     monkeypatch.setattr(pipeline.clipman, "init", lambda: initialized.append(True))
     monkeypatch.setattr(pipeline.clipman, "set", copy)
@@ -1067,7 +1076,7 @@ def test_failed_delivery_copies_completed_result_without_insertion(
         bridge,
     )
     expected = "completed translation" if translate else "completed polish"
-    assert Cosmic.last_request_final_text == expected
+    assert Cosmic.dictation.latest.text == expected
     assert initialized == [True]
     assert copied == ([] if clipboard_failure else [expected])
     assert side_effects == []

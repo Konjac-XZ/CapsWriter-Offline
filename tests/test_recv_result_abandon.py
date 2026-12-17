@@ -4,6 +4,7 @@ import time
 import pytest
 
 from src.infra.cosmic import Cosmic
+from src.pipeline import final_text
 from src.pipeline import recv_result as pipeline
 from src.provider.domain import TranscriptionTiming
 from src.transcribe.events import RecordingMode, TranscriptionFinalEvent
@@ -14,15 +15,13 @@ from tests.test_tsf_pipeline_integration import FakeBridge, _run_one
 
 
 def _abandon():
-    Cosmic.abandon_requested = True
-    Cosmic.abandoned_task_ids.add("task")
+    job = Cosmic.dictation.current
+    assert job is not None and job.task_id == "task"
+    job.request_cancel()
 
 
 @pytest.fixture(autouse=True)
 def isolate_delivery(monkeypatch):
-    monkeypatch.setattr(Cosmic, "abandoned_task_ids", set())
-    monkeypatch.setattr(Cosmic, "abandon_requested", False)
-    monkeypatch.setattr(Cosmic, "active_task_id", "task")
     monkeypatch.setattr(pipeline, "type_result", pytest.fail)
     monkeypatch.setattr(pipeline.clipman, "init", pytest.fail)
     monkeypatch.setattr(pipeline, "record_input_characters", pytest.fail)
@@ -35,9 +34,9 @@ def test_escape_during_initial_preview_prevents_new_request(monkeypatch, polish)
             _abandon()
             return await super().begin_or_revise(task_id, text, style)
 
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda text: polish)
-    monkeypatch.setattr(pipeline, "polish_text", pytest.fail)
-    monkeypatch.setattr(pipeline, "translate_text", pytest.fail)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda text: polish)
+    monkeypatch.setattr(final_text, "polish_text", pytest.fail)
+    monkeypatch.setattr(final_text, "translate_text", pytest.fail)
     now = time.time()
     bridge = AbandonOnPreview()
     _run_one(
@@ -52,10 +51,8 @@ def test_escape_during_initial_preview_prevents_new_request(monkeypatch, polish)
     )
     assert bridge.cancels == ["task"]
     assert not bridge.commits
-    assert not Cosmic.last_request_final_text
-    assert not Cosmic.abandon_requested
-    assert not Cosmic.abandoned_task_ids
-    assert Cosmic.active_task_id is None
+    assert not Cosmic.dictation.latest.text
+    assert Cosmic.dictation.current is None
 
 
 @pytest.mark.parametrize("rollback", [True, False])
@@ -67,7 +64,7 @@ def test_escape_during_rollback_never_pastes_or_copies(monkeypatch, rollback):
 
     bridge = AbandonOnRollback(commit=False, cancel=rollback)
     bridge.owned = "task"
-    monkeypatch.setattr(pipeline, "should_polish_text", lambda text: False)
+    monkeypatch.setattr(final_text, "should_polish_text", lambda text: False)
     now = time.time()
     _run_one(
         monkeypatch,
@@ -77,25 +74,26 @@ def test_escape_during_rollback_never_pastes_or_copies(monkeypatch, rollback):
         bridge,
     )
     assert bridge.cancels == ["task"]
-    assert not Cosmic.last_request_final_text
-    assert not Cosmic.abandoned_task_ids
+    assert not Cosmic.dictation.latest.text
+    assert Cosmic.dictation.current is None
 
 
 def test_escape_during_final_revise_rolls_back_before_commit(monkeypatch):
     class AbandonOnRevise(FakeBroker):
         async def request(self, frame, timeout, **kwargs):
             if frame.operation == Operation.REVISE and frame.text == "final":
-                _abandon()
+                job.request_cancel()
             return await super().request(frame, timeout, **kwargs)
 
     monkeypatch.setattr("src.tsf_ipc.bridge.platform.system", lambda: "Windows")
     monkeypatch.setattr(pipeline.Config, "tsf_speech_tip_enabled", True)
+    job = pipeline.DictationTask("task", RecordingMode.POLISH)
     broker = AbandonOnRevise()
     bridge = TsfSpeechTipBridge(broker)
 
     async def exercise():
         assert await bridge.begin_or_revise("task", "draft")
-        result = await pipeline._deliver_final(bridge, "task", "final")
+        result = await pipeline._deliver_final(bridge, job, "final")
         assert result == pipeline.DeliveryOutcome.CANCELLED
 
     asyncio.run(exercise())

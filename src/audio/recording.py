@@ -1,7 +1,6 @@
 """Serialize recording boundaries and accepted callback blocks onto one queue."""
 
 import threading
-import uuid
 from collections.abc import Callable
 
 from src.infra.cosmic import Cosmic
@@ -19,24 +18,26 @@ def recording_id() -> str | None:
 
 
 def begin_recording(
-    time_start: float, *, on_input_ready: Callable[[str, float], None] | None = None
+    time_start: float,
+    *,
+    task_id: str,
+    on_input_ready: Callable[[str, float], None] | None = None,
 ) -> None:
     global _recording_id, _input_ready
     with capture_lock:
         if Cosmic.loop is None:
             return
-        _recording_id = uuid.uuid4().hex
-        _input_ready = on_input_ready
-        Cosmic.recording_owner = _recording_id
         Cosmic.loop.call_soon_threadsafe(
             Cosmic.queue_in.put_nowait,
             {
                 "type": "begin",
                 "time": time_start,
-                "recording_id": _recording_id,
+                "recording_id": task_id,
                 **postprocessing_snapshot(),
             },
         )
+        _recording_id = task_id
+        _input_ready = on_input_ready
         Cosmic.first_audio_seen = False
         Cosmic.on = time_start
 

@@ -11,7 +11,6 @@ from src.polish.llm_polish import (
     _estimate_context_tokens,
     _format_textbox_context,
     _insert_textbox_position_markers,
-    remove_textbox_duplicate_prefix,
     _truncate_textbox_context,
 )
 from src.polish.textbox_context import TextBoxContext
@@ -198,37 +197,6 @@ async def _mock_acompletion(**kwargs):
 
 
 class TextboxContextFormattingTest(unittest.TestCase):
-    def test_remove_textbox_duplicate_prefix_strips_repeated_context_prefix(
-        self,
-    ) -> None:
-        captured = TextBoxContext(
-            text="这比我们一开始讨论的那锅稀汤",
-            source="uia_text",
-            caret_offset=4,
-            selection_start=4,
-            selection_end=4,
-        )
-
-        result = remove_textbox_duplicate_prefix(
-            "这比我们一开始讨论的那锅稀汤好太多了。",
-            captured,
-        )
-
-        self.assertEqual(result, "一开始讨论的那锅稀汤好太多了。")
-
-    def test_remove_textbox_duplicate_prefix_leaves_non_overlapping_text(self) -> None:
-        captured = TextBoxContext(
-            text="这比我们",
-            source="uia_text",
-            caret_offset=4,
-            selection_start=4,
-            selection_end=4,
-        )
-
-        result = remove_textbox_duplicate_prefix("完全不同的回答", captured)
-
-        self.assertEqual(result, "完全不同的回答")
-
     def test_inserts_caret_marker_at_offset(self) -> None:
         text, marker_offset = _insert_textbox_position_markers(
             "abcdef",
@@ -432,7 +400,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
             {"thinking": {"type": "disabled"}},
         )
 
-    def test_polish_text_keeps_duplicate_prefix_while_removal_is_disabled(self) -> None:
+    def test_polish_text_preserves_uia_prefix_at_line_end(self) -> None:
         import asyncio
 
         from src.polish.llm_polish import polish_text

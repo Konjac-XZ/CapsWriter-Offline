@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from src.gui_api import configuration, lexicon
-from src.polish import context_settings, llm_polish, vision_context
+from src.polish import config_cache, context_settings, llm_polish, vision_context
 
 
 def test_disabled_vision_context_loop_remains_supervisable(monkeypatch):
@@ -178,11 +178,11 @@ def test_native_gui_updates_polish_model_without_reformatting_config(
         "model: openai/mimo-v2.5-pro\nprompt: keep me\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(llm_polish, "_get_polish_config_path", lambda: config_path)
-    monkeypatch.setattr(llm_polish, "_polish_config_cache", {})
-    monkeypatch.setattr(llm_polish, "_polish_config_mtime", None)
-    monkeypatch.setattr(llm_polish, "_polish_config_has_last_known_good", False)
-    monkeypatch.setattr(llm_polish, "_polish_config_degraded", False)
+    monkeypatch.setattr(config_cache, "get_polish_config_path", lambda: config_path)
+    monkeypatch.setattr(config_cache, "_polish_config_cache", {})
+    monkeypatch.setattr(config_cache, "_polish_config_mtime", None)
+    monkeypatch.setattr(config_cache, "_polish_config_has_last_known_good", False)
+    monkeypatch.setattr(config_cache, "_polish_config_degraded", False)
 
     result = configuration.update_llm_model("openai/mimo-v2.5")
 

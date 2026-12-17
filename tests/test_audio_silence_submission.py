@@ -2,11 +2,13 @@ import asyncio
 import io
 import threading
 import time
+from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
 
+from src.pipeline.dictation import DictationTask
 from src.audio import retry_cache, send_audio
 from src.audio.silence import DetectionStatus, PreparedAudio
 from src.infra.config import config as Config
@@ -18,9 +20,27 @@ from src.provider.domain import (
     TranscriptionResult,
     TranscriptionTiming,
 )
-from src.transcribe.events import RecordingMode, TranscriptionEmptyEvent
+from src.transcribe.events import (
+    RecordingMode,
+    TranscriptionCancelledEvent,
+    TranscriptionEmptyEvent,
+    TranscriptionFailureEvent,
+    TranscriptionFinalEvent,
+)
 
 ORIGINAL_SUBMIT = send_audio._submit_payload
+
+
+async def run_recording(mode=RecordingMode.POLISH):
+    job = Cosmic.dictation.claim(mode)
+    assert job
+    await send_audio.send_audio(job=job)
+
+
+async def retry_latest():
+    from src.audio.retry_request import start_retry
+
+    await start_retry("test-retry")
 
 
 def model(live=False):
@@ -63,20 +83,18 @@ def setup_recording(monkeypatch, tmp_path):
     now = time.time()
     bound = model()
     monkeypatch.setattr(Cosmic, "queue_out", asyncio.Queue(), raising=False)
-    for name, value in (
-        ("abandon_requested", False),
-        ("abandoned_task_ids", set()),
-        ("active_context_prefetch_task", None),
-        ("active_polish_warmup_task", None),
-        ("active_asr_warmup_task", None),
-        ("active_send_task", None),
-        ("active_task_id", None),
-        ("transcribe_busy", False),
-        ("audio_files", {}),
-    ):
-        monkeypatch.setattr(Cosmic, name, value)
     monkeypatch.setattr(send_audio, "get_tsf_speech_tip_bridge", lambda: Mock())
-    gather = AsyncMock(return_value=(audio, 6.0, now - 6, now, now, None, None, bound))
+    gather = AsyncMock(
+        return_value=send_audio.CapturedRecording(
+            audio=audio,
+            duration=6.0,
+            started_at=now - 6,
+            stopped_at=now,
+            finish_received_at=now,
+            model=bound,
+            options=send_audio.RecordingOptions(Config.trim_long_pauses),
+        )
+    )
     monkeypatch.setattr(send_audio, "_gather_audio_once", gather)
     monkeypatch.setattr(
         send_audio, "preprocess_audio", lambda samples: (samples, 48000)
@@ -93,7 +111,13 @@ def setup_recording(monkeypatch, tmp_path):
 
     encoder = AsyncMock(side_effect=encode)
     archive = Mock()
-    submit = AsyncMock(return_value=True)
+
+    async def complete(**kwargs):
+        return await kwargs["machine"].emit_result(
+            TranscriptionResult.success("ok", TranscriptionTiming(1, 2, 3))
+        )
+
+    submit = AsyncMock(side_effect=complete)
     detector = Mock(return_value=analysis(audio))
     monkeypatch.setattr(send_audio, "make_audio_payload", encoder)
     monkeypatch.setattr(send_audio, "payload_duration_seconds", lambda *_: 1.0)
@@ -101,6 +125,91 @@ def setup_recording(monkeypatch, tmp_path):
     monkeypatch.setattr(send_audio, "_submit_payload", submit)
     monkeypatch.setattr(send_audio, "prepare_audio", detector)
     return audio, bound, gather, encoder, archive, submit, detector
+
+
+@pytest.mark.parametrize(
+    "stage", ["before", "after", "interrupted", "error", "success"]
+)
+def test_retry_owns_sender_and_timed_out_context(monkeypatch, tmp_path, stage):
+    from src.provider.provider_config import provider_manager
+
+    audio_path = tmp_path / "original.wav"
+    audio_path.write_bytes(b"test")
+    recording = retry_cache.RetryRecording(audio_path, RecordingMode.TRANSLATE)
+    monkeypatch.setattr(Cosmic, "queue_out", asyncio.Queue(), raising=False)
+    monkeypatch.setattr(send_audio, "get_tsf_speech_tip_bridge", Mock())
+    monkeypatch.setattr(provider_manager, "resolve_model", model)
+    monkeypatch.setattr(Config, "trim_long_pauses", False)
+    monkeypatch.setattr(Config, "auto_speed", 1.0)
+    monkeypatch.setattr(send_audio, "decode_recording", lambda _: np.zeros(100))
+    monkeypatch.setattr(
+        send_audio,
+        "context_capture_policy_for_model",
+        lambda _: Mock(timeout_seconds=0),
+    )
+    monkeypatch.setattr(send_audio, "build_recognition_context", Mock())
+    monkeypatch.setattr(send_audio, "enrich_recognition_context", Mock())
+    monkeypatch.setattr(send_audio, "build_recognition_options", Mock())
+    monkeypatch.setattr(send_audio, "should_polish_text", lambda _: True)
+
+    async def scenario():
+        contexts = []
+        job = Cosmic.dictation.claim(recording.mode, retry=True)
+        assert job is not None
+        if stage == "before":
+            job.request_cancel()
+
+        async def prefetch(_):
+            contexts.append(asyncio.current_task())
+            await asyncio.Event().wait()
+
+        async def asr(*args, **kwargs):
+            await asyncio.sleep(0)
+            assert job.sender is asyncio.current_task()
+            if stage == "error":
+                raise OSError("endpoint unavailable")
+            if stage in ("after", "interrupted"):
+                job.request_cancel()
+            if stage == "interrupted":
+                raise asyncio.CancelledError
+            return TranscriptionResult.success("ASR", TranscriptionTiming(1, 2, 3))
+
+        monkeypatch.setattr(send_audio, "prefetch_request_context", prefetch)
+        request = AsyncMock(side_effect=asr)
+        monkeypatch.setattr(send_audio, "transcribe_audio", request)
+        if stage == "interrupted":
+            with pytest.raises(asyncio.CancelledError):
+                await send_audio.retry_latest_audio(recording, job=job)
+        else:
+            await send_audio.retry_latest_audio(recording, job=job)
+        await asyncio.sleep(0)
+        assert request.await_count == int(stage != "before")
+        assert Cosmic.queue_out.qsize() == 1
+        event = Cosmic.queue_out.get_nowait()
+        assert event.task_id == job.task_id
+        assert job.sender is None
+        assert job.recording_path == audio_path
+        assert Cosmic.dictation.busy
+        if stage == "success":
+            assert isinstance(event, TranscriptionFinalEvent)
+            assert event.model["source"] == "retry"
+            assert event.polish_prefetch_task is contexts[0]
+            assert not contexts[0].done()
+            contexts[0].cancel()
+            await asyncio.gather(*contexts, return_exceptions=True)
+        else:
+            assert isinstance(
+                event,
+                TranscriptionFailureEvent
+                if stage == "error"
+                else TranscriptionCancelledEvent,
+            )
+            if stage != "before":
+                assert contexts[0].cancelled()
+        Cosmic.dictation.finish_result(job)
+        assert not Cosmic.dictation.busy
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("mode", list(RecordingMode))
@@ -114,17 +223,37 @@ def test_retry_uses_archived_recording_mode(monkeypatch, setup_recording, mode):
     )
     monkeypatch.setattr(send_audio, "decode_recording", lambda _: audio)
     monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
-    asyncio.run(send_audio.send_audio(mode))
+    asyncio.run(run_recording(mode))
+    original = submit.call_args.kwargs["machine"].job
+    assert Cosmic.queue_out.get_nowait().task_id == original.task_id
+    assert original.recording_path == retry_cache.get_latest_audio_path()
+    Cosmic.dictation.finish_result(original)
     submit.reset_mock()
-    asyncio.run(send_audio.retry_latest_audio())
+    asyncio.run(retry_latest())
     submit.assert_awaited_once()
     machine = submit.call_args.kwargs["machine"]
-    asyncio.run(
-        machine.emit_result(
-            TranscriptionResult.success("ok", TranscriptionTiming(1, 2, 3))
-        )
-    )
+    assert machine.job is not original
+    assert machine.job.retry
     assert Cosmic.queue_out.get_nowait().recording_mode is mode
+
+
+def test_route_diagnostics_failure_does_not_skip_recording(
+    monkeypatch, setup_recording
+):
+    _, _, gather, _, _, submit, _ = setup_recording
+    bridge = Mock()
+    bridge.reset_route_log.side_effect = OSError("route log unavailable")
+    monkeypatch.setattr(send_audio, "get_tsf_speech_tip_bridge", lambda: bridge)
+    job = Cosmic.dictation.claim(RecordingMode.TRANSLATE)
+    assert job is not None
+    asyncio.run(send_audio.send_audio(job=job))
+    gather.assert_awaited_once()
+    assert gather.await_args.args[0].job is job
+    assert submit.call_args.kwargs["machine"].job is job
+    event = Cosmic.queue_out.get_nowait()
+    assert event.task_id == job.task_id
+    assert event.recording_mode is RecordingMode.TRANSLATE
+    assert Cosmic.queue_out.empty()
 
 
 def test_failed_archive_blocks_stale_retry_and_gui_acceptance(
@@ -142,12 +271,14 @@ def test_failed_archive_blocks_stale_retry_and_gui_acceptance(
         old, RecordingMode.POLISH
     )
     archive.side_effect = OSError("disk full")
-    asyncio.run(send_audio.send_audio())
+    asyncio.run(run_recording())
     submit.assert_awaited_once()
+    Cosmic.dictation.finish_result(submit.call_args.kwargs["machine"].job)
     submit.reset_mock()
     assert old.exists()
     assert retry_cache.get_latest_recording() is None
-    asyncio.run(send_audio.retry_latest_audio())
+    with pytest.raises(RuntimeError, match="没有可重试"):
+        asyncio.run(retry_latest())
     submit.assert_not_awaited()
     with pytest.raises(RuntimeError, match="没有可重试"):
         asyncio.run(_dispatch_command("retry_latest", {}))
@@ -157,12 +288,15 @@ def test_failed_archive_blocks_stale_retry_and_gui_acceptance(
 def test_initial_no_speech_is_archived_and_skipped(
     monkeypatch, setup_recording, trim_enabled
 ):
-    audio, _, _, encoder, archive, submit, detector = setup_recording
+    audio, _, gather, encoder, archive, submit, detector = setup_recording
     monkeypatch.setattr(Config, "trim_long_pauses", trim_enabled)
+    gather.return_value = replace(
+        gather.return_value, options=send_audio.RecordingOptions(trim_enabled)
+    )
     detector.return_value = analysis(audio, DetectionStatus.NO_SPEECH)
     log = Mock()
     monkeypatch.setattr(send_audio, "log_event", log)
-    asyncio.run(send_audio.send_audio())
+    asyncio.run(run_recording())
     submit.assert_not_called()
     archive.assert_called_once()
     assert archive.call_args.args[0] == b"full"
@@ -175,22 +309,25 @@ def test_initial_no_speech_is_archived_and_skipped(
     assert any(
         call.args[2] == "transcription.no_speech_skipped" for call in log.call_args_list
     )
-    assert Cosmic.transcribe_busy is False
+    assert Cosmic.dictation.transcribing is False
 
 
 def test_shortened_upload_preserves_archive_and_recording_duration(setup_recording):
     audio, _, _, encoder, archive, submit, detector = setup_recording
     detector.return_value = analysis(audio, shortened=True)
-    asyncio.run(send_audio.send_audio())
+    asyncio.run(run_recording())
     assert [call.args[0] for call in archive.call_args_list] == [b"full", b"short"]
     assert archive.call_args_list[1].kwargs["trimmed"] is True
     assert (
         archive.call_args_list[0].kwargs["recorded_at"]
         == archive.call_args_list[1].kwargs["recorded_at"]
     )
-    assert submit.call_args.kwargs["payload_buf"].getvalue() == b"short"
-    assert submit.call_args.kwargs["duration"] == 6.0
-    assert submit.call_args.kwargs["preprocessing"]["submitted_duration_seconds"] == 1.0
+    assert submit.call_args.kwargs["upload"].audio.data == b"short"
+    assert submit.call_args.kwargs["upload"].duration == 6.0
+    assert (
+        submit.call_args.kwargs["upload"].preprocessing["submitted_duration_seconds"]
+        == 1.0
+    )
     assert encoder.await_count == 2
 
 
@@ -200,8 +337,8 @@ def test_shortened_upload_preserves_archive_and_recording_duration(setup_recordi
 def test_unchanged_or_unavailable_detection_reuses_original(setup_recording, status):
     audio, _, _, encoder, _, submit, detector = setup_recording
     detector.return_value = analysis(audio, status)
-    asyncio.run(send_audio.send_audio())
-    assert submit.call_args.kwargs["payload_buf"].getvalue() == b"full"
+    asyncio.run(run_recording())
+    assert submit.call_args.kwargs["upload"].audio.data == b"full"
     encoder.assert_awaited_once()
 
 
@@ -212,10 +349,13 @@ def test_shortened_encoding_failure_uploads_original(setup_recording):
         (io.BytesIO(b"full"), "audio/mpeg", 1.0, 16000, 1),
         RuntimeError("encoder failed"),
     ]
-    asyncio.run(send_audio.send_audio())
+    asyncio.run(run_recording())
     assert archive.call_args.args[0] == b"full"
-    assert submit.call_args.kwargs["payload_buf"].getvalue() == b"full"
-    assert submit.call_args.kwargs["preprocessing"]["submitted_duration_seconds"] == 6.0
+    assert submit.call_args.kwargs["upload"].audio.data == b"full"
+    assert (
+        submit.call_args.kwargs["upload"].preprocessing["submitted_duration_seconds"]
+        == 6.0
+    )
 
 
 def test_successful_live_session_does_not_run_detection(setup_recording):
@@ -224,10 +364,10 @@ def test_successful_live_session_does_not_run_detection(setup_recording):
     session.finish = AsyncMock(
         return_value=TranscriptionResult.success("hello", TranscriptionTiming(1, 2, 3))
     )
-    gathered = list(gather.return_value)
-    gathered[6], gathered[7] = session, model(live=True)
-    gather.return_value = tuple(gathered)
-    asyncio.run(send_audio.send_audio())
+    gather.return_value = replace(
+        gather.return_value, streaming_session=session, model=model(live=True)
+    )
+    asyncio.run(run_recording())
     detector.assert_not_called()
     submit.assert_not_called()
     encoder.assert_awaited_once()
@@ -240,18 +380,63 @@ def test_successful_live_session_does_not_run_detection(setup_recording):
     assert final.submitted_audio_duration_seconds == 6.0
 
 
+def test_live_delivery_cannot_release_owner_before_cancelled_senders_archive(
+    monkeypatch, setup_recording
+):
+    _, _, gather, *_ = setup_recording
+    live = Mock()
+    live.finish = AsyncMock(
+        return_value=TranscriptionResult.success("hello", TranscriptionTiming(1, 2, 3))
+    )
+    gather.return_value = replace(
+        gather.return_value, streaming_session=live, model=model(live=True)
+    )
+
+    async def run():
+        started, release, saved = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def archive(**kwargs):
+            started.set()
+            await release.wait()
+            saved.set()
+            return send_audio.EncodedAudio(b"full", "audio/mpeg", 1, 16000, 1)
+
+        monkeypatch.setattr(send_audio, "_prepare_and_archive_recording", archive)
+        sender = asyncio.create_task(run_recording())
+        try:
+            await started.wait()
+            event = await Cosmic.queue_out.get()
+            job = Cosmic.dictation.current
+            assert job and job.task_id == event.task_id
+            Cosmic.dictation.finish_result(job)
+            sender.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert Cosmic.dictation.current is job
+            assert Cosmic.dictation.claim(RecordingMode.POLISH, retry=True) is None
+        finally:
+            release.set()
+            await asyncio.gather(sender, return_exceptions=True)
+        await saved.wait()
+        await asyncio.sleep(0)
+        assert not Cosmic.dictation.busy
+        assert Cosmic.queue_out.empty()
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
 def test_live_failure_uses_shortened_file_fallback(setup_recording):
     audio, _, gather, _, archive, submit, detector = setup_recording
     session = Mock()
     session.finish = AsyncMock(
         return_value=TranscriptionResult.empty(TranscriptionTiming(1, 2, 3))
     )
-    gathered = list(gather.return_value)
-    gathered[6], gathered[7] = session, model(live=True)
-    gather.return_value = tuple(gathered)
+    gather.return_value = replace(
+        gather.return_value, streaming_session=session, model=model(live=True)
+    )
     detector.return_value = analysis(audio, shortened=True)
-    asyncio.run(send_audio.send_audio())
-    assert submit.call_args.kwargs["payload_buf"].getvalue() == b"short"
+    asyncio.run(run_recording())
+    assert submit.call_args.kwargs["upload"].audio.data == b"short"
     assert [call.args[0] for call in archive.call_args_list] == [b"full", b"short"]
 
 
@@ -259,13 +444,17 @@ def test_abandon_during_detector_never_submits(monkeypatch, setup_recording):
     audio, _, _, _, archive, submit, detector = setup_recording
 
     def detect(*_args, **_kwargs):
-        Cosmic.abandon_requested = True
+        job = Cosmic.dictation.current
+        assert job is not None
+        job.request_cancel()
         return analysis(audio, shortened=True)
 
     detector.side_effect = detect
-    asyncio.run(send_audio.send_audio())
+    asyncio.run(run_recording())
     submit.assert_not_called()
     archive.assert_called_once()
+    assert isinstance(Cosmic.queue_out.get_nowait(), TranscriptionCancelledEvent)
+    assert Cosmic.queue_out.empty()
 
 
 def test_detector_worker_does_not_block_event_loop(monkeypatch, setup_recording):
@@ -280,7 +469,7 @@ def test_detector_worker_does_not_block_event_loop(monkeypatch, setup_recording)
     detector.side_effect = slow
 
     async def scenario():
-        task = asyncio.create_task(send_audio.send_audio())
+        task = asyncio.create_task(run_recording())
         try:
             assert await asyncio.to_thread(entered.wait, 2)
             assert not task.done()
@@ -310,17 +499,19 @@ def test_explicit_retry_always_submits_original_when_not_shortened(
     path.write_bytes(b"retry original")
     monkeypatch.setattr(Config, "trim_long_pauses", True)
     monkeypatch.setattr(
-        send_audio,
+        retry_cache,
         "get_latest_recording",
         lambda: retry_cache.RetryRecording(path, RecordingMode.POLISH),
     )
     monkeypatch.setattr(send_audio, "decode_recording", lambda _: audio)
     monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
     detector.return_value = analysis(audio, status)
-    asyncio.run(send_audio.retry_latest_audio())
+    asyncio.run(retry_latest())
     submit.assert_awaited_once()
-    assert submit.call_args.kwargs["payload_buf"].getvalue() == b"retry original"
-    assert submit.call_args.kwargs["source"] == "retry"
+    assert submit.call_args.kwargs["upload"].audio.data == b"retry original"
+    assert submit.call_args.kwargs["machine"].job.retry
+    assert submit.call_args.kwargs["upload"].audio.sample_rate is None
+    assert submit.call_args.kwargs["upload"].audio.channels is None
     encoder.assert_not_called()
     archive.assert_not_called()
     assert path.read_bytes() == b"retry original"
@@ -337,7 +528,7 @@ def test_retry_decode_failure_or_disabled_trimming_still_submits(
     path.write_bytes(b"retry original")
     monkeypatch.setattr(Config, "trim_long_pauses", trim_enabled)
     monkeypatch.setattr(
-        send_audio,
+        retry_cache,
         "get_latest_recording",
         lambda: retry_cache.RetryRecording(path, RecordingMode.POLISH),
     )
@@ -345,8 +536,8 @@ def test_retry_decode_failure_or_disabled_trimming_still_submits(
         send_audio, "decode_recording", Mock(side_effect=RuntimeError("no ffmpeg"))
     )
     monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
-    asyncio.run(send_audio.retry_latest_audio())
-    assert submit.call_args.kwargs["payload_buf"].getvalue() == b"retry original"
+    asyncio.run(retry_latest())
+    assert submit.call_args.kwargs["upload"].audio.data == b"retry original"
     detector.assert_not_called()
     encoder.assert_not_called()
 
@@ -361,16 +552,16 @@ def test_retry_without_trimming_measures_original_duration(
     path.write_bytes(b"retry original")
     monkeypatch.setattr(Config, "trim_long_pauses", False)
     monkeypatch.setattr(
-        send_audio,
+        retry_cache,
         "get_latest_recording",
         lambda: retry_cache.RetryRecording(path, RecordingMode.POLISH),
     )
     monkeypatch.setattr(send_audio, "decode_recording", lambda _: audio)
     monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
-    asyncio.run(send_audio.retry_latest_audio())
-    assert submit.call_args.kwargs["duration"] == 6.0
-    assert submit.call_args.kwargs["preprocessing"] is None
-    assert submit.call_args.kwargs["payload_buf"].getvalue() == b"retry original"
+    asyncio.run(retry_latest())
+    assert submit.call_args.kwargs["upload"].duration == 6.0
+    assert submit.call_args.kwargs["upload"].preprocessing is None
+    assert submit.call_args.kwargs["upload"].audio.data == b"retry original"
     detector.assert_not_called()
     encoder.assert_not_called()
 
@@ -385,15 +576,15 @@ def test_explicit_retry_saves_shortened_sibling_and_preserves_full(
     path.write_bytes(b"retry original")
     monkeypatch.setattr(Config, "trim_long_pauses", True)
     monkeypatch.setattr(
-        send_audio,
+        retry_cache,
         "get_latest_recording",
         lambda: retry_cache.RetryRecording(path, RecordingMode.POLISH),
     )
     monkeypatch.setattr(send_audio, "decode_recording", lambda _: audio)
     monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
     detector.return_value = analysis(audio, shortened=True)
-    asyncio.run(send_audio.retry_latest_audio())
-    assert submit.call_args.kwargs["payload_buf"].getvalue() == b"short"
+    asyncio.run(retry_latest())
+    assert submit.call_args.kwargs["upload"].audio.data == b"short"
     assert path.read_bytes() == b"retry original"
     assert (tmp_path / "original.trimmed.mp3").read_bytes() == b"short"
 
@@ -407,7 +598,9 @@ def test_recording_begin_snapshots_setting_before_queue_is_consumed(monkeypatch)
         monkeypatch.setattr(Cosmic, "on", False)
         monkeypatch.setattr(recording, "_recording_id", None)
         monkeypatch.setattr(Config, "trim_long_pauses", True)
-        recording.begin_recording(1.0)
+        recording.begin_recording(1.0, task_id="snapshot")
+        recording_id = recording.recording_id()
+        assert recording_id
         monkeypatch.setattr(Config, "trim_long_pauses", False)
         recording.end_recording("finish", 2.0)
         await asyncio.sleep(0)
@@ -416,9 +609,11 @@ def test_recording_begin_snapshots_setting_before_queue_is_consumed(monkeypatch)
             "_open_recording_session",
             AsyncMock(return_value=(model(), None)),
         )
-        options = send_audio.RecordingOptions(False)
-        await send_audio._gather_audio_once("snapshot", Mock(), options)
-        assert options.trim_long_pauses is True
+        machine = send_audio.TranscriptionTaskMachine(
+            DictationTask(recording_id, RecordingMode.POLISH), asyncio.Queue()
+        )
+        capture = await send_audio._gather_audio_once(machine)
+        assert capture.options.trim_long_pauses is True
 
     asyncio.run(scenario())
 
@@ -440,28 +635,28 @@ def test_submission_preserves_provider_metadata_and_full_duration(
     monkeypatch.setattr(send_audio, "build_recognition_options", Mock())
     monkeypatch.setattr(send_audio, "should_polish_text", lambda _: False)
     machine = Mock()
+    machine.job = DictationTask("test", RecordingMode.POLISH)
     machine.emit_result = AsyncMock(return_value=True)
     assert asyncio.run(
         ORIGINAL_SUBMIT(
-            payload_buf=io.BytesIO(b"short"),
-            payload_mime="audio/mpeg",
-            task_id="test",
-            time_start=1.0,
-            record_stop=2.0,
-            t_finish_entry=2.0,
-            encode_ms=1.0,
-            payload_sr=16000,
-            payload_ch=1,
-            duration=6.0,
-            source="mic",
-            cache_retry_audio=False,
+            upload=send_audio.FileUpload(
+                audio=send_audio.EncodedAudio(b"short", "audio/mpeg", 1.0, 16000, 1),
+                started_at=1.0,
+                stopped_at=2.0,
+                finish_received_at=2.0,
+                duration=6.0,
+                preprocessing={"submitted_duration_seconds": 1.0},
+            ),
             resolved_model=bound,
-            preprocessing={"submitted_duration_seconds": 1.0},
             machine=machine,
         )
     )
     request.assert_awaited_once()
+    assert request.await_args is not None
+    assert request.await_args.args[0].getvalue() == b"short"
+    assert request.await_args.args[1:5] == ("audio/mpeg", "test", 1.0, 2.0)
     emitted = machine.emit_result.call_args.args[0]
+    assert emitted.model["source"] == "mic"
     assert emitted.transport["http2"] is True
     assert emitted.transport["audio_preprocessing"] == {
         "submitted_duration_seconds": 1.0

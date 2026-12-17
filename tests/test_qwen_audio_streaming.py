@@ -10,6 +10,7 @@ import numpy as np
 import dashscope
 import pytest
 
+from src.transcribe.events import RecordingMode
 from src.infra.cosmic import Cosmic
 from src.provider.domain import (
     FailureCode,
@@ -523,29 +524,31 @@ def test_sdk_stop_timeout_returns_empty_result_for_http_fallback(monkeypatch):
 def test_empty_streaming_result_continues_to_http_upload(monkeypatch, tmp_path):
     monkeypatch.setattr("src.audio.retry_cache.RECORDINGS_DIR", tmp_path)
     from src.audio import send_audio as send_audio_module
-    from src.provider.domain import InputMode, ModelRef
+    from src.provider.domain import InputMode, ModelRef, ResolvedModel
+    from unittest.mock import Mock
 
-    class EmptyStreamingSession:
-        async def finish(self):
-            now = time.time()
-            return TranscriptionResult.empty(
-                TranscriptionTiming(now, now, now),
-                transport={"streaming": True},
-            )
-
-    async def fake_gather(_task_id, _machine, _options=None):
+    async def fake_gather(_machine):
         now = time.time()
-        return (
-            np.zeros((4800, 1), dtype=np.float32),
-            0.1,
-            now - 0.1,
-            now,
-            now,
-            None,
-            EmptyStreamingSession(),
-            SimpleNamespace(
+        session = Mock(spec=send_audio_module.StreamingTranscriptionSession)
+        session.finish.return_value = TranscriptionResult.empty(
+            TranscriptionTiming(now, now, now),
+            transport={"streaming": True},
+        )
+        return send_audio_module.CapturedRecording(
+            audio=np.zeros((4800, 1), dtype=np.float32),
+            duration=0.1,
+            started_at=now - 0.1,
+            stopped_at=now,
+            finish_received_at=now,
+            streaming_session=session,
+            options=send_audio_module.RecordingOptions(False),
+            model=ResolvedModel(
                 ref=ModelRef("qwen", "flash"),
-                input_modes={InputMode.FILE_UPLOAD},
+                provider_name="qwen",
+                adapter_type="qwen-audio",
+                model_name="flash",
+                incremental_output=False,
+                input_modes=frozenset({InputMode.LIVE_AUDIO, InputMode.FILE_UPLOAD}),
                 upstream_model="qwen-flash",
                 input_mode=InputMode.LIVE_AUDIO,
                 settings={},
@@ -560,7 +563,9 @@ def test_empty_streaming_result_continues_to_http_upload(monkeypatch, tmp_path):
 
     async def fake_submit(**kwargs):
         uploaded.append(kwargs)
-        return True
+        return await kwargs["machine"].emit_result(
+            TranscriptionResult.success("ok", TranscriptionTiming(1, 2, 3))
+        )
 
     monkeypatch.setattr(send_audio_module, "_gather_audio_once", fake_gather)
     monkeypatch.setattr(
@@ -592,11 +597,11 @@ def test_empty_streaming_result_continues_to_http_upload(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(send_audio_module, "prefetch_request_context", fake_prefetch)
     Cosmic.queue_out = asyncio.Queue()
-    Cosmic.abandon_requested = False
-    Cosmic.abandoned_task_ids = set()
 
-    asyncio.run(send_audio_module.send_audio())
+    job = Cosmic.dictation.claim(RecordingMode.POLISH)
+    assert job
+    asyncio.run(send_audio_module.send_audio(job=job))
 
     assert errors == []
     assert len(uploaded) == 1
-    assert uploaded[0]["payload_mime"] == "audio/wav"
+    assert uploaded[0]["upload"].audio.mime == "audio/wav"

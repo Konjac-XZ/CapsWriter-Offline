@@ -6,6 +6,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import pytest
+
 
 _PYTEST_LOG_DIRECTORY = Path(tempfile.mkdtemp(prefix="capswriter-pytest-logs-"))
 
@@ -14,6 +16,14 @@ _PYTEST_LOG_DIRECTORY = Path(tempfile.mkdtemp(prefix="capswriter-pytest-logs-"))
 # pytest process before those imports so fake provider errors and synthetic TSF
 # traffic never enter the user's real Local AppData log.
 os.environ["CAPSWRITER_LOG_DIR"] = str(_PYTEST_LOG_DIRECTORY)
+
+
+@pytest.fixture(autouse=True)
+def isolated_dictation(monkeypatch):
+    from src.infra.cosmic import Cosmic
+    from src.pipeline.dictation import DictationSession
+
+    monkeypatch.setattr(Cosmic, "dictation", DictationSession())
 
 
 def pytest_sessionfinish() -> None:

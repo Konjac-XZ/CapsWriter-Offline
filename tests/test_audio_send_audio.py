@@ -1,9 +1,12 @@
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
 
+from src.transcribe.events import RecordingMode
+from src.pipeline.dictation import DictationTask
 from src.audio import send_audio
 from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic
@@ -13,6 +16,12 @@ from src.infra.cosmic import Cosmic
 def isolated_session(monkeypatch):
     monkeypatch.setattr(
         send_audio, "_open_recording_session", AsyncMock(return_value=(None, None))
+    )
+
+
+def machine(task_id="task"):
+    return send_audio.TranscriptionTaskMachine(
+        DictationTask(task_id, RecordingMode.POLISH), asyncio.Queue()
     )
 
 
@@ -32,8 +41,8 @@ def test_gather_audio_returns_contiguous_buffer_without_final_copy(monkeypatch) 
     monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
     monkeypatch.setattr(Config, "save_audio", False)
 
-    result = asyncio.run(send_audio._gather_audio_once("task", Mock()))
-    audio = result[0]
+    result = asyncio.run(send_audio._gather_audio_once(machine()))
+    audio = result.audio
 
     np.testing.assert_array_equal(audio[:800], first)
     np.testing.assert_array_equal(audio[800:], second)
@@ -59,7 +68,6 @@ def test_initial_buffer_flush_preserves_current_block(
         )
     queue.put_nowait({"type": "finish", "time": 0.5})
     monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
-    monkeypatch.setattr(Cosmic, "audio_files", {})
     monkeypatch.setattr(Config, "threshold", 0.3)
     monkeypatch.setattr(Config, "save_audio", save_audio)
     saved_file = Mock()
@@ -70,10 +78,14 @@ def test_initial_buffer_flush_preserves_current_block(
     monkeypatch.setattr(send_audio, "write_file", write_file)
     monkeypatch.setattr(send_audio, "finish_file", finish_file)
 
-    result = asyncio.run(send_audio._gather_audio_once("task", Mock()))
+    owner = machine()
+    result = asyncio.run(send_audio._gather_audio_once(owner))
 
-    np.testing.assert_array_equal(result[0], expected)
-    assert result[1] == pytest.approx(len(expected) / 48000)
+    assert owner.job.saved_audio_path == (Path("recording.wav") if save_audio else None)
+    assert result.started_at == 0.0
+    assert result.stopped_at == 0.5
+    np.testing.assert_array_equal(result.audio, expected)
+    assert result.duration == pytest.approx(len(expected) / 48000)
     if save_audio:
         saved_audio = np.concatenate(
             [call.args[1] for call in write_file.call_args_list]
@@ -107,14 +119,14 @@ def test_finish_resolves_threshold_without_a_flushing_callback(
     monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
     monkeypatch.setattr(Config, "threshold", 0.3)
     monkeypatch.setattr(Config, "save_audio", False)
-    result = asyncio.run(send_audio._gather_audio_once("task", Mock()))
+    result = asyncio.run(send_audio._gather_audio_once(machine()))
     if accepted:
-        np.testing.assert_array_equal(result[0], expected)
-        assert result[1] == pytest.approx(2400 / 48000)
-        assert result[5] is None
+        np.testing.assert_array_equal(result.audio, expected)
+        assert result.duration == pytest.approx(2400 / 48000)
+        assert not result.cancelled
     else:
-        assert result[0].size == 0
-        assert result[5] == "cancel"
+        assert result.audio.size == 0
+        assert result.cancelled
 
 
 def test_stale_audio_is_rejected_before_begin_and_during_next_recording(monkeypatch):
@@ -124,6 +136,8 @@ def test_stale_audio_is_rejected_before_begin_and_during_next_recording(monkeypa
     queue.put_nowait(
         {"type": "data", "time": 0.5, "recording_id": "old", "data": stale}
     )
+    queue.put_nowait({"type": "begin", "time": 0.6, "recording_id": "old"})
+    queue.put_nowait({"type": "cancel", "time": 0.7, "recording_id": "old"})
     queue.put_nowait({"type": "begin", "time": 1.0, "recording_id": "new"})
     queue.put_nowait(
         {"type": "data", "time": 1.4, "recording_id": "old", "data": stale}
@@ -135,8 +149,8 @@ def test_stale_audio_is_rejected_before_begin_and_during_next_recording(monkeypa
     queue.put_nowait({"type": "finish", "time": 1.5, "recording_id": "new"})
     monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
     monkeypatch.setattr(Config, "save_audio", False)
-    result = asyncio.run(send_audio._gather_audio_once("task", Mock()))
-    np.testing.assert_array_equal(result[0], expected)
+    result = asyncio.run(send_audio._gather_audio_once(machine("new")))
+    np.testing.assert_array_equal(result.audio, expected)
 
 
 @pytest.mark.parametrize("terminal", ["cancel", "exception"])
@@ -151,7 +165,6 @@ def test_optional_writer_is_finalized_and_removed_on_abort(
     )
     queue.put_nowait({"type": "cancel", "time": 0.5})
     monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
-    monkeypatch.setattr(Cosmic, "audio_files", {})
     monkeypatch.setattr(Config, "save_audio", True)
     saved_file = Mock()
     monkeypatch.setattr(
@@ -164,12 +177,13 @@ def test_optional_writer_is_finalized_and_removed_on_abort(
     )
     finish = Mock()
     monkeypatch.setattr(send_audio, "finish_file", finish)
+    owner = machine()
     if terminal == "exception":
         with pytest.raises(OSError, match="write failed"):
-            asyncio.run(send_audio._gather_audio_once("task", Mock()))
+            asyncio.run(send_audio._gather_audio_once(owner))
     else:
-        result = asyncio.run(send_audio._gather_audio_once("task", Mock()))
-        assert result[5] == "cancel"
+        result = asyncio.run(send_audio._gather_audio_once(owner))
+        assert result.cancelled
     finish.assert_called_once_with(saved_file)
-    assert "task" not in Cosmic.audio_files
+    assert owner.job.saved_audio_path is None
     assert not path.exists()

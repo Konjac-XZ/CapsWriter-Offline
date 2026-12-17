@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from src.polish import llm_polish
+from src.polish import config_cache, llm_polish
 from src.polish.providers.base import PolishCompletionResult
 
 
@@ -58,7 +58,7 @@ def test_translation_request_uses_only_prompt_and_source(monkeypatch, polish_ena
 def test_translation_prompt_persists_separately(monkeypatch, tmp_path):
     config_path = tmp_path / "polish.yaml"
     config_path.write_text("prompt: Polish\nmodel: openai/example\n", encoding="utf-8")
-    monkeypatch.setattr(llm_polish, "_get_polish_config_path", lambda: config_path)
+    monkeypatch.setattr(config_cache, "get_polish_config_path", lambda: config_path)
     monkeypatch.setattr(llm_polish, "reload_polish_config", lambda: True)
     monkeypatch.setattr(
         llm_polish,

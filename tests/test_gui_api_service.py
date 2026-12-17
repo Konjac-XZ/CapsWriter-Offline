@@ -7,6 +7,7 @@ from typing import Any, cast
 import pytest
 
 from src.gui_api import service
+from src.pipeline.dictation import LastResult
 from src.provider.domain import InputMode, ModelRef
 
 
@@ -52,10 +53,8 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     monkeypatch.setattr(service, "provider_manager", _ProviderManager())
     monkeypatch.setattr(service, "get_today_input_usage", lambda: (1234, 120.0, 85.0))
     monkeypatch.setattr(service, "get_latest_audio_levels", lambda: (-30.2, -4.2))
-    monkeypatch.setattr(
-        service.Cosmic,
-        "last_request_metrics",
-        {
+    service.Cosmic.dictation.latest = LastResult(
+        metrics={
             "transcription_speed_ratio": 2.5,
             "transcription_ttft_ms": 410.0,
             "polish_elapsed_ms": 820.0,
@@ -186,7 +185,7 @@ def test_toggle_recording_ignores_unconfigured_native_shortcut(monkeypatch):
 def test_last_request_result_prefers_live_text_and_falls_back_to_history(
     monkeypatch,
 ):
-    monkeypatch.setattr(service.Cosmic, "last_request_final_text", "投递失败的结果")
+    service.Cosmic.dictation.latest = LastResult("投递失败的结果")
     monkeypatch.setattr(
         service,
         "load_finalized_history",
@@ -195,7 +194,7 @@ def test_last_request_result_prefers_live_text_and_falls_back_to_history(
 
     assert service.get_last_request_result() == "投递失败的结果"
 
-    monkeypatch.setattr(service.Cosmic, "last_request_final_text", "")
+    service.Cosmic.dictation.latest = LastResult()
     monkeypatch.setattr(
         service,
         "load_finalized_history",

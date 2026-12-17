@@ -3,9 +3,10 @@ import os
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
+from src.transcribe.events import RecordingMode
+from src.pipeline.dictation import DictationTask
 from src.audio import rename_audio, retry_cache, send_audio
 from src.gui_api import service
-from src.infra.cosmic import Cosmic
 
 
 def test_archive_keeps_both_versions_and_playback_prefers_trimmed(
@@ -77,25 +78,24 @@ def test_optional_full_and_trimmed_files_are_renamed_together(monkeypatch, tmp_p
     trimmed = retry_cache.write_optional_trimmed_recording(
         original, b"short", "audio/mpeg"
     )
-    monkeypatch.setattr(Cosmic, "audio_files", {"test": original})
-    playback = rename_audio.rename_audio("test", "recognized text", 1.0)
+    playback = rename_audio.rename_audio(original, "recognized text", 1.0)
     assert playback is not None and playback.stem.endswith(".trimmed")
     assert playback.read_bytes() == b"short"
     full = playback.with_name(playback.stem.removesuffix(".trimmed") + ".wav")
     assert full.read_bytes() == b"full"
     assert not original.exists() and not trimmed.exists()
-    assert "test" not in Cosmic.audio_files
 
 
 def test_optional_saved_recording_gets_shortened_copy(monkeypatch, tmp_path):
     original = tmp_path / "saved.wav"
     original.write_bytes(b"full")
-    monkeypatch.setattr(Cosmic, "audio_files", {"test": original})
+    job = DictationTask("test", RecordingMode.POLISH)
+    job.saved_audio_path = original
     store = Mock()
     monkeypatch.setattr(send_audio, "write_recording_archive", store)
     asyncio.run(
         send_audio._persist_trimmed_recording(
-            (b"short", "audio/mpeg", 1.0, 16000, 1), "test", 1.0
+            send_audio.EncodedAudio(b"short", "audio/mpeg", 1.0, 16000, 1), job, 1.0
         )
     )
     store.assert_called_once_with(

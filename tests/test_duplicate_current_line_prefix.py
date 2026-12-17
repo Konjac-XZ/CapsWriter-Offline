@@ -51,6 +51,12 @@ def _run(text: str, captured: TextBoxContext | None) -> str:
         ("\t标题：", 4, "标题：内容", "内容"),
         ("  标题： ", 6, "标题：内容", "内容"),
         ("  1. ", 5, "  1. 内容", "内容"),
+        (
+            "这比我们",
+            4,
+            "这比我们一开始讨论的那锅稀汤好太多了。",
+            "一开始讨论的那锅稀汤好太多了。",
+        ),
     ],
 )
 def test_exact_current_line_prefix_is_removed(existing, caret, incoming, expected):
@@ -73,6 +79,8 @@ def test_exact_current_line_prefix_is_removed(existing, caret, incoming, expecte
         ("  标题", 4, "标题"),  # Equal after trimming, not a strict prefix.
         ("  标题", 4, "标题 \n"),  # No meaningful result would remain.
         ("1. ", 3, "内容"),
+        ("这比我们", 4, "完全不同的回答"),
+        ("这比我们一开始讨论的那锅稀汤", 4, "这比我们一开始讨论的那锅稀汤好太多了。"),
         pytest.param("x" * 4096, 4096, "x" * 4096 + "内容", id="truncated-ascii"),
         pytest.param("😀" * 2048, 2048, "😀" * 2048 + "内容", id="truncated-utf16"),
     ],
@@ -101,6 +109,18 @@ def test_uncertain_or_nonmatching_line_is_preserved(existing, caret, incoming):
 )
 def test_missing_position_selection_and_uia_do_not_trigger_filter(captured):
     assert _run("1. 内容", captured) == "1. 内容"
+
+
+def test_uia_midline_overlap_preserves_complete_model_output():
+    captured = TextBoxContext(
+        "这比我们一开始讨论的那锅稀汤",
+        "uia_text",
+        caret_offset=4,
+        selection_start=4,
+        selection_end=4,
+    )
+    text = "这比我们一开始讨论的那锅稀汤好太多了。"
+    assert _run(text, captured) == text
 
 
 def test_filter_logs_one_info_event_only_when_text_changes(caplog):

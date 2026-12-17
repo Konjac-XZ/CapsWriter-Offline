@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from src.infra import finalized_history, state_db
-from src.polish import llm_polish
+from src.polish import history
 
 
 @pytest.fixture(autouse=True)
@@ -75,66 +75,66 @@ def test_polish_history_survives_restart_and_clear_is_persistent(
     state_path = tmp_path / "State" / "finalized_history.json"
     monkeypatch.setattr(finalized_history, "history_file_path", lambda: state_path)
     monkeypatch.setattr(
-        llm_polish, "load_finalized_history", finalized_history.load_finalized_history
+        history, "load_finalized_history", finalized_history.load_finalized_history
     )
     monkeypatch.setattr(
-        llm_polish, "save_finalized_history", finalized_history.save_finalized_history
+        history, "save_finalized_history", finalized_history.save_finalized_history
     )
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {"history": {"enabled": True, "max_size": 2}},
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
-    monkeypatch.setattr(llm_polish, "_finalized_history", [])
-    monkeypatch.setattr(llm_polish, "_history_loaded", False)
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_finalized_history", [])
+    monkeypatch.setattr(history, "_history_loaded", False)
 
-    llm_polish.record_finalized_text("第一条")
-    llm_polish.record_finalized_text("第二条")
-    llm_polish.record_finalized_text("第三条")
+    history.record_finalized_text("第一条")
+    history.record_finalized_text("第二条")
+    history.record_finalized_text("第三条")
 
     # Reset the process-local cache to simulate a fresh application process.
-    llm_polish._finalized_history = []
-    llm_polish._history_loaded = False
-    assert llm_polish.get_finalized_history() == ["第二条", "第三条"]
+    history._finalized_history = []
+    history._history_loaded = False
+    assert history.get_finalized_history() == ["第二条", "第三条"]
 
-    assert llm_polish.clear_finalized_history() == 2
-    llm_polish._finalized_history = []
-    llm_polish._history_loaded = False
-    assert llm_polish.get_finalized_history() == []
+    assert history.clear_finalized_history() == 2
+    history._finalized_history = []
+    history._history_loaded = False
+    assert history.get_finalized_history() == []
 
 
 def test_history_clear_failure_preserves_process_memory(monkeypatch) -> None:
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {"history": {"enabled": True, "max_size": 5}},
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
     item = finalized_history.FinalizedHistoryItem("保留", "保留", asr_text="保留")
-    monkeypatch.setattr(llm_polish, "_finalized_history", [item])
-    monkeypatch.setattr(llm_polish, "_history_loaded", True)
-    monkeypatch.setattr(llm_polish, "save_finalized_history", lambda _items: False)
+    monkeypatch.setattr(history, "_finalized_history", [item])
+    monkeypatch.setattr(history, "_history_loaded", True)
+    monkeypatch.setattr(history, "save_finalized_history", lambda _items: False)
 
-    assert llm_polish.clear_finalized_history() is None
-    assert llm_polish.get_finalized_history() == ["保留"]
+    assert history.clear_finalized_history() is None
+    assert history.get_finalized_history() == ["保留"]
 
 
 def test_history_update_failure_restores_process_memory(monkeypatch) -> None:
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {"history": {"enabled": True, "max_size": 5}},
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
     item = finalized_history.FinalizedHistoryItem(
         "原文", "原文", asr_text="原文", session_id="session-1"
     )
-    monkeypatch.setattr(llm_polish, "_finalized_history", [item])
-    monkeypatch.setattr(llm_polish, "_history_loaded", True)
-    monkeypatch.setattr(llm_polish, "save_finalized_history", lambda _items: False)
+    monkeypatch.setattr(history, "_finalized_history", [item])
+    monkeypatch.setattr(history, "_history_loaded", True)
+    monkeypatch.setattr(history, "save_finalized_history", lambda _items: False)
 
-    assert llm_polish.update_finalized_text("session-1", "修改") is False
+    assert history.update_finalized_text("session-1", "修改") is False
     assert item.current_text == "原文"
     assert item.tracking_status == "unchanged"
 
@@ -143,21 +143,21 @@ def test_tsf_edit_updates_history_and_exposes_before_after(monkeypatch, tmp_path
     state_path = tmp_path / "State" / "finalized_history.json"
     monkeypatch.setattr(finalized_history, "history_file_path", lambda: state_path)
     monkeypatch.setattr(
-        llm_polish, "load_finalized_history", finalized_history.load_finalized_history
+        history, "load_finalized_history", finalized_history.load_finalized_history
     )
     monkeypatch.setattr(
-        llm_polish, "save_finalized_history", finalized_history.save_finalized_history
+        history, "save_finalized_history", finalized_history.save_finalized_history
     )
     monkeypatch.setattr(
-        llm_polish, "_cfg", lambda: {"history": {"enabled": True, "max_size": 5}}
+        history, "_cfg", lambda: {"history": {"enabled": True, "max_size": 5}}
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
-    monkeypatch.setattr(llm_polish, "_finalized_history", [])
-    monkeypatch.setattr(llm_polish, "_history_loaded", False)
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_finalized_history", [])
+    monkeypatch.setattr(history, "_history_loaded", False)
 
-    llm_polish.record_finalized_text("我们使用 TypeScript 实现", "session-1")
-    assert llm_polish.update_finalized_text("session-1", "我们使用 TSF 实现")
-    assert llm_polish.get_finalized_history() == [
+    history.record_finalized_text("我们使用 TypeScript 实现", "session-1")
+    assert history.update_finalized_text("session-1", "我们使用 TSF 实现")
+    assert history.get_finalized_history() == [
         "语音上屏：我们使用 TypeScript 实现\n用户改为：我们使用 TSF 实现"
     ]
 
@@ -188,29 +188,29 @@ def test_punctuation_only_edit_is_not_captured(
     monkeypatch, original: str, current: str
 ):
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {
             "history": {"enabled": True, "max_size": 5},
             "personalization": {"enabled": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
-    monkeypatch.setattr(llm_polish, "_finalized_history", [])
-    monkeypatch.setattr(llm_polish, "_history_loaded", True)
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_finalized_history", [])
+    monkeypatch.setattr(history, "_history_loaded", True)
     corrections = []
     monkeypatch.setattr(
         "src.personalization.record_correction",
         lambda **kwargs: corrections.append(kwargs),
     )
 
-    llm_polish.record_finalized_text(original, "session-1")
-    assert llm_polish.update_finalized_text("session-1", current)
+    history.record_finalized_text(original, "session-1")
+    assert history.update_finalized_text("session-1", current)
 
-    item = llm_polish._finalized_history[0]
+    item = history._finalized_history[0]
     assert item.current_text == current
     assert item.tracking_status == "unchanged"
-    assert llm_polish.get_finalized_history() == [current]
+    assert history.get_finalized_history() == [current]
     assert corrections == []
 
 
@@ -224,28 +224,28 @@ def test_punctuation_only_edit_is_not_captured(
 )
 def test_non_terminal_edit_is_still_captured(monkeypatch, original: str, current: str):
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {
             "history": {"enabled": True, "max_size": 5},
             "personalization": {"enabled": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
-    monkeypatch.setattr(llm_polish, "_finalized_history", [])
-    monkeypatch.setattr(llm_polish, "_history_loaded", True)
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_finalized_history", [])
+    monkeypatch.setattr(history, "_history_loaded", True)
     corrections = []
     monkeypatch.setattr(
         "src.personalization.record_correction",
         lambda **kwargs: corrections.append(kwargs),
     )
 
-    llm_polish.record_finalized_text(original, "session-1")
-    assert llm_polish.update_finalized_text("session-1", current)
+    history.record_finalized_text(original, "session-1")
+    assert history.update_finalized_text("session-1", current)
 
-    item = llm_polish._finalized_history[0]
+    item = history._finalized_history[0]
     assert item.tracking_status == "edited"
-    assert llm_polish.get_finalized_history() == [
+    assert history.get_finalized_history() == [
         f"语音上屏：{original}\n用户改为：{current}"
     ]
     assert corrections[-1]["corrected_text"] == current
@@ -254,27 +254,27 @@ def test_non_terminal_edit_is_still_captured(monkeypatch, original: str, current
 @pytest.mark.parametrize("current", ["原始正文", "原始\t正文。", "原始\n正文。"])
 def test_punctuation_only_edit_withdraws_pending_correction(monkeypatch, current):
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {
             "history": {"enabled": True, "max_size": 5},
             "personalization": {"enabled": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
-    monkeypatch.setattr(llm_polish, "_finalized_history", [])
-    monkeypatch.setattr(llm_polish, "_history_loaded", True)
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_finalized_history", [])
+    monkeypatch.setattr(history, "_history_loaded", True)
     corrections = []
     monkeypatch.setattr(
         "src.personalization.record_correction",
         lambda **kwargs: corrections.append(kwargs),
     )
 
-    llm_polish.record_finalized_text("原始正文。", "session-1")
-    assert llm_polish.update_finalized_text("session-1", "中间修改。")
-    assert llm_polish.update_finalized_text("session-1", current)
+    history.record_finalized_text("原始正文。", "session-1")
+    assert history.update_finalized_text("session-1", "中间修改。")
+    assert history.update_finalized_text("session-1", current)
 
-    item = llm_polish._finalized_history[0]
+    item = history._finalized_history[0]
     assert item.current_text == current
     assert item.tracking_status == "unchanged"
     assert [event["corrected_text"] for event in corrections] == [
@@ -285,19 +285,19 @@ def test_punctuation_only_edit_withdraws_pending_correction(monkeypatch, current
 
 def test_empty_tsf_update_is_ignored(monkeypatch):
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {
             "history": {"enabled": True, "max_size": 5},
             "personalization": {"enabled": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
-    monkeypatch.setattr(llm_polish, "_finalized_history", [])
-    monkeypatch.setattr(llm_polish, "_history_loaded", True)
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_finalized_history", [])
+    monkeypatch.setattr(history, "_history_loaded", True)
     saved = []
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "save_finalized_history",
         lambda items: saved.append(list(items)) or True,
     )
@@ -307,23 +307,23 @@ def test_empty_tsf_update_is_ignored(monkeypatch):
         lambda **kwargs: corrections.append(kwargs),
     )
 
-    llm_polish.record_finalized_text("提交后被输入框清空的内容", "session-1")
-    assert llm_polish.update_finalized_text("session-1", "  \n") is False
+    history.record_finalized_text("提交后被输入框清空的内容", "session-1")
+    assert history.update_finalized_text("session-1", "  \n") is False
 
-    item = llm_polish._finalized_history[0]
+    item = history._finalized_history[0]
     assert item.current_text == "提交后被输入框清空的内容"
     assert item.tracking_status == "unchanged"
-    assert llm_polish.get_finalized_history() == ["提交后被输入框清空的内容"]
+    assert history.get_finalized_history() == ["提交后被输入框清空的内容"]
     assert len(saved) == 1
     assert corrections == []
 
 
 def test_legacy_deleted_history_item_is_omitted(monkeypatch):
     monkeypatch.setattr(
-        llm_polish, "_cfg", lambda: {"history": {"enabled": True, "max_size": 5}}
+        history, "_cfg", lambda: {"history": {"enabled": True, "max_size": 5}}
     )
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_finalized_history",
         [
             finalized_history.FinalizedHistoryItem(
@@ -333,9 +333,9 @@ def test_legacy_deleted_history_item_is_omitted(monkeypatch):
             )
         ],
     )
-    monkeypatch.setattr(llm_polish, "_history_loaded", True)
+    monkeypatch.setattr(history, "_history_loaded", True)
 
-    assert llm_polish.get_finalized_history() == []
+    assert history.get_finalized_history() == []
 
 
 def test_tsf_edit_survives_short_history_eviction_in_correction_journal(
@@ -344,40 +344,40 @@ def test_tsf_edit_survives_short_history_eviction_in_correction_journal(
     state_path = tmp_path / "State" / "finalized_history.json"
     monkeypatch.setattr(finalized_history, "history_file_path", lambda: state_path)
     monkeypatch.setattr(
-        llm_polish, "load_finalized_history", finalized_history.load_finalized_history
+        history, "load_finalized_history", finalized_history.load_finalized_history
     )
     monkeypatch.setattr(
-        llm_polish, "save_finalized_history", finalized_history.save_finalized_history
+        history, "save_finalized_history", finalized_history.save_finalized_history
     )
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {
             "history": {"enabled": True, "max_size": 2},
             "personalization": {"enabled": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
-    monkeypatch.setattr(llm_polish, "_finalized_history", [])
-    monkeypatch.setattr(llm_polish, "_history_loaded", False)
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_finalized_history", [])
+    monkeypatch.setattr(history, "_history_loaded", False)
 
-    llm_polish.record_finalized_text(
+    history.record_finalized_text(
         "Type Skript",
         "session-1",
         asr_text="泰普斯克瑞普特",
         polish_textbox_context="前文<|caret|>后文",
         polish_history_context=["第一条上屏", "第二条上屏"],
     )
-    assert llm_polish.update_finalized_text("session-1", "TypeScript")
+    assert history.update_finalized_text("session-1", "TypeScript")
     with state_db.connection() as database:
         saved_context = database.execute(
             "SELECT polish_textbox_context FROM finalized_history "
             "WHERE session_id = 'session-1'"
         ).fetchone()[0]
     for index in range(25):
-        llm_polish.record_finalized_text(f"后续 {index}")
+        history.record_finalized_text(f"后续 {index}")
 
-    assert len(llm_polish.get_finalized_history()) == 2
+    assert len(history.get_finalized_history()) == 2
     with state_db.connection() as database:
         correction = database.execute(
             "SELECT asr_text, polish_textbox_context, "
@@ -394,6 +394,24 @@ def test_tsf_edit_survives_short_history_eviction_in_correction_journal(
     assert saved_context == "前文<|caret|>后文"
 
 
+def test_history_binding_serializes_live_read_and_edit(monkeypatch):
+    monkeypatch.setattr(history, "_cfg", lambda: {"history": {"enabled": True}})
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_history_loaded", True)
+    monkeypatch.setattr(history, "_finalized_history", [])
+    observations = []
+
+    def read(session_id):
+        observations.append((session_id, history._history_lock.locked()))
+        return "early edit"
+
+    history.record_finalized_text("source", "session", get_tracked_text=read)
+    assert observations == [("session", True)]
+    assert history.get_finalized_history() == ["语音上屏：source\n用户改为：early edit"]
+    assert history.update_finalized_text("session", "later edit")
+    assert history.get_finalized_history() == ["语音上屏：source\n用户改为：later edit"]
+
+
 def test_correction_observed_before_history_binding_is_journaled(monkeypatch):
     class AlreadyEditedBridge:
         def get_tracked_text(self, session_id):
@@ -401,25 +419,22 @@ def test_correction_observed_before_history_binding_is_journaled(monkeypatch):
             return "TypeScript"
 
     monkeypatch.setattr(
-        "src.tsf_ipc.get_tsf_speech_tip_bridge",
-        lambda: AlreadyEditedBridge(),
-    )
-    monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {
             "history": {"enabled": True, "max_size": 20},
             "personalization": {"enabled": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
-    monkeypatch.setattr(llm_polish, "_finalized_history", [])
-    monkeypatch.setattr(llm_polish, "_history_loaded", False)
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_finalized_history", [])
+    monkeypatch.setattr(history, "_history_loaded", False)
 
-    llm_polish.record_finalized_text(
+    history.record_finalized_text(
         "Type Skript",
         "session-race",
         asr_text="泰普斯克瑞普特",
+        get_tracked_text=AlreadyEditedBridge().get_tracked_text,
     )
 
     with state_db.connection() as database:
@@ -436,28 +451,25 @@ def test_trailing_punctuation_edit_before_history_binding_is_not_captured(monkey
             return "删掉句末标点"
 
     monkeypatch.setattr(
-        "src.tsf_ipc.get_tsf_speech_tip_bridge",
-        lambda: AlreadyEditedBridge(),
-    )
-    monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {
             "history": {"enabled": True, "max_size": 20},
             "personalization": {"enabled": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (False, 0))
-    monkeypatch.setattr(llm_polish, "_finalized_history", [])
-    monkeypatch.setattr(llm_polish, "_history_loaded", False)
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (False, 0))
+    monkeypatch.setattr(history, "_finalized_history", [])
+    monkeypatch.setattr(history, "_history_loaded", False)
 
-    llm_polish.record_finalized_text(
+    history.record_finalized_text(
         "删掉句末标点。",
         "session-race",
         asr_text="删掉句末标点",
+        get_tracked_text=AlreadyEditedBridge().get_tracked_text,
     )
 
-    item = llm_polish._finalized_history[0]
+    item = history._finalized_history[0]
     assert item.current_text == "删掉句末标点"
     assert item.tracking_status == "unchanged"
     with state_db.connection() as database:

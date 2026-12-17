@@ -7,11 +7,13 @@ from pathlib import Path
 
 import httpx
 from src.infra.response_parse import extract_text_from_body
-from src.infra.cosmic import Cosmic
+from typing import Any
 from src.provider.provider_config import provider_manager
 
 
 _LOGGER = logging.getLogger("capswriter.transcribe.legacy")
+# File transcription never participates in live microphone admission.
+_file_results: dict[str, dict[str, Any]] = {}
 
 
 def _get_api_base() -> str:
@@ -100,7 +102,7 @@ async def transcribe_send(file: Path):
         if resp.status_code >= 400:
             _LOGGER.error("转录服务响应错误 status=%s", resp.status_code)
             # 标记失败结果，便于 recv 侧退出
-            Cosmic.audio_files[str(file)] = {
+            _file_results[str(file)] = {
                 "ok": False,
                 "error": resp.text,
                 "time_start": time_start,
@@ -126,14 +128,14 @@ async def transcribe_send(file: Path):
         ):
             text_result = text_result[1:-1]
 
-        Cosmic.audio_files[str(file)] = {
+        _file_results[str(file)] = {
             "ok": True,
             "text": text_result,
             "time_start": time_start,
             "time_complete": time.time(),
         }
     except Exception as e:
-        Cosmic.audio_files[str(file)] = {
+        _file_results[str(file)] = {
             "ok": False,
             "error": str(e),
             "time_start": time_start,
@@ -145,10 +147,10 @@ async def transcribe_send(file: Path):
 async def transcribe_recv(file: Path):
     # 轮询等待发送侧填充结果（保持与 core_client.py 的并发结构兼容）
     key = str(file)
-    while key not in Cosmic.audio_files:
+    while key not in _file_results:
         await asyncio.sleep(0.2)
 
-    message = Cosmic.audio_files.pop(key)
+    message = _file_results.pop(key)
     if not message.get("ok"):
         process_duration = message.get("time_complete", time.time()) - message.get(
             "time_start", time.time()

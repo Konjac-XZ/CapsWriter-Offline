@@ -2,19 +2,14 @@ import re
 import time
 import logging
 from pathlib import Path
-from typing import Union
 
-from src.infra.cosmic import Cosmic
 from src.infra.config import config as Config
 
 
 _LOGGER = logging.getLogger("capswriter.audio.rename")
 
 
-def rename_audio(task_id, text, time_start) -> Union[Path, None]:
-    # 获取旧文件名
-    file_path = Path(Cosmic.audio_files.pop(task_id))
-
+def rename_audio(file_path: Path, text: str, time_start: float) -> Path | None:
     # 确保旧文件存在
     if not file_path.exists():
         _LOGGER.warning("录音文件不存在: %s", file_path)

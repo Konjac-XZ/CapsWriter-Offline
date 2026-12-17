@@ -11,6 +11,13 @@ _T = TypeVar("_T")
 _LOGGER = logging.getLogger("capswriter.async_submission")
 
 
+def consume_detached_task(task: asyncio.Task[Any]) -> None:
+    try:
+        task.exception()
+    except asyncio.CancelledError:
+        pass
+
+
 def submit_coroutine_threadsafe(
     coroutine: Coroutine[Any, Any, _T],
     loop: asyncio.AbstractEventLoop,

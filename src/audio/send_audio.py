@@ -2,9 +2,8 @@ import os
 import io
 import asyncio
 import time
-import uuid
-from contextlib import contextmanager, nullcontext
-from collections.abc import Callable
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from typing import Any, cast
 from pathlib import Path
@@ -18,6 +17,7 @@ from src.provider.domain import (
     InputMode,
     ResolvedModel,
     TranscriptionFailure,
+    TranscriptionOutcome,
     TranscriptionResult,
     TranscriptionTiming,
 )
@@ -27,7 +27,6 @@ from src.audio.create_file import create_file
 from src.audio.finish_file import finish_file
 from src.audio.retry_cache import (
     RetryRecording,
-    get_latest_recording,
     reserve_latest_recording,
     mime_for_path,
     write_recording_archive,
@@ -36,13 +35,12 @@ from src.audio.retry_cache import (
 from src.audio.write_file import write_file
 from src.audio.silence import DetectionStatus, PreparedAudio, prepare_audio
 from src.audio.recording_decode import decode_recording, payload_duration_seconds
-from src.audio.recording import capture_lock, discard_input_ready, recording_id
+from src.audio.recording import discard_input_ready
 from src.infra.config import config as Config
-from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import log_event, log_exception
 import logging
+from src.pipeline.dictation import DictationTask
 from src.pipeline.transcription_state import TranscriptionTaskMachine
-from src.transcribe.events import RecordingMode
 
 # New modules for clearer separation of concerns
 from src.transcribe.openai.openai_transcribe_audio import preprocess_audio
@@ -63,14 +61,41 @@ from src.polish.llm_polish import (
     should_polish_text,
 )
 from src.polish.providers import PolishProviderConfig, get_polish_provider
-from src.infra.transport_warmup import TransportWarmupResult
+from src.infra.async_submission import consume_detached_task
+from src.infra.transport_warmup import (
+    TransportWarmupResult,
+    cancel_warmup_before_request,
+)
 
 logger = logging.getLogger("capswriter.audio.send_audio")
 
-EncodedAudio = tuple[bytes, str, float, int, int]
+
+@dataclass(frozen=True, slots=True)
+class EncodedAudio:
+    data: bytes
+    mime: str
+    encode_ms: float
+    sample_rate: int | None
+    channels: int | None
 
 
-@dataclass
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FileUpload:
+    audio: EncodedAudio
+    started_at: float
+    stopped_at: float
+    finish_received_at: float
+    duration: float
+    preprocessing: dict[str, object] | None = None
+
+    @property
+    def submitted_duration(self) -> float:
+        if self.preprocessing is None:
+            return self.duration
+        return cast(float, self.preprocessing["submitted_duration_seconds"])
+
+
+@dataclass(frozen=True, slots=True)
 class RecordingOptions:
     trim_long_pauses: bool
     long_pause_ms: int = 1000
@@ -79,52 +104,17 @@ class RecordingOptions:
     auto_speed: float = 1.0
 
 
-def _request_abandoned(task_id: str) -> bool:
-    return Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids
-
-
-def _consume_detached_task(task: asyncio.Task[Any]) -> None:
-    try:
-        task.exception()
-    except asyncio.CancelledError:
-        pass
-
-
-async def _cancel_warmup_before_request(
-    task: asyncio.Task[Any] | None,
-    *,
-    stage: str,
-) -> None:
-    if task is None:
-        return
-    if not task.done():
-        task.cancel()
-        task.add_done_callback(_consume_detached_task)
-        logger.debug("Transport warm-up yielded to real request stage=%s", stage)
-        # Give cancellation one event-loop turn to release any connection-pool
-        # lease without waiting for a network timeout.
-        await asyncio.sleep(0)
-        return
-    try:
-        result = task.result()
-    except asyncio.CancelledError:
-        return
-    except Exception as exc:
-        logger.debug(
-            "Transport warm-up failed stage=%s error_type=%s",
-            stage,
-            type(exc).__name__,
-        )
-        return
-    if isinstance(result, TransportWarmupResult):
-        logger.debug(
-            "Transport warm-up completed stage=%s supported=%s completed=%s elapsed_ms=%.1f error_type=%s",
-            stage,
-            result.supported,
-            result.completed,
-            result.elapsed_ms,
-            result.error_type,
-        )
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CapturedRecording:
+    audio: np.ndarray
+    duration: float
+    started_at: float
+    stopped_at: float
+    finish_received_at: float
+    options: RecordingOptions
+    model: ResolvedModel | None
+    streaming_session: StreamingTranscriptionSession | None = None
+    cancelled: bool = False
 
 
 async def _warm_polish_transport(
@@ -147,18 +137,6 @@ async def _warm_polish_transport(
     finally:
         if not bool(context.provider_options.get("reuse_client", True)):
             await provider.close()
-
-
-def _emit_status_overlay(action: str, state: str | None = None) -> None:
-    if not Config.show_listening_overlay:
-        return
-    try:
-        payload = {"action": action, "emitted_at": time.time()}
-        if state:
-            payload["state"] = state
-        gui_event("status_overlay", **payload)
-    except Exception:
-        pass
 
 
 def _realtime_debug_enabled() -> bool:
@@ -221,14 +199,12 @@ def _payload_bytes(payload_buf) -> bytes:
 async def _prepare_and_archive_recording(
     *,
     audio_concat: np.ndarray,
-    task_id: str,
+    job: DictationTask,
     time_start: float,
-    recording_mode: RecordingMode = RecordingMode.POLISH,
-) -> tuple[bytes, str, float, int, int]:
+) -> EncodedAudio:
     """Archive the full recording; reuse this payload when no shortening is needed."""
-    await asyncio.to_thread(
-        reserve_latest_recording, task_id, time_start, recording_mode
-    )
+    task_id = job.task_id
+    await asyncio.to_thread(reserve_latest_recording, task_id, time_start, job.mode)
     audio_proc, actual_sr = preprocess_audio(audio_concat)
     (
         payload_buf,
@@ -237,9 +213,11 @@ async def _prepare_and_archive_recording(
         payload_sr,
         payload_ch,
     ) = await make_audio_payload(audio_proc, actual_sr)
-    payload_bytes = _payload_bytes(payload_buf)
-    if audio_concat.size == 0 or not payload_bytes:
-        return payload_bytes, payload_mime, encode_ms, payload_sr, payload_ch
+    encoded = EncodedAudio(
+        _payload_bytes(payload_buf), payload_mime, encode_ms, payload_sr, payload_ch
+    )
+    if audio_concat.size == 0 or not encoded.data:
+        return encoded
     if payload_mime != "audio/mpeg":
         log_event(
             logger,
@@ -249,10 +227,10 @@ async def _prepare_and_archive_recording(
             task_id=task_id,
         )
     try:
-        await asyncio.to_thread(
+        job.recording_path = await asyncio.to_thread(
             write_recording_archive,
-            payload_bytes,
-            payload_mime,
+            encoded.data,
+            encoded.mime,
             task_id=task_id,
             recorded_at=time_start,
         )
@@ -265,23 +243,22 @@ async def _prepare_and_archive_recording(
             exc,
             task_id=task_id,
         )
-    return payload_bytes, payload_mime, encode_ms, payload_sr, payload_ch
+    return encoded
 
 
 async def _prepare_file_upload(
     audio: np.ndarray,
     original: EncodedAudio,
     *,
-    trim_enabled: bool,
-    task_id: str,
-    options: RecordingOptions | None = None,
+    job: DictationTask,
+    options: RecordingOptions,
 ) -> tuple[EncodedAudio, PreparedAudio]:
-    options = options or RecordingOptions(trim_enabled)
+    task_id = job.task_id
     analysis = await asyncio.to_thread(
         prepare_audio,
         audio,
         48000,
-        trim_enabled=trim_enabled,
+        trim_enabled=options.trim_long_pauses,
         long_pause_ms=options.long_pause_ms,
         speech_pad_ms=options.speech_pad_ms,
         boundary_silence_ms=options.boundary_silence_ms,
@@ -305,7 +282,7 @@ async def _prepare_file_upload(
         logger.warning(
             "音频倍速失败，保留裁剪结果 task_id=%s error=%s", task_id, analysis.error
         )
-    if not analysis.changed or _request_abandoned(task_id):
+    if not analysis.changed or job.cancelled:
         return original, analysis
     accelerated = (
         analysis.submitted_duration_seconds < analysis.trimmed_duration_seconds
@@ -369,7 +346,7 @@ async def _prepare_file_upload(
             original_duration_seconds=round(analysis.trimmed_duration_seconds, 3),
             submitted_duration_seconds=round(analysis.submitted_duration_seconds, 3),
         )
-    return (payload, mime, elapsed, rate, channels), analysis
+    return EncodedAudio(payload, mime, elapsed, rate, channels), analysis
 
 
 def _store_trimmed_recording(
@@ -408,87 +385,65 @@ def _store_trimmed_recording(
 
 
 async def _persist_trimmed_recording(
-    payload: EncodedAudio, task_id: str, recorded_at: float
+    payload: EncodedAudio, job: DictationTask, recorded_at: float
 ) -> None:
-    original = Cosmic.audio_files.get(task_id)
     worker = asyncio.create_task(
         asyncio.to_thread(
             _store_trimmed_recording,
-            payload[0],
-            payload[1],
-            task_id=task_id,
+            payload.data,
+            payload.mime,
+            task_id=job.task_id,
             recorded_at=recorded_at,
-            optional_original=Path(original) if original else None,
+            optional_original=job.saved_audio_path,
         )
     )
     try:
         await asyncio.shield(worker)
     except asyncio.CancelledError:
-        worker.add_done_callback(_consume_background_task_result)
+        worker.add_done_callback(consume_detached_task)
         raise
 
 
-def _consume_background_task_result(task: asyncio.Task[Any]) -> None:
-    """Retrieve a detached archive task result after caller cancellation."""
-    try:
-        task.exception()
-    except asyncio.CancelledError:
-        pass
+async def _publish_result(
+    machine: TranscriptionTaskMachine,
+    result: TranscriptionResult,
+    stopped_at: float,
+    duration: float,
+    submitted_duration: float,
+) -> bool:
+    """Transfer pending context and warm-up only when a final event takes them."""
+    job = machine.job
+    attach = bool(result.text and should_polish_text(result.text))
+    emitted = await machine.emit_result(
+        result,
+        recording_stopped_at=stopped_at,
+        audio_duration_seconds=duration,
+        submitted_audio_duration_seconds=submitted_duration,
+        polish_prefetch_task=job.context_prefetch if attach else None,
+        polish_warmup_task=job.polish_warmup if attach else None,
+    )
+    if emitted and attach:
+        job.context_prefetch = None
+        job.polish_warmup = None
+    return emitted
 
 
 async def _submit_payload(
     *,
-    payload_buf,
-    payload_mime: str,
-    task_id: str,
-    time_start: float,
-    record_stop: float,
-    t_finish_entry: float,
-    encode_ms: float,
-    payload_sr: int | None,
-    payload_ch: int | None,
-    duration: float,
-    source: str,
-    cache_retry_audio: bool,
-    polish_prefetch_task: asyncio.Task | None = None,
-    polish_warmup_task: asyncio.Task | None = None,
-    resolved_model: ResolvedModel | None = None,
-    preprocessing: dict[str, object] | None = None,
+    upload: FileUpload,
+    resolved_model: ResolvedModel,
     machine: TranscriptionTaskMachine,
 ) -> bool:
-    if hasattr(payload_buf, "seek"):
-        payload_buf.seek(0)
-    if Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids:
+    job = machine.job
+    task_id = job.task_id
+    if job.cancelled:
         return False
-    payload_bytes = _payload_bytes(payload_buf)
-
-    if cache_retry_audio and payload_bytes:
-        try:
-            write_recording_archive(
-                payload_bytes,
-                payload_mime,
-                task_id=task_id,
-                recorded_at=time_start,
-            )
-        except Exception as exc:
-            log_exception(
-                logger,
-                "WARNING",
-                "recording.archive_write_failed",
-                "录音持久化失败",
-                exc,
-                task_id=task_id,
-            )
+    audio = upload.audio
 
     max_retries = int(os.getenv("OPENAI_TRANSCRIBE_RETRIES", "3"))
     base_delay = float(os.getenv("OPENAI_TRANSCRIBE_BACKOFF_BASE", "0.05"))
 
-    context_task = polish_prefetch_task
-    owns_context_task = False
-    if resolved_model is None:
-        from src.provider.provider_config import provider_manager
-
-        resolved_model = provider_manager.resolve_model()
+    context_task = job.context_prefetch
     capture_model = resolved_model
     fell_back = resolved_model.input_mode is InputMode.LIVE_AUDIO
     if fell_back:
@@ -509,7 +464,7 @@ async def _submit_payload(
             prefetch_request_context(capture_model),
             name=f"request_context:{task_id}",
         )
-        owns_context_task = True
+        job.context_prefetch = context_task
     captured_context, asr_context_timed_out = await _await_asr_context(
         context_task, capture_model
     )
@@ -518,20 +473,19 @@ async def _submit_payload(
         captured_context,
     )
 
-    await _cancel_warmup_before_request(
-        getattr(Cosmic, "active_asr_warmup_task", None),
+    await cancel_warmup_before_request(
+        job.asr_warmup,
         stage="asr",
     )
-    if _request_abandoned(task_id):
+    if job.cancelled:
         return False
     t_presubmit = time.time()
-    upload_buf = io.BytesIO(payload_bytes)
     result = await transcribe_audio(
-        upload_buf,
-        payload_mime,
+        io.BytesIO(audio.data),
+        audio.mime,
         task_id,
-        time_start,
-        record_stop,
+        upload.started_at,
+        upload.stopped_at,
         max_retries,
         base_delay,
         context=recognition_context,
@@ -539,28 +493,28 @@ async def _submit_payload(
         resolved_model=resolved_model,
         revision_sink=machine.emit_revision,
     )
-    if Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids:
+    if job.cancelled:
         await machine.cancel(CancellationReason.USER_ABORT, result.timing)
         return False
 
     if os.getenv("CAPSWRITER_DEBUG_TIMING"):
         submitted = result.timing.submitted_at or result.timing.completed_at
         pre_submit_ms = (submitted - t_presubmit) * 1000.0
-        queue_delay_ms = (t_finish_entry - record_stop) * 1000.0
+        queue_delay_ms = (upload.finish_received_at - upload.stopped_at) * 1000.0
         upload_s = result.timing.completed_at - submitted
-        total_s = result.timing.completed_at - record_stop
+        total_s = result.timing.completed_at - upload.stopped_at
         http2_flag = result.transport.get("http2")
         logger.debug(
             "transcription timing queue_ms=%.0f encode_ms=%.0f pre_submit_ms=%.0f upload_s=%.2f total_s=%.2f size_kb=%.1f sample_rate=%s channels=%s mime=%s http2=%s",
             queue_delay_ms,
-            encode_ms,
+            audio.encode_ms,
             pre_submit_ms,
             upload_s,
             total_s,
-            len(payload_bytes) / 1024,
-            payload_sr,
-            payload_ch,
-            payload_mime,
+            len(audio.data) / 1024,
+            audio.sample_rate,
+            audio.channels,
+            audio.mime,
             http2_flag,
         )
 
@@ -571,7 +525,7 @@ async def _submit_payload(
             "fallback_attempted": fell_back,
             "completed_input_mode": InputMode.FILE_UPLOAD.value,
             "asr_context_capture_timed_out": asr_context_timed_out,
-            "source": source,
+            "source": "retry" if job.retry else "mic",
         }
     )
     result = TranscriptionResult(
@@ -582,36 +536,21 @@ async def _submit_payload(
         cancellation=result.cancellation,
         transport={
             **result.transport,
-            **({"audio_preprocessing": preprocessing} if preprocessing else {}),
+            **(
+                {"audio_preprocessing": upload.preprocessing}
+                if upload.preprocessing
+                else {}
+            ),
         },
         model=model_meta,
     )
-    context_task_attached = False
-    if result.text and should_polish_text(result.text) and context_task is not None:
-        context_task_attached = True
-    await machine.emit_result(
+    return await _publish_result(
+        machine,
         result,
-        polish_prefetch_task=context_task if context_task_attached else None,
-        polish_warmup_task=polish_warmup_task if context_task_attached else None,
-        recording_stopped_at=record_stop,
-        audio_duration_seconds=duration,
-        submitted_audio_duration_seconds=(
-            cast(float, preprocessing["submitted_duration_seconds"])
-            if preprocessing is not None
-            else duration
-        ),
+        upload.stopped_at,
+        upload.duration,
+        upload.submitted_duration,
     )
-    if context_task_attached:
-        Cosmic.active_context_prefetch_task = None
-        Cosmic.active_polish_warmup_task = None
-    if (
-        owns_context_task
-        and context_task is not None
-        and not context_task_attached
-        and not context_task.done()
-    ):
-        context_task.cancel()
-    return True
 
 
 async def _await_asr_context(
@@ -641,7 +580,6 @@ async def _await_asr_context(
 
 def _create_streaming_session(
     resolved_model: ResolvedModel,
-    task_id: str,
     time_start: float,
     machine: TranscriptionTaskMachine,
 ) -> StreamingTranscriptionSession | None:
@@ -657,42 +595,45 @@ def _create_streaming_session(
 
         if should_show_realtime_logs():
             logger.debug(
-                "启用实时转写链路 provider=%s task_id=%s", provider.name(), task_id
+                "启用实时转写链路 provider=%s task_id=%s",
+                provider.name(),
+                machine.task_id,
             )
     except Exception:
         pass
     return provider.create_bound_streaming_session(
         resolved_model,
-        task_id,
+        machine.task_id,
         time_start,
         revision_sink=machine.emit_revision,
     )
 
 
 async def _open_recording_session(
-    task_id: str, time_start: float, machine: TranscriptionTaskMachine
+    time_start: float, machine: TranscriptionTaskMachine
 ) -> tuple[ResolvedModel, StreamingTranscriptionSession | None]:
     from src.provider.provider_config import provider_manager
 
+    task_id = machine.task_id
     resolved_model = provider_manager.resolve_model()
     context_task = asyncio.create_task(
         prefetch_request_context(resolved_model), name=f"request_context:{task_id}"
     )
-    Cosmic.active_context_prefetch_task = context_task
-    Cosmic.active_polish_warmup_task = asyncio.create_task(
+    machine.job.context_prefetch = context_task
+    machine.job.polish_warmup = asyncio.create_task(
         _warm_polish_transport(context_task), name=f"polish_transport_warmup:{task_id}"
     )
     with use_resolved_model(resolved_model):
         provider = prepare_provider_runtime(resolved_model)
         if resolved_model.input_mode is InputMode.FILE_UPLOAD:
-            Cosmic.active_asr_warmup_task = asyncio.create_task(
+            machine.job.asr_warmup = asyncio.create_task(
                 provider.warm_transport(resolved_model),
                 name=f"asr_transport_warmup:{task_id}",
             )
         streaming_session = None
         try:
             streaming_session = _create_streaming_session(
-                resolved_model, task_id, time_start, machine
+                resolved_model, time_start, machine
             )
             if streaming_session is not None:
                 await streaming_session.start()
@@ -727,23 +668,13 @@ async def _complete_file_io(operation: Callable[..., Any], *args: Any) -> None:
 
 
 async def _gather_audio_once(
-    task_id: str,
     machine: TranscriptionTaskMachine,
-    options: RecordingOptions | None = None,
-) -> tuple[
-    np.ndarray,
-    float,
-    float,
-    float,
-    float,
-    str | None,
-    StreamingTranscriptionSession | None,
-    ResolvedModel | None,
-]:
+) -> CapturedRecording:
     """Consume only this recording's blocks and finalize optional output on every exit."""
     time_start = 0.0
     recording_id = None
-    started = False
+    task_id = machine.task_id
+    options: RecordingOptions | None = None
     completed = False
     cache: list[np.ndarray] = []
     audio_bytes = bytearray()
@@ -759,7 +690,7 @@ async def _gather_audio_once(
         nonlocal streaming_session, streamed_chunks
         if Config.save_audio and file is None:
             file_path, file = create_file(data.shape[1], time_start)
-            Cosmic.audio_files[task_id] = file_path
+            machine.job.saved_audio_path = Path(file_path)
         audio_channels = data.shape[1]
         audio_bytes.extend(data.data.cast("B"))
         duration += len(data) / 48000
@@ -798,30 +729,31 @@ async def _gather_audio_once(
             Cosmic.queue_in.task_done()
             ttype = task.get("type")
             if ttype == "begin":
-                if started:
+                if options is not None:
                     raise RuntimeError("A recording received a second begin marker")
                 recording_id = task.get("recording_id")
+                if recording_id is not None and recording_id != task_id:
+                    logger.debug(
+                        "Discarded stale recording begin marker id=%s", recording_id
+                    )
+                    continue
                 time_start = task["time"]
-                if options is not None:
-                    options.trim_long_pauses = bool(
+                options = RecordingOptions(
+                    trim_long_pauses=bool(
                         task.get("trim_long_pauses", Config.trim_long_pauses)
-                    )
-                    options.long_pause_ms = task.get(
-                        "long_pause_ms", Config.long_pause_ms
-                    )
-                    options.speech_pad_ms = task.get(
-                        "speech_pad_ms", Config.speech_pad_ms
-                    )
-                    options.boundary_silence_ms = task.get(
+                    ),
+                    long_pause_ms=task.get("long_pause_ms", Config.long_pause_ms),
+                    speech_pad_ms=task.get("speech_pad_ms", Config.speech_pad_ms),
+                    boundary_silence_ms=task.get(
                         "boundary_silence_ms", Config.boundary_silence_ms
-                    )
-                    options.auto_speed = task.get("auto_speed", Config.auto_speed)
-                started = True
+                    ),
+                    auto_speed=task.get("auto_speed", Config.auto_speed),
+                )
                 resolved_model, streaming_session = await _open_recording_session(
-                    task_id, time_start, machine
+                    time_start, machine
                 )
                 continue
-            if not started or task.get("recording_id") != recording_id:
+            if options is None or task.get("recording_id") != recording_id:
                 logger.debug("Discarded stale recording queue item type=%s", ttype)
                 continue
             if ttype == "data":
@@ -841,15 +773,15 @@ async def _gather_audio_once(
                     if streaming_session is not None:
                         await streaming_session.cancel()
                         streaming_session = None
-                    return (
-                        np.zeros((0, 1), dtype=np.float32),
-                        duration,
-                        time_start,
-                        record_stop,
-                        t_finish_entry,
-                        "cancel",
-                        None,
-                        resolved_model,
+                    return CapturedRecording(
+                        audio=np.zeros((0, 1), dtype=np.float32),
+                        duration=duration,
+                        started_at=time_start,
+                        stopped_at=record_stop,
+                        finish_received_at=t_finish_entry,
+                        options=options,
+                        model=resolved_model,
+                        cancelled=True,
                     )
                 if cache:
                     await append_audio(np.concatenate(cache))
@@ -861,15 +793,15 @@ async def _gather_audio_once(
                 else:
                     audio_concat = np.zeros((0, 1), dtype=np.float32)
                 completed = True
-                return (
-                    audio_concat,
-                    duration,
-                    time_start,
-                    record_stop,
-                    t_finish_entry,
-                    None,
-                    streaming_session,
-                    resolved_model,
+                return CapturedRecording(
+                    audio=audio_concat,
+                    duration=duration,
+                    started_at=time_start,
+                    stopped_at=record_stop,
+                    finish_received_at=t_finish_entry,
+                    options=options,
+                    model=resolved_model,
+                    streaming_session=streaming_session,
                 )
     finally:
         if not completed and streaming_session is not None:
@@ -885,259 +817,114 @@ async def _gather_audio_once(
                 raise
             finally:
                 if not completed:
-                    Cosmic.audio_files.pop(task_id, None)
+                    machine.job.saved_audio_path = None
                     if file_path is not None:
                         Path(file_path).unlink(missing_ok=True)
 
 
-async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
-    with capture_lock:
-        input_owner = recording_id()
-    task_id = str(uuid.uuid1())
+@asynccontextmanager
+async def _sender(job: DictationTask) -> AsyncIterator[TranscriptionTaskMachine]:
+    """Own one ASR producer through its terminal event and background cleanup."""
+    machine = TranscriptionTaskMachine(job, Cosmic.queue_out)
     started_at = time.time()
-    machine = TranscriptionTaskMachine(
-        task_id, Cosmic.queue_out, recording_mode=recording_mode
-    )
-    await machine.begin()
-    get_tsf_speech_tip_bridge().reset_route_log()
-    message_queued = False
-    polish_prefetch_task: asyncio.Task | None = None
-    archive_task: asyncio.Task[tuple[bytes, str, float, int, int]] | None = None
+    job.sender = asyncio.current_task()
     try:
-        Cosmic.transcribe_busy = True
-        Cosmic.active_task_id = task_id
-        current_task = asyncio.current_task()
-        if current_task is not None:
-            Cosmic.active_send_task = current_task
-        # Gather audio once (until finish or cancel)
-        options = RecordingOptions(Config.trim_long_pauses)
-        (
-            audio_concat,
-            duration,
-            time_start,
-            record_stop,
-            t_finish_entry,
-            cancel_reason,
-            streaming_session,
-            resolved_model,
-        ) = await _gather_audio_once(task_id, machine, options)
+        await machine.begin()
+        try:
+            get_tsf_speech_tip_bridge().reset_route_log()
+        except Exception:
+            logger.warning("重置 TSF 路由日志失败，继续转录", exc_info=True)
+        yield machine
+        if not machine.terminal and not job.cancelled:
+            raise RuntimeError("ASR sender exited without a terminal event")
+    except asyncio.CancelledError:
+        if not machine.terminal:
+            job.request_cancel()
+        raise
+    except Exception as exc:
+        log_exception(
+            logger,
+            "ERROR",
+            "transcription.retry_failed"
+            if job.retry
+            else "transcription.orchestration_failed",
+            "重试最近录音失败" if job.retry else "转录流程执行失败",
+            exc,
+            task_id=job.task_id,
+        )
+        if not machine.terminal and not job.cancelled:
+            failure = TranscriptionFailure.create(
+                FailureCategory.INTERNAL,
+                FailureCode.INTERNAL_ERROR,
+                "重试转录失败，请稍后再试" if job.retry else "转录处理失败，请稍后重试",
+                retryable=False,
+                provider_code=type(exc).__name__,
+            )
+            await machine.emit_result(
+                TranscriptionResult.failure(
+                    failure, TranscriptionTiming(started_at, None, time.time())
+                )
+            )
+    finally:
+        try:
+            if not machine.terminal:
+                await machine.cancel(
+                    CancellationReason.USER_ABORT,
+                    TranscriptionTiming(started_at, None, time.time()),
+                )
+        finally:
+            discard_input_ready(job.task_id)
+            for task in (job.context_prefetch, job.asr_warmup, job.polish_warmup):
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    task.add_done_callback(consume_detached_task)
+            job.context_prefetch = job.asr_warmup = job.polish_warmup = None
+            Cosmic.dictation.finish_sender(job)
 
-        if cancel_reason is not None:
-            if Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids:
+
+async def send_audio(*, job: DictationTask) -> None:
+    task_id = job.task_id
+    async with _sender(job) as machine:
+        recording = await _gather_audio_once(machine)
+        job.start_recognition()
+        if recording.cancelled:
+            if job.cancelled:
                 return
             now = time.time()
             await machine.cancel(
                 CancellationReason.INPUT_CANCELLED,
-                TranscriptionTiming(time_start or now, None, now),
+                TranscriptionTiming(recording.started_at or now, None, now),
             )
-            message_queued = True
             return
 
-        logger.debug("录音已结束 duration_s=%.2f task_id=%s", duration, task_id)
+        logger.debug(
+            "录音已结束 duration_s=%.2f task_id=%s", recording.duration, task_id
+        )
         with (
-            use_resolved_model(resolved_model)
-            if resolved_model is not None
+            use_resolved_model(recording.model)
+            if recording.model is not None
             else nullcontext()
         ):
             archive_task = asyncio.create_task(
                 _prepare_and_archive_recording(
-                    audio_concat=audio_concat,
-                    task_id=task_id,
-                    time_start=time_start,
-                    recording_mode=recording_mode,
+                    audio_concat=recording.audio,
+                    job=job,
+                    time_start=recording.started_at,
                 ),
                 name=f"recording_archive:{task_id}",
             )
-        polish_prefetch_task = getattr(Cosmic, "active_context_prefetch_task", None)
-        polish_warmup_task = getattr(Cosmic, "active_polish_warmup_task", None)
-
-        if streaming_session is not None:
-            try:
-                with _timed_realtime_step("streaming_session.finish"):
-                    realtime_result = await streaming_session.finish()
-            except Exception as exc:
-                log_exception(
-                    logger,
-                    "WARNING",
-                    "transcription.streaming_finish_failed",
-                    "流式转录失败，正在尝试回退到文件转录",
-                    exc,
-                    task_id=task_id,
-                )
-            else:
-                if Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids:
-                    return
-                can_file_fallback = bool(
-                    resolved_model is not None
-                    and InputMode.FILE_UPLOAD in resolved_model.input_modes
-                )
-                if realtime_result.outcome.value in {"success", "cancelled"} or (
-                    not can_file_fallback
-                    and realtime_result.outcome.value in {"empty", "failure"}
-                ):
-                    with _timed_realtime_step("queue_final_result"):
-                        await machine.emit_result(
-                            realtime_result,
-                            recording_stopped_at=record_stop,
-                            audio_duration_seconds=duration,
-                            submitted_audio_duration_seconds=duration,
-                            polish_prefetch_task=(
-                                polish_prefetch_task
-                                if realtime_result.text
-                                and should_polish_text(realtime_result.text)
-                                else None
-                            ),
-                            polish_warmup_task=(
-                                polish_warmup_task
-                                if realtime_result.text
-                                and should_polish_text(realtime_result.text)
-                                else None
-                            ),
-                        )
-                    if realtime_result.text and should_polish_text(
-                        realtime_result.text
-                    ):
-                        polish_prefetch_task = None
-                        Cosmic.active_context_prefetch_task = None
-                        Cosmic.active_polish_warmup_task = None
-                    message_queued = True
-                    await asyncio.shield(archive_task)
-                    return
-                # A retryable/non-terminal streaming failure is intentionally
-                # held inside orchestration while the file fallback runs.
-
-        if (
-            resolved_model is not None
-            and InputMode.FILE_UPLOAD not in resolved_model.input_modes
-        ):
-            raise RuntimeError(
-                f"模型 {resolved_model.ref.key} 的实时转写失败，且不支持文件上传回退"
-            )
-
-        if resolved_model is None:
-            raise RuntimeError("录音任务没有绑定转录模型")
-        await machine.begin_fallback()
-        with use_resolved_model(resolved_model):
-            original_payload = await asyncio.shield(archive_task)
-            prepared_payload, analysis = await _prepare_file_upload(
-                audio_concat,
-                original_payload,
-                trim_enabled=options.trim_long_pauses,
-                task_id=task_id,
-                options=options,
-            )
-            (
-                payload_bytes,
-                payload_mime,
-                encode_ms,
-                payload_sr,
-                payload_ch,
-            ) = prepared_payload
-
-        if analysis.changed and not _request_abandoned(task_id):
-            await _persist_trimmed_recording(prepared_payload, task_id, time_start)
-
-        if _request_abandoned(task_id):
-            return
-        if analysis.status is DetectionStatus.NO_SPEECH:
-            skipped_diagnostics = {
-                **analysis.diagnostics(),
-                "submitted_duration_seconds": 0.0,
-                "removed_duration_seconds": 0.0,
-                "request_skipped": True,
-            }
-            log_event(
-                logger,
-                "INFO",
-                "transcription.no_speech_skipped",
-                "未检测到语音，已保留完整录音并跳过 ASR；手动重试仍可提交",
-                task_id=task_id,
-                duration_seconds=duration,
-                audio_preprocessing=skipped_diagnostics,
-            )
-            now = time.time()
-            message_queued = await machine.emit_result(
-                TranscriptionResult.empty(
-                    TranscriptionTiming(time_start, None, now),
-                    transport={"audio_preprocessing": skipped_diagnostics},
-                )
-            )
-            return
-
-        message_queued = await _submit_payload(
-            payload_buf=io.BytesIO(payload_bytes),
-            payload_mime=payload_mime,
-            task_id=task_id,
-            time_start=time_start,
-            record_stop=record_stop,
-            t_finish_entry=t_finish_entry,
-            encode_ms=encode_ms,
-            payload_sr=payload_sr,
-            payload_ch=payload_ch,
-            duration=duration,
-            source="mic",
-            cache_retry_audio=False,
-            polish_prefetch_task=polish_prefetch_task,
-            polish_warmup_task=polish_warmup_task,
-            resolved_model=resolved_model,
-            preprocessing=analysis.diagnostics(),
-            machine=machine,
-        )
-        if message_queued:
-            polish_prefetch_task = None
-    except asyncio.CancelledError:
-        discard_input_ready(input_owner)
-        if not machine.terminal:
-            now = time.time()
-            message_queued = await machine.cancel(
-                CancellationReason.USER_ABORT,
-                TranscriptionTiming(started_at, None, now),
-            )
-        raise
-    except Exception as e:
-        discard_input_ready(input_owner)
-        _emit_status_overlay("hide")
-        log_exception(
-            logger,
-            "ERROR",
-            "transcription.orchestration_failed",
-            "转录流程执行失败",
-            e,
-            task_id=task_id,
-        )
-        if not machine.terminal:
-            now = time.time()
-            failure = TranscriptionFailure.create(
-                FailureCategory.INTERNAL,
-                FailureCode.INTERNAL_ERROR,
-                "转录处理失败，请稍后重试",
-                retryable=False,
-                provider_code=type(e).__name__,
-            )
-            await machine.emit_result(
-                TranscriptionResult.failure(
-                    failure,
-                    TranscriptionTiming(now, None, now),
-                )
-            )
-            message_queued = True
-    finally:
-        if not machine.terminal and (
-            Cosmic.abandon_requested or task_id in Cosmic.abandoned_task_ids
-        ):
-            now = time.time()
-            message_queued = await machine.cancel(
-                CancellationReason.USER_ABORT,
-                TranscriptionTiming(started_at, None, now),
-            )
-        if archive_task is not None:
+        Cosmic.dictation.track_archive(job, archive_task)
+        try:
+            await _recognize_recording(machine, recording, archive_task)
+        finally:
             try:
                 await asyncio.shield(archive_task)
             except asyncio.CancelledError:
                 # ``to_thread`` work cannot be stopped once started.  Let its
                 # atomic write finish and always retrieve its result so a
                 # cancelled send cannot leak an unobserved task exception.
-                archive_task.add_done_callback(_consume_background_task_result)
+                archive_task.add_done_callback(consume_detached_task)
             except Exception as exc:
                 log_exception(
                     logger,
@@ -1147,46 +934,129 @@ async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
                     exc,
                     task_id=task_id,
                 )
-        if polish_prefetch_task is not None and not polish_prefetch_task.done():
-            polish_prefetch_task.cancel()
-        if getattr(Cosmic, "active_task_id", None) == task_id and not message_queued:
-            Cosmic.active_task_id = None
-        if getattr(Cosmic, "active_send_task", None) is asyncio.current_task():
-            Cosmic.active_send_task = None
-        for attr_name in (
-            "active_context_prefetch_task",
-            "active_asr_warmup_task",
-            "active_polish_warmup_task",
-        ):
-            active = getattr(Cosmic, attr_name, None)
-            if active is not None and not active.done():
-                active.cancel()
-                active.add_done_callback(_consume_detached_task)
-            setattr(Cosmic, attr_name, None)
-        if task_id in Cosmic.abandoned_task_ids and not message_queued:
-            Cosmic.abandoned_task_ids.discard(task_id)
-            Cosmic.abandon_requested = False
-        Cosmic.transcribe_busy = False
 
 
-async def retry_latest_audio(recording: RetryRecording | None = None) -> None:
-    recording = recording or get_latest_recording()
-    if recording is None:
-        logger.warning("没有可重试的最近录音")
+async def _recognize_recording(
+    machine: TranscriptionTaskMachine,
+    recording: CapturedRecording,
+    archive_task: asyncio.Task[EncodedAudio],
+) -> None:
+    job = machine.job
+    task_id = job.task_id
+    resolved_model = recording.model
+    streaming_session = recording.streaming_session
+    if streaming_session is not None:
+        try:
+            with _timed_realtime_step("streaming_session.finish"):
+                realtime_result = await streaming_session.finish()
+        except Exception as exc:
+            log_exception(
+                logger,
+                "WARNING",
+                "transcription.streaming_finish_failed",
+                "流式转录失败，正在尝试回退到文件转录",
+                exc,
+                task_id=task_id,
+            )
+        else:
+            if job.cancelled:
+                return
+            can_file_fallback = bool(
+                resolved_model is not None
+                and InputMode.FILE_UPLOAD in resolved_model.input_modes
+            )
+            if realtime_result.outcome in {
+                TranscriptionOutcome.SUCCESS,
+                TranscriptionOutcome.CANCELLED,
+            } or (
+                not can_file_fallback
+                and realtime_result.outcome
+                in {TranscriptionOutcome.EMPTY, TranscriptionOutcome.FAILURE}
+            ):
+                with _timed_realtime_step("queue_final_result"):
+                    await _publish_result(
+                        machine,
+                        realtime_result,
+                        recording.stopped_at,
+                        recording.duration,
+                        recording.duration,
+                    )
+                return
+            # A retryable/non-terminal streaming failure is intentionally
+            # held inside orchestration while the file fallback runs.
+
+    if (
+        resolved_model is not None
+        and InputMode.FILE_UPLOAD not in resolved_model.input_modes
+    ):
+        raise RuntimeError(
+            f"模型 {resolved_model.ref.key} 的实时转写失败，且不支持文件上传回退"
+        )
+
+    if resolved_model is None:
+        raise RuntimeError("录音任务没有绑定转录模型")
+    await machine.begin_fallback()
+    with use_resolved_model(resolved_model):
+        original_payload = await asyncio.shield(archive_task)
+        prepared_payload, analysis = await _prepare_file_upload(
+            recording.audio,
+            original_payload,
+            job=job,
+            options=recording.options,
+        )
+
+    if analysis.changed and not job.cancelled:
+        await _persist_trimmed_recording(prepared_payload, job, recording.started_at)
+
+    if job.cancelled:
         return
-    latest_path = recording.path
-    task_id = str(uuid.uuid1())
-    with capture_lock:
-        Cosmic.recording_owner = task_id
-        Cosmic.abandon_requested = False
-    machine = TranscriptionTaskMachine(
-        task_id, Cosmic.queue_out, recording_mode=recording.mode
-    )
-    await machine.begin()
-    get_tsf_speech_tip_bridge().reset_route_log()
+    if analysis.status is DetectionStatus.NO_SPEECH:
+        skipped_diagnostics = {
+            **analysis.diagnostics(),
+            "submitted_duration_seconds": 0.0,
+            "removed_duration_seconds": 0.0,
+            "request_skipped": True,
+        }
+        log_event(
+            logger,
+            "INFO",
+            "transcription.no_speech_skipped",
+            "未检测到语音，已保留完整录音并跳过 ASR；手动重试仍可提交",
+            task_id=task_id,
+            duration_seconds=recording.duration,
+            audio_preprocessing=skipped_diagnostics,
+        )
+        now = time.time()
+        await machine.emit_result(
+            TranscriptionResult.empty(
+                TranscriptionTiming(recording.started_at, None, now),
+                transport={"audio_preprocessing": skipped_diagnostics},
+            )
+        )
+        return
 
-    try:
-        Cosmic.transcribe_busy = True
+    await _submit_payload(
+        upload=FileUpload(
+            audio=prepared_payload,
+            started_at=recording.started_at,
+            stopped_at=recording.stopped_at,
+            finish_received_at=recording.finish_received_at,
+            duration=recording.duration,
+            preprocessing=analysis.diagnostics(),
+        ),
+        resolved_model=resolved_model,
+        machine=machine,
+    )
+
+
+async def retry_latest_audio(recording: RetryRecording, *, job: DictationTask) -> None:
+    task_id = job.task_id
+    async with _sender(job) as machine:
+        if not job.retry or job.mode != recording.mode:
+            raise ValueError("Retry must preserve the archived recording mode")
+        latest_path = job.recording_path = recording.path
+        if job.cancelled:
+            return
         from src.infra.config import ClientConfig, postprocessing_snapshot
 
         settings = ClientConfig.model_validate(postprocessing_snapshot())
@@ -1197,23 +1067,23 @@ async def retry_latest_audio(recording: RetryRecording | None = None) -> None:
             settings.boundary_silence_ms,
             settings.auto_speed,
         )
-        trim_enabled = retry_options.trim_long_pauses
-        process_enabled = trim_enabled or retry_options.auto_speed > 1.0
+        process_enabled = (
+            retry_options.trim_long_pauses or retry_options.auto_speed > 1.0
+        )
         payload_bytes = await asyncio.to_thread(latest_path.read_bytes)
         if not payload_bytes:
-            logger.warning("最近录音缓存为空，无法重试")
-            return
+            raise ValueError("最近录音缓存为空，无法重试")
 
         now = time.time()
-        payload_mime = mime_for_path(latest_path)
+        encoded = EncodedAudio(
+            payload_bytes, mime_for_path(latest_path), 0.0, None, None
+        )
         logger.info("重试最近请求 path=%s task_id=%s", latest_path.name, task_id)
         from src.provider.provider_config import provider_manager
 
         resolved_model = provider_manager.resolve_model()
         preprocessing = None
         duration = 0.0
-        encode_ms = 0.0
-        payload_sr = payload_ch = None
         if not process_enabled:
             try:
                 audio = await asyncio.to_thread(decode_recording, latest_path)
@@ -1233,26 +1103,21 @@ async def retry_latest_audio(recording: RetryRecording | None = None) -> None:
                 with use_resolved_model(resolved_model):
                     prepared, analysis = await _prepare_file_upload(
                         audio,
-                        (payload_bytes, payload_mime, 0.0, 48000, 1),
-                        trim_enabled=trim_enabled,
-                        task_id=task_id,
+                        encoded,
+                        job=job,
                         options=retry_options,
                     )
-                payload_bytes, payload_mime, encode_ms, payload_sr, payload_ch = (
-                    prepared
-                )
+                encoded = prepared
                 preprocessing = analysis.diagnostics()
                 preprocessing["explicit_retry"] = True
                 duration = analysis.original_duration_seconds
-                if not analysis.changed:
-                    payload_sr = payload_ch = None
-                elif not _request_abandoned(task_id):
+                if analysis.changed and not job.cancelled:
                     try:
                         await _complete_file_io(
                             write_optional_trimmed_recording,
                             latest_path,
-                            payload_bytes,
-                            payload_mime,
+                            encoded.data,
+                            encoded.mime,
                         )
                     except Exception as exc:
                         log_exception(
@@ -1274,44 +1139,14 @@ async def retry_latest_audio(recording: RetryRecording | None = None) -> None:
                     task_id=task_id,
                 )
         await _submit_payload(
-            payload_buf=io.BytesIO(payload_bytes),
-            payload_mime=payload_mime,
-            task_id=task_id,
-            time_start=now,
-            record_stop=now,
-            t_finish_entry=now,
-            encode_ms=encode_ms,
-            payload_sr=payload_sr,
-            payload_ch=payload_ch,
-            duration=duration,
-            source="retry",
-            cache_retry_audio=False,
+            upload=FileUpload(
+                audio=encoded,
+                started_at=now,
+                stopped_at=now,
+                finish_received_at=now,
+                duration=duration,
+                preprocessing=preprocessing,
+            ),
             resolved_model=resolved_model,
-            preprocessing=preprocessing,
             machine=machine,
         )
-    except Exception as e:
-        log_exception(
-            logger,
-            "ERROR",
-            "transcription.retry_failed",
-            "重试最近录音失败",
-            e,
-            task_id=task_id,
-        )
-        if not machine.terminal:
-            now = time.time()
-            await machine.emit_result(
-                TranscriptionResult.failure(
-                    TranscriptionFailure.create(
-                        FailureCategory.INTERNAL,
-                        FailureCode.INTERNAL_ERROR,
-                        "重试转录失败，请稍后再试",
-                        retryable=False,
-                        provider_code=type(e).__name__,
-                    ),
-                    TranscriptionTiming(now, None, now),
-                )
-            )
-    finally:
-        Cosmic.transcribe_busy = False

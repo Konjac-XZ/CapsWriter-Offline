@@ -105,7 +105,7 @@ def make_bridge_correction_case(
     def make(process_name: str) -> BridgeCorrectionCase:
         updates: list[tuple[str, str]] = []
         monkeypatch.setattr(
-            "src.polish.llm_polish.update_finalized_text",
+            "src.polish.history.update_finalized_text",
             lambda session_id, text: updates.append((session_id, text)) or True,
         )
         broker = _FakeBroker(process_name=process_name)

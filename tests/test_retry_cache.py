@@ -12,6 +12,7 @@ import asyncio
 import numpy as np
 
 from src.audio import send_audio
+from src.pipeline.dictation import DictationTask
 from src.audio import retry_cache
 from src.audio import control_requests
 from src.transcribe.openai import openai_transcribe_audio
@@ -306,12 +307,12 @@ class RetryCacheTest(unittest.TestCase):
             result = asyncio.run(
                 send_audio._prepare_and_archive_recording(
                     audio_concat=np.ones((1, 1), dtype=np.float32),
-                    task_id="fallback",
+                    job=DictationTask("fallback", RecordingMode.POLISH),
                     time_start=1.0,
                 )
             )
 
-        self.assertEqual(result[:2], (b"wav", "audio/wav"))
+        self.assertEqual((result.data, result.mime), (b"wav", "audio/wav"))
         write.assert_called_once_with(
             b"wav", "audio/wav", task_id="fallback", recorded_at=1.0
         )
@@ -329,7 +330,7 @@ class RetryCacheTest(unittest.TestCase):
             task = asyncio.create_task(
                 send_audio._prepare_and_archive_recording(
                     audio_concat=np.zeros((1, 1), dtype=np.float32),
-                    task_id="worker",
+                    job=DictationTask("worker", RecordingMode.POLISH),
                     time_start=0.0,
                 )
             )

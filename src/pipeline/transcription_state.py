@@ -7,6 +7,7 @@ import logging
 from enum import StrEnum
 from typing import Any, Mapping
 
+from src.pipeline.dictation import DictationTask
 from src.provider.domain import (
     CancellationReason,
     RevisionStability,
@@ -16,7 +17,6 @@ from src.provider.domain import (
     TranscriptionTiming,
 )
 from src.transcribe.events import (
-    RecordingMode,
     TranscriptionCancelledEvent,
     TranscriptionEmptyEvent,
     TranscriptionEvent,
@@ -54,20 +54,22 @@ class TranscriptionTaskMachine:
 
     def __init__(
         self,
-        task_id: str,
+        job: DictationTask,
         queue: asyncio.Queue[TranscriptionEvent],
         *,
         model: Mapping[str, Any] | None = None,
-        recording_mode: RecordingMode = RecordingMode.POLISH,
     ) -> None:
-        self.task_id = task_id
+        self.job = job
         self._queue = queue
         self._model = dict(model or {})
-        self._recording_mode = recording_mode
         self._state = TranscriptionTaskState.CREATED
         self._last_revision = ""
         self._first_revision_at: float | None = None
         self._lock = asyncio.Lock()
+
+    @property
+    def task_id(self) -> str:
+        return self.job.task_id
 
     @property
     def state(self) -> TranscriptionTaskState:
@@ -153,12 +155,12 @@ class TranscriptionTaskMachine:
             model = dict(result.model) or self._model
             event: TranscriptionEvent
             if result.outcome is TranscriptionOutcome.SUCCESS:
-                self._state = TranscriptionTaskState.SUCCEEDED
+                terminal_state = TranscriptionTaskState.SUCCEEDED
                 event = TranscriptionFinalEvent(
                     task_id=self.task_id,
                     model=model,
                     text=result.text,
-                    recording_mode=self._recording_mode,
+                    recording_mode=self.job.mode,
                     timing=result.timing,
                     recording_stopped_at=recording_stopped_at,
                     audio_duration_seconds=audio_duration_seconds,
@@ -172,12 +174,12 @@ class TranscriptionTaskMachine:
                     polish_warmup_task=polish_warmup_task,
                 )
             elif result.outcome is TranscriptionOutcome.EMPTY:
-                self._state = TranscriptionTaskState.EMPTY
+                terminal_state = TranscriptionTaskState.EMPTY
                 event = TranscriptionEmptyEvent(
                     task_id=self.task_id, model=model, timing=result.timing
                 )
             elif result.outcome is TranscriptionOutcome.FAILURE:
-                self._state = TranscriptionTaskState.FAILED
+                terminal_state = TranscriptionTaskState.FAILED
                 event = TranscriptionFailureEvent(
                     task_id=self.task_id,
                     model=model,
@@ -185,7 +187,7 @@ class TranscriptionTaskMachine:
                     timing=result.timing,
                 )
             else:
-                self._state = TranscriptionTaskState.CANCELLED
+                terminal_state = TranscriptionTaskState.CANCELLED
                 event = TranscriptionCancelledEvent(
                     task_id=self.task_id,
                     model=model,
@@ -193,6 +195,9 @@ class TranscriptionTaskMachine:
                     timing=result.timing,
                 )
             await self._queue.put(event)
+            # A cancelled, blocked put did not hand off ownership to the receiver.
+            self._state = terminal_state
+            self.job.asr_text = result.text or ""
             return True
 
     async def cancel(

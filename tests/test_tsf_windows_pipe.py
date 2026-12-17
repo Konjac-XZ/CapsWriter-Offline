@@ -10,6 +10,9 @@ from pathlib import Path
 
 import pytest
 
+from src.pipeline.dictation import DictationTask
+from src.transcribe.events import RecordingMode
+
 from src.polish.active_textbox_state import ActiveTextBoxState
 from src.tsf_ipc.protocol import Frame, Operation, Status
 from src.tsf_ipc.windows_pipe import (
@@ -564,9 +567,9 @@ def test_multi_client_recovery_failure_suppresses_final_delivery(
             )
         assert not await task
         assert bridge._acquisition_uncertain
-        assert await pipeline._deliver_final(bridge, "new", "final") is (
-            pipeline.DeliveryOutcome.SUPPRESSED
-        )
+        assert await pipeline._deliver_final(
+            bridge, DictationTask("new", RecordingMode.POLISH), "final"
+        ) is (pipeline.DeliveryOutcome.SUPPRESSED)
 
     asyncio.run(exercise())
 

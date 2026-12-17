@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 
+from src.transcribe.events import RecordingMode
+from src.pipeline.dictation import DictationTask
 from src.audio import send_audio
 from src.infra.cosmic import Cosmic
 from src.provider.domain import InputMode, ModelRef, ResolvedModel
@@ -64,31 +66,20 @@ def test_cancelled_transcription_preserves_archive_and_bound_model(
 
         now = time.time()
         monkeypatch.setattr(Cosmic, "queue_out", asyncio.Queue(), raising=False)
-        for name, value in (
-            ("abandon_requested", False),
-            ("abandoned_task_ids", set()),
-            ("active_context_prefetch_task", None),
-            ("active_polish_warmup_task", None),
-            ("active_asr_warmup_task", None),
-            ("active_send_task", None),
-            ("active_task_id", None),
-            ("transcribe_busy", False),
-        ):
-            monkeypatch.setattr(Cosmic, name, value)
+
         monkeypatch.setattr(send_audio, "get_tsf_speech_tip_bridge", lambda: Mock())
         monkeypatch.setattr(
             send_audio,
             "_gather_audio_once",
             AsyncMock(
-                return_value=(
-                    np.zeros((48000, 1), dtype=np.float32),
-                    1.0,
-                    now - 1,
-                    now,
-                    now,
-                    None,
-                    None,
-                    bound,
+                return_value=send_audio.CapturedRecording(
+                    audio=np.zeros((48000, 1), dtype=np.float32),
+                    duration=1.0,
+                    started_at=now - 1,
+                    stopped_at=now,
+                    finish_received_at=now,
+                    model=bound,
+                    options=send_audio.RecordingOptions(False),
                 )
             ),
         )
@@ -99,7 +90,9 @@ def test_cancelled_transcription_preserves_archive_and_bound_model(
         monkeypatch.setattr(send_audio, "write_recording_archive", store)
         submit = AsyncMock(return_value=True)
         monkeypatch.setattr(send_audio, "_submit_payload", submit)
-        task = asyncio.create_task(send_audio.send_audio())
+        job = Cosmic.dictation.claim(RecordingMode.POLISH)
+        assert job
+        task = asyncio.create_task(send_audio.send_audio(job=job))
         try:
             await asyncio.wait_for(encoding_started.wait(), 2)
             if cancel_stage == "writing":
@@ -153,21 +146,18 @@ def test_streaming_start_failure_keeps_file_fallback_even_if_cleanup_fails(
     )
     monkeypatch.setattr(send_audio, "_create_streaming_session", factory)
     monkeypatch.setattr(send_audio, "log_exception", Mock())
-    for name in (
-        "active_context_prefetch_task",
-        "active_polish_warmup_task",
-        "active_asr_warmup_task",
-    ):
-        monkeypatch.setattr(Cosmic, name, None)
+    machine = send_audio.TranscriptionTaskMachine(
+        DictationTask("task", RecordingMode.POLISH), asyncio.Queue()
+    )
 
     async def scenario():
         try:
             if failure_stage == "cancellation":
                 with pytest.raises(asyncio.CancelledError):
-                    await send_audio._open_recording_session("task", 1.0, Mock())
+                    await send_audio._open_recording_session(1.0, machine)
             else:
                 model, streaming = await send_audio._open_recording_session(
-                    "task", 1.0, Mock()
+                    1.0, machine
                 )
                 assert model is bound
                 assert streaming is None
@@ -178,9 +168,9 @@ def test_streaming_start_failure_keeps_file_fallback_even_if_cleanup_fails(
                 *[
                     task
                     for task in (
-                        Cosmic.active_context_prefetch_task,
-                        Cosmic.active_polish_warmup_task,
-                        Cosmic.active_asr_warmup_task,
+                        machine.job.context_prefetch,
+                        machine.job.polish_warmup,
+                        machine.job.asr_warmup,
                     )
                     if task is not None
                 ]

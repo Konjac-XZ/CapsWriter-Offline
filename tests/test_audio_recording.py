@@ -28,7 +28,7 @@ def test_stop_waits_for_accepted_callback_and_preserves_queue_order(monkeypatch)
         monkeypatch.setattr(Cosmic, "first_audio_seen", True)
         monkeypatch.setattr(recording, "_recording_id", None)
         monkeypatch.setattr(stream, "update_latest_level", lambda *_: None)
-        recording.begin_recording(time.time())
+        recording.begin_recording(time.time(), task_id="capture")
         audio = np.full((800, 2), 0.25, dtype=np.float32).view(PausedAudio)
         callback = asyncio.create_task(
             asyncio.to_thread(
@@ -49,7 +49,7 @@ def test_stop_waits_for_accepted_callback_and_preserves_queue_order(monkeypatch)
         await asyncio.sleep(0)
         items = [queue.get_nowait() for _ in range(3)]
         assert [item["type"] for item in items] == ["begin", "data", "finish"]
-        assert len({item["recording_id"] for item in items}) == 1
+        assert {item["recording_id"] for item in items} == {"capture"}
         np.testing.assert_array_equal(items[1]["data"], np.full((800, 1), 0.25))
         stream.record_callback(audio, 800, None, sd.CallbackFlags())
         assert queue.empty()

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from typing import Any
 import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import httpx
+
+from src.infra.async_submission import consume_detached_task
+
+logger = logging.getLogger("capswriter.transport_warmup")
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,6 +26,43 @@ class TransportWarmupResult:
     @classmethod
     def unsupported(cls) -> "TransportWarmupResult":
         return cls(False, False, 0.0)
+
+
+async def cancel_warmup_before_request(
+    task: asyncio.Task[Any] | None,
+    *,
+    stage: str,
+) -> None:
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+        task.add_done_callback(consume_detached_task)
+        logger.debug("Transport warm-up yielded to real request stage=%s", stage)
+        # Give cancellation one event-loop turn to release any connection-pool
+        # lease without waiting for a network timeout.
+        await asyncio.sleep(0)
+        return
+    try:
+        result = task.result()
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        logger.debug(
+            "Transport warm-up failed stage=%s error_type=%s",
+            stage,
+            type(exc).__name__,
+        )
+        return
+    if isinstance(result, TransportWarmupResult):
+        logger.debug(
+            "Transport warm-up completed stage=%s supported=%s completed=%s elapsed_ms=%.1f error_type=%s",
+            stage,
+            result.supported,
+            result.completed,
+            result.elapsed_ms,
+            result.error_type,
+        )
 
 
 def origin_url(value: str) -> str:

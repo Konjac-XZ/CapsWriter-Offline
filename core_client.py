@@ -71,10 +71,10 @@ from src.audio.retry_cache import (
     read_retry_request,
     RetryClaimState,
 )
-from src.audio.send_audio import retry_latest_audio
+from src.audio.retry_request import start_retry
 from src.audio.level_publisher import publish_overlay_levels
 from src.audio.stream import stream_close, watch_default_input
-from src.polish.llm_polish import clear_finalized_history
+from src.polish.history import clear_finalized_history
 from src.personalization.reflection import run_reflection_worker
 from src.polish.vision_context import (
     start_vision_context_service,
@@ -175,7 +175,6 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
         "abandon": _request_id(read_abandon_request()),
         "clear_history": _request_id(read_clear_history_request()),
     }
-    retry_task: asyncio.Task | None = None
     change_signal = AsyncFileChangeSignal(
         asyncio.get_running_loop(),
         (RETRY_REQUEST_PATH, ABANDON_REQUEST_PATH, CLEAR_HISTORY_REQUEST_PATH),
@@ -206,26 +205,21 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                 ):
                     handled_request = True
                     last_request_ids["retry"] = retry_request_id
-                    if Cosmic.on or getattr(Cosmic, "transcribe_busy", False):
-                        log_event(
-                            _LOGGER,
-                            "WARNING",
-                            "transcription.retry_deferred",
-                            "当前正在识别，稍后再重试",
-                        )
-                    elif retry_task is not None and not retry_task.done():
-                        log_event(
-                            _LOGGER,
-                            "WARNING",
-                            "transcription.retry_already_running",
-                            "当前已有重试请求正在进行",
-                        )
-                    elif _request_claimed(
+                    if _request_claimed(
                         claim_retry_request(retry_request_id), RetryClaimState.CLAIMED
                     ):
-                        retry_task = supervisor.start_one_shot(
-                            f"retry_request:{retry_request_id}", retry_latest_audio()
-                        )
+                        try:
+                            start_retry(
+                                f"retry_request:{retry_request_id}",
+                                supervisor=supervisor,
+                            )
+                        except RuntimeError as exc:
+                            log_event(
+                                _LOGGER,
+                                "WARNING",
+                                "transcription.retry_deferred",
+                                str(exc),
+                            )
 
                 abandon_request_id = _request_id(read_abandon_request())
                 if (

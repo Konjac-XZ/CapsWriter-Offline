@@ -25,11 +25,11 @@ from src.infra.config import config as Config
 from src.infra.gui_output import gui_event
 from src.infra.my_status import Status
 from src.infra.runtime_logging import log_event
+from src.pipeline.dictation import DictationTask
 from src.polish.context_settings import toggle_textbox_context_enabled
 from src.transcribe.events import RecordingMode
 
 _LOGGER = logging.getLogger("capswriter.keyboard.shortcut_handler")
-task: Any | None = None
 status = Status("开始录音", spinner="point")
 unpause_needed = False
 record_shortcut_pressed = False
@@ -89,42 +89,19 @@ def _timed_step(name: str):
         )
 
 
-def _task_is_running(task_obj: Any) -> bool:
-    try:
-        return task_obj is not None and not task_obj.done()
-    except Exception:
-        return False
-
-
-def _has_unfinished_nonrecording_task() -> bool:
-    if Cosmic.on:
-        return False
-    return (
-        bool(getattr(Cosmic, "active_task_id", None))
-        or bool(getattr(Cosmic, "transcribe_busy", False))
-        or _task_is_running(task)
-        or _task_is_running(getattr(Cosmic, "active_send_task", None))
-        or _task_is_running(getattr(Cosmic, "active_polish_task", None))
-    )
-
-
-def _show_processing_if_unfinished() -> None:
-    # Run on the asyncio thread alongside result handling. If the previous
-    # terminal event already hid its overlay, do not bring it back.
-    if _has_unfinished_nonrecording_task():
+def _show_processing_if_unfinished(job: DictationTask) -> None:
+    # Delivery may have hidden the overlay while its sender still archives audio.
+    if Cosmic.dictation.current is job and not job.result_done and not job.cancelled:
         _emit_status_overlay("show", "transcribing")
 
 
-def _cancel_async_task(task_obj: Any) -> None:
-    if not _task_is_running(task_obj):
+def _cancel_async_task(task_obj: asyncio.Task[Any] | None) -> None:
+    if task_obj is None or task_obj.done():
         return
     try:
-        if Cosmic.loop is not None:
-            Cosmic.loop.call_soon_threadsafe(task_obj.cancel)
-        else:
-            task_obj.cancel()
-    except Exception:
-        pass
+        task_obj.get_loop().call_soon_threadsafe(task_obj.cancel)
+    except RuntimeError:
+        _LOGGER.debug("取消任务时事件循环已关闭", exc_info=True)
 
 
 def _safe_session_process_name(session) -> str | None:
@@ -158,17 +135,6 @@ def _emit_status_overlay(
         gui_event("status_overlay", **payload)
     except Exception:
         pass
-
-
-def _active_provider_uses_streaming_input() -> bool:
-    try:
-        from src.provider.provider_config import provider_manager
-        from src.provider.domain import InputMode
-
-        model = provider_manager.get_active_model()
-        return model is not None and model.input_mode is InputMode.LIVE_AUDIO
-    except Exception:
-        return False
 
 
 def shortcut_correct(e: keyboard.KeyboardEvent, shortcut: str | None = None):
@@ -230,56 +196,51 @@ def unmute_all_sessions() -> None:
     _debug_log(f"unmute:sessions total={len(volumes)} unmuted={unmuted_count}")
 
 
+async def _run_sender(job: DictationTask) -> None:
+    from src.audio.recording import capture_lock, recording_id
+
+    def stop_if_still_capturing() -> None:
+        # A finish or a replacement may already be ahead of us on the worker.
+        with capture_lock:
+            if recording_id() != job.task_id:
+                return
+        cancel_task()
+
+    try:
+        await send_audio(job=job)
+    finally:
+        # A sender can fail before it receives a finish/cancel marker. Restore
+        # the microphone and media on the same COM worker that started them.
+        with capture_lock:
+            still_capturing = recording_id() == job.task_id
+        if still_capturing:
+            queue_recording_action(stop_if_still_capturing)
+
+
+def _submit_sender(job: DictationTask, loop: asyncio.AbstractEventLoop) -> bool:
+    submitted = None
+    try:
+        submitted = submit_coroutine_threadsafe(
+            _run_sender(job), loop, operation="shortcut.send_audio"
+        )
+        return submitted is not None
+    finally:
+        if submitted is None:
+            # No sender will consume this recording or release the reservation.
+            try:
+                if Cosmic.on:
+                    cancel_task()
+            finally:
+                Cosmic.dictation.abort_start(job)
+
+
 def launch_task(
     recording_mode: RecordingMode = RecordingMode.POLISH,
     *,
     feedback_id: str | None = None,
 ):
-    global task, unpause_needed
+    global unpause_needed
     action_start = time.perf_counter()
-    with _timed_step("launch:abandon_unfinished_check"):
-        if _has_unfinished_nonrecording_task():
-            # The previous recording has already stopped, but its single
-            # queue consumer is still committing realtime audio or polishing
-            # the result. Starting another consumer here lets the two tasks
-            # split begin/data/finish messages and leaves one task without a
-            # bound model. Keep the current task intact until it publishes its
-            # final result.
-            loop = Cosmic.loop
-            if loop is not None and loop.is_running():
-                loop.call_soon_threadsafe(_show_processing_if_unfinished)
-            else:
-                _show_processing_if_unfinished()
-            log_event(
-                _LOGGER,
-                "WARNING",
-                "transcription.start_deferred",
-                "上一条录音仍在处理中，请稍候",
-            )
-            return
-
-    Cosmic.abandon_requested = False
-    Cosmic.active_task_id = None
-    feedback_fields = {"feedback_id": feedback_id} if feedback_id else {}
-    # 开始任务时播放提示音
-    if Config.play_start_music:
-        with _timed_step("launch:play_start_music_import"):
-            from src.keyboard.play_music import play_feedback_sound
-
-        with _timed_step("launch:play_start_music"):
-            play_feedback_sound(
-                "start",
-                Config.start_music_path,
-                Config.start_music_volume,
-                **feedback_fields,
-            )
-
-    # 记录开始时间
-    t1 = time.time()
-
-    # 将开始标志放入队列
-    if Cosmic.loop is None:
-        return
     from src.audio.recording import (
         begin_recording,
         capture_lock,
@@ -287,10 +248,32 @@ def launch_task(
         recording_id,
     )
 
+    loop = Cosmic.loop
+    # The shared audio queue permits only one consumer. Reserve it before
+    # feedback or stream startup so even an immediate Esc targets this job.
+    with capture_lock:
+        job = Cosmic.dictation.claim(recording_mode) if loop is not None else None
+        previous = Cosmic.dictation.current if job is None else None
+    if previous is not None and not Cosmic.on:
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(_show_processing_if_unfinished, previous)
+        else:
+            _show_processing_if_unfinished(previous)
+        log_event(
+            _LOGGER,
+            "WARNING",
+            "transcription.start_deferred",
+            "上一条录音仍在处理中，请稍候",
+        )
+    if job is None or loop is None:
+        return
+
+    feedback_fields = {"feedback_id": feedback_id} if feedback_id else {}
+
     def show_listening(expected_id: str, captured_at: float) -> None:
         with _recording_feedback_lock:
             with capture_lock:
-                if recording_id() != expected_id or Cosmic.abandon_requested:
+                if recording_id() != expected_id or job.cancelled:
                     return
             status.start()
             _emit_status_overlay("show", "listening", **feedback_fields)
@@ -306,10 +289,29 @@ def launch_task(
                 **feedback_fields,
             )
 
-    with _recording_feedback_lock:
-        with _timed_step("launch:queue_begin"):
-            begin_recording(t1, on_input_ready=show_listening)
-        _emit_status_overlay("show", "starting", **feedback_fields)
+    try:
+        if Config.play_start_music:
+            from src.keyboard.play_music import play_feedback_sound
+
+            with _timed_step("launch:play_start_music"):
+                play_feedback_sound(
+                    "start",
+                    Config.start_music_path,
+                    Config.start_music_volume,
+                    **feedback_fields,
+                )
+        t1 = time.time()
+        with _recording_feedback_lock:
+            with _timed_step("launch:queue_begin"):
+                begin_recording(t1, task_id=job.task_id, on_input_ready=show_listening)
+            _emit_status_overlay("show", "starting", **feedback_fields)
+    except Exception:
+        try:
+            if Cosmic.on:
+                end_recording("cancel", time.time())
+        finally:
+            Cosmic.dictation.abort_start(job)
+        raise
 
     try:
         with _timed_step("launch:stream_start"):
@@ -339,11 +341,10 @@ def launch_task(
         # Always consume the queued begin/data/cancel messages, including when
         # stream startup failed, so they cannot leak into the next recording.
         with _timed_step("launch:create_send_audio_task"):
-            task = submit_coroutine_threadsafe(
-                send_audio(recording_mode),
-                Cosmic.loop,
-                operation="shortcut.send_audio",
-            )
+            submitted = _submit_sender(job, loop)
+
+    if not submitted:
+        return
 
     # 录音时静音其他音频播放
     if Config.mute_other_audio:
@@ -393,23 +394,16 @@ def cancel_task():
     _debug_log(f"cancel end total={total_ms:.1f}ms", force=total_ms >= _DEBUG_SLOW_MS)
 
 
-def _signal_abandon_current_task() -> None:
+def _signal_abandon_current_task() -> str | None:
     """Make cancellation visible immediately, without waiting for Core Audio."""
-    Cosmic.abandon_requested = True
-    active_task_id = getattr(Cosmic, "active_task_id", None)
-    if active_task_id:
-        Cosmic.abandoned_task_ids.add(str(active_task_id))
-
-    task_attrs = ["active_polish_task"]
+    job = Cosmic.dictation.current
+    if job is None:
+        return None
+    job.request_cancel()
+    _cancel_async_task(job.processor)
     if not Cosmic.on:
-        task_attrs.append("active_send_task")
-    for attr_name in task_attrs:
-        _cancel_async_task(getattr(Cosmic, attr_name, None))
-
-
-def abandon_current_task() -> None:
-    _signal_abandon_current_task()
-    _restore_abandoned_recording()
+        _cancel_async_task(job.sender)
+    return job.task_id
 
 
 def _restore_abandoned_recording() -> None:
@@ -440,7 +434,6 @@ def _restore_abandoned_recording() -> None:
 
 
 def finish_task():
-    global task
     action_start = time.perf_counter()
 
     # 通知停止录音，关掉滚动条
@@ -593,16 +586,15 @@ async def run_recording_action(callback: Callable[[], None]) -> None:
 
 def request_abandon_current_task() -> Future[None]:
     """Cancel now; serialize restoration for this recording, even before submit."""
-    from src.audio.recording import capture_lock
+    from src.audio.recording import capture_lock, recording_id
 
     with capture_lock:
-        owner = Cosmic.recording_owner
-        _signal_abandon_current_task()
+        # A sender error can release the job before the microphone is stopped.
+        owner = _signal_abandon_current_task() or recording_id()
 
     def restore_audio() -> None:
-        # begin_recording publishes this identity before opening the stream;
-        # the consumer Future may not exist yet when Esc is pressed.
-        if Cosmic.recording_owner == owner:
+        # The sender may not have started yet, or may already be done.
+        if owner is not None and Cosmic.dictation.owner_id == owner:
             _restore_abandoned_recording()
 
     return queue_recording_action(restore_audio)
@@ -686,7 +678,7 @@ def escape_abort_handler(e: keyboard.KeyboardEvent) -> bool:
         return True
     if escape_abort_pressed:
         return False
-    if not Cosmic.on and not _has_unfinished_nonrecording_task():
+    if not Cosmic.on and not Cosmic.dictation.busy:
         return True
 
     escape_abort_pressed = True

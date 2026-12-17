@@ -113,7 +113,7 @@ def gui_protocol_enabled() -> bool:
 
 def get_last_request_result() -> str:
     """Return the latest available final text without exposing it in snapshots."""
-    live_result = Cosmic.last_request_final_text
+    live_result = Cosmic.dictation.latest.text
     if live_result.strip():
         return live_result
     items = load_finalized_history()
@@ -159,6 +159,7 @@ def build_service_snapshot() -> dict[str, object]:
     active_model, models = _model_snapshot()
     bridge = get_tsf_speech_tip_bridge()
     audio_levels = get_latest_audio_levels()
+    job = Cosmic.dictation.current
     daily_stats = get_today_input_usage()
     daily_input_count = daily_stats[0] if daily_stats is not None else 0
     daily_audio_duration = daily_stats[1] if daily_stats is not None else None
@@ -167,8 +168,8 @@ def build_service_snapshot() -> dict[str, object]:
         "service": {
             "process_id": os.getpid(),
             "recording": bool(Cosmic.on),
-            "transcribing": bool(getattr(Cosmic, "transcribe_busy", False)),
-            "active_task_id": getattr(Cosmic, "active_task_id", None),
+            "transcribing": job is not None,
+            "active_task_id": job.task_id if job else None,
         },
         "active_model": active_model,
         "models": models,
@@ -188,7 +189,7 @@ def build_service_snapshot() -> dict[str, object]:
             "average_dbfs": audio_levels[0] if audio_levels is not None else None,
             "peak_dbfs": audio_levels[1] if audio_levels is not None else None,
         },
-        "latest_request_metrics": dict(Cosmic.last_request_metrics),
+        "latest_request_metrics": dict(Cosmic.dictation.latest.metrics),
         "session_constraint": read_session_constraint(),
         "reflection": get_reflection_status_snapshot(),
         "tsf": bridge.get_status_snapshot(),
@@ -252,7 +253,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
             raise ValueError("enabled must be a boolean")
         return await asyncio.to_thread(update_trim_long_pauses, enabled)
     if command == "get_polish_history":
-        from src.polish.llm_polish import get_finalized_history
+        from src.polish.history import get_finalized_history
 
         return {"items": await asyncio.to_thread(get_finalized_history)}
     if command == "get_learned_rules":
@@ -426,24 +427,15 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
             raise ValueError(f"cannot set {ref.key} to {mode.value}")
         return {"model": ref.key, "mode": mode.value, "apply_mode": "next_recording"}
     if command == "reload_providers":
-        if Cosmic.on or bool(getattr(Cosmic, "transcribe_busy", False)):
+        if Cosmic.on or Cosmic.dictation.busy:
             raise RuntimeError("当前正在录音或识别，不能重载转录配置")
         await asyncio.to_thread(provider_manager.load_providers)
         active, models = await asyncio.to_thread(_model_snapshot)
         return {"active_model": active, "models": models}
     if command == "retry_latest":
-        if Cosmic.on or bool(getattr(Cosmic, "transcribe_busy", False)):
-            raise RuntimeError("当前正在录音或识别，不能重试最近录音")
+        from src.audio.retry_request import start_retry
 
-        from src.audio.retry_cache import get_latest_recording
-        from src.audio.send_audio import retry_latest_audio
-
-        recording = get_latest_recording()
-        if recording is None:
-            raise RuntimeError("没有可重试的最近录音")
-        asyncio.create_task(
-            retry_latest_audio(recording), name="native_gui_retry_latest"
-        )
+        start_retry("native_gui_retry_latest")
         return {"accepted": True}
     if command in {"get_latest_audio", "get_latest_wav"}:
         from src.audio.retry_cache import get_latest_playback_path
@@ -493,7 +485,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         queue_recording_action(toggle)
         return {"accepted": True, "queued": True}
     if command == "clear_history":
-        from src.polish.llm_polish import clear_finalized_history
+        from src.polish.history import clear_finalized_history
 
         cleared = await asyncio.to_thread(clear_finalized_history)
         if cleared is None:

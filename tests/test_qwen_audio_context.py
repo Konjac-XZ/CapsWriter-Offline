@@ -1,11 +1,12 @@
 import asyncio
-import io
 import time
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
+from src.transcribe.events import RecordingMode
+from src.pipeline.dictation import DictationTask
 from src.audio import send_audio
 from src.polish import llm_polish
 from src.polish import context_providers
@@ -313,10 +314,12 @@ def test_prepared_invisible_context_is_discarded(monkeypatch):
 def test_asr_history_records_even_when_polish_history_is_disabled(
     monkeypatch, tmp_path
 ):
+    from src.polish import history
+
     history_path = tmp_path / "finalized_history.json"
-    monkeypatch.setattr(llm_polish, "load_finalized_history", lambda: [])
+    monkeypatch.setattr(history, "load_finalized_history", lambda: [])
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "save_finalized_history",
         lambda items: (
             history_path.write_text(
@@ -325,20 +328,20 @@ def test_asr_history_records_even_when_polish_history_is_disabled(
             is not None
         ),
     )
-    monkeypatch.setattr(llm_polish, "_history_loaded", False)
-    llm_polish.clear_finalized_history()
+    monkeypatch.setattr(history, "_history_loaded", False)
+    history.clear_finalized_history()
     monkeypatch.setattr(
-        llm_polish,
+        history,
         "_cfg",
         lambda: {"history": {"enabled": False, "max_size": 5}},
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_history_settings", lambda: (True, 4))
+    monkeypatch.setattr(history, "_asr_history_settings", lambda: (True, 4))
 
-    llm_polish.record_finalized_text("第一条")
-    llm_polish.record_finalized_text("第二条")
+    history.record_finalized_text("第一条")
+    history.record_finalized_text("第二条")
 
-    assert llm_polish.get_asr_finalized_history() == ["第一条", "第二条"]
-    llm_polish.clear_finalized_history()
+    assert history.get_asr_finalized_history() == ["第一条", "第二条"]
+    history.clear_finalized_history()
 
 
 def test_asr_context_timeout_does_not_cancel_shared_capture(monkeypatch):
@@ -407,26 +410,22 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
     monkeypatch.setattr(send_audio, "transcribe_audio", fake_transcribe_audio)
 
     async def run_case():
-        send_audio.Cosmic.abandon_requested = False
-        send_audio.Cosmic.abandoned_task_ids.clear()
         send_audio.Cosmic.queue_out = asyncio.Queue()
-        machine = TranscriptionTaskMachine("context-test", send_audio.Cosmic.queue_out)
+        machine = TranscriptionTaskMachine(
+            DictationTask("context-test", RecordingMode.POLISH),
+            send_audio.Cosmic.queue_out,
+        )
         await machine.begin()
         context_task = asyncio.create_task(asyncio.sleep(0, result=marker))
+        machine.job.context_prefetch = context_task
         submitted = await send_audio._submit_payload(
-            payload_buf=io.BytesIO(b"wav"),
-            payload_mime="audio/wav",
-            task_id="context-test",
-            time_start=time.time() - 1,
-            record_stop=time.time(),
-            t_finish_entry=time.time(),
-            encode_ms=0.0,
-            payload_sr=16000,
-            payload_ch=1,
-            duration=1.0,
-            source="test",
-            cache_retry_audio=False,
-            polish_prefetch_task=context_task,
+            upload=send_audio.FileUpload(
+                audio=send_audio.EncodedAudio(b"wav", "audio/wav", 0.0, 16000, 1),
+                started_at=time.time() - 1,
+                stopped_at=time.time(),
+                finish_received_at=time.time(),
+                duration=1.0,
+            ),
             resolved_model=cast(
                 ResolvedModel,
                 SimpleNamespace(
