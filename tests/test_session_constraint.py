@@ -4,8 +4,8 @@ import pytest
 
 from src.infra import state_db
 from src.polish.active_textbox_state import ActiveTextBoxState
-from src.polish.llm_polish import (
-    _build_messages,
+from src.polish.prompt_builder import _build_messages
+from src.polish.context_rules import (
     _match_context_rules,
     _should_strip_trailing_sentence_punctuation,
 )

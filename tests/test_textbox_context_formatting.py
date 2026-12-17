@@ -6,8 +6,8 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from src.polish.llm_polish import (
-    _build_messages,
+from src.polish.prompt_builder import _build_messages
+from src.polish.textbox_formatting import (
     _estimate_context_tokens,
     _format_textbox_context,
     _insert_textbox_position_markers,
@@ -34,7 +34,7 @@ from src.polish.textbox_context import TextBoxContext
 def test_polish_request_warns_about_punctuation_immediately_after_caret(
     monkeypatch, text, caret, selection_end, source, caret_source, enabled, warn
 ):
-    from src.polish import llm_polish
+    from src.polish import config_cache, foreground, llm_polish, request_context
 
     cfg = {
         "enabled": True,
@@ -49,10 +49,12 @@ def test_polish_request_warns_about_punctuation_immediately_after_caret(
         selection_start=caret,
         selection_end=selection_end,
     )
-    monkeypatch.setattr(llm_polish, "_cfg", lambda: cfg)
-    monkeypatch.setattr(llm_polish, "_get_env", lambda _name, default=None: default)
-    monkeypatch.setattr(llm_polish, "get_recent_vision_context_summary", lambda: None)
-    monkeypatch.setattr(llm_polish, "get_finalized_history", lambda: [])
+    monkeypatch.setattr(config_cache, "get_polish_config", lambda: cfg)
+    monkeypatch.setattr(foreground, "_get_env", lambda _name, default=None: default)
+    monkeypatch.setattr(
+        request_context, "get_recent_vision_context_summary", lambda: None
+    )
+    monkeypatch.setattr(request_context, "get_finalized_history", lambda: [])
     monkeypatch.setattr("src.infra.user_lexicon.get_lexicon_user_message", lambda: None)
     monkeypatch.setattr(
         "src.polish.providers.litellm_provider.acompletion", _mock_acompletion
@@ -64,7 +66,7 @@ def test_polish_request_warns_about_punctuation_immediately_after_caret(
     )
     monkeypatch.setattr(_MockAsyncClient, "stream_error", None)
     monkeypatch.setattr(_MockAsyncClient, "sent_stream_json", None)
-    context = llm_polish._prepare_polish_request_context(
+    context = request_context._prepare_polish_request_context(
         captured_textbox_context=captured, textbox_context_prepared=True
     )
 
@@ -229,11 +231,9 @@ class TextboxContextFormattingTest(unittest.TestCase):
             selection_end=205,
         )
 
-        with patch(
-            "src.polish.llm_polish._cfg",
-            return_value={"textbox_context": {"truncate_marker": "[...]"}},
-        ):
-            text, truncated = _format_textbox_context(captured, 120)
+        text, truncated = _format_textbox_context(
+            captured, 120, tc_cfg={"truncate_marker": "[...]"}
+        )
 
         self.assertTrue(truncated)
         self.assertLessEqual(len(text), 120)
@@ -250,11 +250,9 @@ class TextboxContextFormattingTest(unittest.TestCase):
             selection_end=806,
         )
 
-        with patch(
-            "src.polish.llm_polish._cfg",
-            return_value={"textbox_context": {"truncate_marker": "[...]"}},
-        ):
-            text, truncated = _format_textbox_context(captured, 2400, 120)
+        text, truncated = _format_textbox_context(
+            captured, 2400, 120, tc_cfg={"truncate_marker": "[...]"}
+        )
 
         self.assertTrue(truncated)
         self.assertLessEqual(_estimate_context_tokens(text), 120)
@@ -312,21 +310,17 @@ class TextboxContextFormattingTest(unittest.TestCase):
         self.assertTrue(messages[0]["content"].startswith("# 待校对内容\n\nASR 原文"))
 
     def test_without_caret_uses_existing_head_tail_truncation(self) -> None:
-        with patch(
-            "src.polish.llm_polish._cfg",
-            return_value={"textbox_context": {"truncate_marker": "[...]"}},
-        ):
-            text, truncated = _truncate_textbox_context("0123456789" * 10, 50)
+        text, truncated = _truncate_textbox_context(
+            "0123456789" * 10, 50, tc_cfg={"truncate_marker": "[...]"}
+        )
 
         self.assertTrue(truncated)
         self.assertEqual(text, "0123456789012345[...]12345678901234567890123456789")
 
     def test_plain_truncation_respects_token_budget(self) -> None:
-        with patch(
-            "src.polish.llm_polish._cfg",
-            return_value={"textbox_context": {"truncate_marker": "[...]"}},
-        ):
-            text, truncated = _truncate_textbox_context("测试" * 500, 2000, 80)
+        text, truncated = _truncate_textbox_context(
+            "测试" * 500, 2000, 80, tc_cfg={"truncate_marker": "[...]"}
+        )
 
         self.assertTrue(truncated)
         self.assertLessEqual(_estimate_context_tokens(text), 80)
@@ -370,17 +364,17 @@ class TextboxContextFormattingTest(unittest.TestCase):
         }
 
         with (
-            patch("src.polish.llm_polish._cfg", return_value=cfg),
-            patch("src.polish.llm_polish._get_env") as get_env,
+            patch("src.polish.config_cache.get_polish_config", return_value=cfg),
+            patch("src.polish.foreground._get_env") as get_env,
             patch(
                 "src.polish.providers.litellm_provider.acompletion",
                 _mock_acompletion,
             ),
             patch(
-                "src.polish.llm_polish.get_recent_vision_context_summary",
+                "src.polish.request_context.get_recent_vision_context_summary",
                 return_value=None,
             ),
-            patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
+            patch("src.polish.request_context.get_finalized_history", return_value=[]),
             patch("src.infra.user_lexicon.get_lexicon_user_message", return_value=None),
         ):
             get_env.side_effect = lambda name, default=None: {
@@ -431,19 +425,19 @@ class TextboxContextFormattingTest(unittest.TestCase):
         )
 
         with (
-            patch("src.polish.llm_polish._cfg", return_value=cfg),
-            patch("src.polish.llm_polish._get_env") as get_env,
+            patch("src.polish.config_cache.get_polish_config", return_value=cfg),
+            patch("src.polish.foreground._get_env") as get_env,
             patch(
                 "src.polish.providers.litellm_provider.acompletion",
                 _mock_acompletion,
             ),
             patch(
-                "src.polish.llm_polish.get_recent_vision_context_summary",
+                "src.polish.request_context.get_recent_vision_context_summary",
                 return_value=None,
             ),
-            patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
+            patch("src.polish.request_context.get_finalized_history", return_value=[]),
             patch(
-                "src.polish.llm_polish._capture_textbox_context_sync",
+                "src.polish.request_context._capture_textbox_context_sync",
                 return_value=captured,
             ),
             patch("src.infra.user_lexicon.get_lexicon_user_message", return_value=None),
@@ -483,17 +477,17 @@ class TextboxContextFormattingTest(unittest.TestCase):
         accumulated = []
 
         with (
-            patch("src.polish.llm_polish._cfg", return_value=cfg),
-            patch("src.polish.llm_polish._get_env") as get_env,
+            patch("src.polish.config_cache.get_polish_config", return_value=cfg),
+            patch("src.polish.foreground._get_env") as get_env,
             patch(
                 "src.polish.providers.litellm_provider.acompletion",
                 _mock_acompletion,
             ),
             patch(
-                "src.polish.llm_polish.get_recent_vision_context_summary",
+                "src.polish.request_context.get_recent_vision_context_summary",
                 return_value=None,
             ),
-            patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
+            patch("src.polish.request_context.get_finalized_history", return_value=[]),
             patch("src.infra.user_lexicon.get_lexicon_user_message", return_value=None),
         ):
             get_env.side_effect = lambda name, default=None: {
@@ -538,8 +532,8 @@ class TextboxContextFormattingTest(unittest.TestCase):
 
         with self.assertLogs("capswriter.polish.litellm", level="DEBUG") as captured:
             with (
-                patch("src.polish.llm_polish._cfg", return_value=cfg),
-                patch("src.polish.llm_polish._get_env") as get_env,
+                patch("src.polish.config_cache.get_polish_config", return_value=cfg),
+                patch("src.polish.foreground._get_env") as get_env,
                 patch(
                     "src.polish.providers.litellm_provider.acompletion",
                     _mock_acompletion,
@@ -550,10 +544,12 @@ class TextboxContextFormattingTest(unittest.TestCase):
                     RuntimeError("stream closed unexpectedly"),
                 ),
                 patch(
-                    "src.polish.llm_polish.get_recent_vision_context_summary",
+                    "src.polish.request_context.get_recent_vision_context_summary",
                     return_value=None,
                 ),
-                patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
+                patch(
+                    "src.polish.request_context.get_finalized_history", return_value=[]
+                ),
                 patch(
                     "src.infra.user_lexicon.get_lexicon_user_message",
                     return_value=None,
@@ -621,17 +617,17 @@ class TextboxContextFormattingTest(unittest.TestCase):
         }
 
         with (
-            patch("src.polish.llm_polish._cfg", return_value=cfg),
-            patch("src.polish.llm_polish._get_env") as get_env,
+            patch("src.polish.config_cache.get_polish_config", return_value=cfg),
+            patch("src.polish.foreground._get_env") as get_env,
             patch(
                 "src.polish.providers.litellm_provider.acompletion",
                 _mock_acompletion,
             ),
             patch(
-                "src.polish.llm_polish.get_recent_vision_context_summary",
+                "src.polish.request_context.get_recent_vision_context_summary",
                 return_value=None,
             ),
-            patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
+            patch("src.polish.request_context.get_finalized_history", return_value=[]),
             patch("src.infra.user_lexicon.get_lexicon_user_message", return_value=None),
         ):
             get_env.side_effect = lambda name, default=None: {
@@ -670,17 +666,17 @@ class TextboxContextFormattingTest(unittest.TestCase):
         }
 
         with (
-            patch("src.polish.llm_polish._cfg", return_value=cfg),
-            patch("src.polish.llm_polish._get_env") as get_env,
+            patch("src.polish.config_cache.get_polish_config", return_value=cfg),
+            patch("src.polish.foreground._get_env") as get_env,
             patch(
                 "src.polish.providers.litellm_provider.acompletion",
                 _mock_acompletion,
             ),
             patch(
-                "src.polish.llm_polish.get_recent_vision_context_summary",
+                "src.polish.request_context.get_recent_vision_context_summary",
                 return_value=None,
             ),
-            patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
+            patch("src.polish.request_context.get_finalized_history", return_value=[]),
             patch("src.infra.user_lexicon.get_lexicon_user_message", return_value=None),
         ):
             get_env.side_effect = lambda name, default=None: {
@@ -725,17 +721,17 @@ class TextboxContextFormattingTest(unittest.TestCase):
         }
 
         with (
-            patch("src.polish.llm_polish._cfg", return_value=cfg),
-            patch("src.polish.llm_polish._get_env") as get_env,
+            patch("src.polish.config_cache.get_polish_config", return_value=cfg),
+            patch("src.polish.foreground._get_env") as get_env,
             patch(
                 "src.polish.providers.litellm_provider.acompletion",
                 _mock_acompletion,
             ),
             patch(
-                "src.polish.llm_polish.get_recent_vision_context_summary",
+                "src.polish.request_context.get_recent_vision_context_summary",
                 return_value=None,
             ),
-            patch("src.polish.llm_polish.get_finalized_history", return_value=[]),
+            patch("src.polish.request_context.get_finalized_history", return_value=[]),
             patch("src.infra.user_lexicon.get_lexicon_user_message", return_value=None),
         ):
             get_env.side_effect = lambda name, default=None: {

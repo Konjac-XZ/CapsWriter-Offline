@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from src.polish.providers.base import PolishCompletionRequest
+if TYPE_CHECKING:
+    from src.polish.providers.base import PolishCompletionRequest
 
 
 def get_model_profile(options: Mapping[str, Any], model: str) -> Mapping[str, Any]:

@@ -619,10 +619,8 @@ def _safe_reflection_error_detail(exc: BaseException) -> str:
 
 def _prepare_background_context() -> Any | None:
     try:
-        from src.polish.llm_polish import (
-            _prepare_polish_request_context,
-            is_llm_polish_enabled,
-        )
+        from src.polish.llm_polish import is_llm_polish_enabled
+        from src.polish.request_context import _prepare_polish_request_context
 
         if not is_llm_polish_enabled():
             return None

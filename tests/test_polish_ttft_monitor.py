@@ -4,7 +4,7 @@ import asyncio
 import time
 from typing import Any
 
-from src.polish import llm_polish, ttft_monitor
+from src.polish import foreground, llm_polish, ttft_monitor
 from src.polish.llm_polish import PolishRequestContext
 from src.polish.providers.base import PolishCompletionResult
 from src.polish.ttft_monitor import (
@@ -106,7 +106,15 @@ def test_invalid_monitor_settings_fall_back_to_defaults(monkeypatch) -> None:
 def test_live_warning_fires_before_first_text(monkeypatch) -> None:
     events: list[str] = []
     visible_text: list[str] = []
+    warning = asyncio.Event()
     release = asyncio.Event()
+
+    def record_event(_logger, _level, event, _message, **_fields):
+        events.append(event)
+        if event == "polish.ttft_hard_limit_reached":
+            warning.set()
+        return event
+
     delay_after_text = False
 
     class FakeProvider:
@@ -159,20 +167,16 @@ def test_live_warning_fires_before_first_text(monkeypatch) -> None:
     )
     monkeypatch.setattr(llm_polish, "should_polish_text", lambda _text: True)
     monkeypatch.setattr(llm_polish, "get_polish_model_name", lambda: context.model)
-    monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
-    monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(
+        "src.polish.config_cache.get_polish_config", lambda: context.cfg
+    )
+    monkeypatch.setattr(foreground, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(ttft_monitor, "_active_monitor", None)
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_rule_message",
         no_preferences,
     )
-    monkeypatch.setattr(
-        ttft_monitor,
-        "log_event",
-        lambda _logger, _level, event, _message, **_fields: (
-            events.append(event) or event
-        ),
-    )
+    monkeypatch.setattr(ttft_monitor, "log_event", record_event)
     monkeypatch.setattr(ttft_monitor, "gui_log_event", lambda *_args, **_kw: None)
 
     async def exercise() -> None:
@@ -184,7 +188,7 @@ def test_live_warning_fires_before_first_text(monkeypatch) -> None:
                 on_text=visible_text.append,
             )
         )
-        await asyncio.sleep(0.06)
+        await asyncio.wait_for(warning.wait(), timeout=3)
         assert "polish.ttft_hard_limit_reached" in events
         assert visible_text == []
         release.set()

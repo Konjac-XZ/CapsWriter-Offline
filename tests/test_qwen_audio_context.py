@@ -10,7 +10,8 @@ from src.audio import upload as audio_upload
 from src.infra.cosmic import Cosmic
 from src.pipeline.dictation import DictationTask
 from src.pipeline.transcription_state import TranscriptionTaskMachine
-from src.polish import context_providers, llm_polish
+from src.polish import foreground
+from src.polish import context_providers, request_context
 from src.polish.textbox_context import TextBoxContext
 from src.provider.domain import (
     InputMode,
@@ -103,9 +104,9 @@ def test_context_prefetch_keeps_recording_model_after_active_selection_changes(
         captured.update(kwargs)
         return marker
 
-    monkeypatch.setattr(llm_polish, "is_llm_polish_enabled", lambda: False)
-    monkeypatch.setattr(llm_polish, "_cfg", lambda: {"textbox_context": {}})
-    monkeypatch.setattr(llm_polish, "_prepare_polish_request_context", prepare)
+    monkeypatch.setattr(request_context, "is_llm_polish_enabled", lambda: False)
+    monkeypatch.setattr(request_context, "_cfg", lambda: {"textbox_context": {}})
+    monkeypatch.setattr(request_context, "_prepare_polish_request_context", prepare)
     monkeypatch.setattr(
         "src.provider.provider_config.provider_manager.get_active_model",
         lambda: cast(
@@ -113,7 +114,7 @@ def test_context_prefetch_keeps_recording_model_after_active_selection_changes(
         ),
     )
 
-    assert asyncio.run(llm_polish.prefetch_request_context(model)) is marker
+    assert asyncio.run(request_context.prefetch_request_context(model)) is marker
     assert captured["asr_model"] is model
 
 
@@ -198,16 +199,16 @@ def test_request_places_context_before_audio(monkeypatch):
 
 def test_shared_capture_runs_for_qwen_when_llm_polish_is_disabled(monkeypatch):
     marker = object()
-    monkeypatch.setattr(llm_polish, "is_llm_polish_enabled", lambda: False)
-    monkeypatch.setattr(llm_polish, "_qwen_asr_context_enabled", lambda: True)
-    monkeypatch.setattr(llm_polish, "_qwen_asr_textbox_enabled", lambda: False)
+    monkeypatch.setattr(request_context, "is_llm_polish_enabled", lambda: False)
+    monkeypatch.setattr(request_context, "_qwen_asr_context_enabled", lambda: True)
+    monkeypatch.setattr(request_context, "_qwen_asr_textbox_enabled", lambda: False)
     monkeypatch.setattr(
-        llm_polish,
+        request_context,
         "_prepare_polish_request_context",
         lambda **_kwargs: marker,
     )
 
-    assert asyncio.run(llm_polish.prefetch_request_context()) is marker
+    assert asyncio.run(request_context.prefetch_request_context()) is marker
 
 
 def test_prefetch_uses_context_provider_result(monkeypatch):
@@ -227,22 +228,22 @@ def test_prefetch_uses_context_provider_result(monkeypatch):
         prepare_options.update(kwargs)
         return marker
 
-    monkeypatch.setattr(llm_polish, "is_llm_polish_enabled", lambda: True)
-    monkeypatch.setattr(llm_polish, "_qwen_asr_context_enabled", lambda: False)
-    monkeypatch.setattr(llm_polish, "_qwen_asr_textbox_enabled", lambda: False)
+    monkeypatch.setattr(request_context, "is_llm_polish_enabled", lambda: True)
+    monkeypatch.setattr(request_context, "_qwen_asr_context_enabled", lambda: False)
+    monkeypatch.setattr(request_context, "_qwen_asr_textbox_enabled", lambda: False)
     monkeypatch.setattr(
-        llm_polish,
+        request_context,
         "_cfg",
         lambda: {"textbox_context": {"enabled": True}},
     )
-    monkeypatch.setattr(llm_polish, "_prepare_polish_request_context", prepare)
+    monkeypatch.setattr(request_context, "_prepare_polish_request_context", prepare)
     monkeypatch.setattr(
         context_providers,
         "DEFAULT_CONTEXT_PROVIDER_REGISTRY",
         Registry(),
     )
 
-    assert asyncio.run(llm_polish.prefetch_request_context()) is marker
+    assert asyncio.run(request_context.prefetch_request_context()) is marker
     assert prepare_options["captured_textbox_context"] is captured
     assert prepare_options["textbox_context_prepared"] is True
 
@@ -251,7 +252,7 @@ def test_shared_capture_keeps_asr_textbox_separate_from_polish_toggle(monkeypatc
     captured = TextBoxContext(text="光标附近文本", source="test", caret_offset=3)
     capture_options = {}
     monkeypatch.setattr(
-        llm_polish,
+        request_context,
         "_cfg",
         lambda: {
             "enabled": False,
@@ -262,19 +263,25 @@ def test_shared_capture_keeps_asr_textbox_separate_from_polish_toggle(monkeypatc
             "history": {"enabled": False},
         },
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_textbox_enabled", lambda: True)
+    monkeypatch.setattr(request_context, "_qwen_asr_textbox_enabled", lambda: True)
 
     def capture_textbox(**kwargs):
         capture_options.update(kwargs)
         return captured
 
-    monkeypatch.setattr(llm_polish, "_capture_textbox_context_sync", capture_textbox)
-    monkeypatch.setattr(llm_polish, "get_recent_vision_context_summary", lambda: None)
-    monkeypatch.setattr(llm_polish, "get_finalized_history", lambda: [])
-    monkeypatch.setattr(llm_polish, "get_asr_finalized_history", lambda: ["ASR 历史"])
-    monkeypatch.setattr(llm_polish, "_get_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        request_context, "_capture_textbox_context_sync", capture_textbox
+    )
+    monkeypatch.setattr(
+        request_context, "get_recent_vision_context_summary", lambda: None
+    )
+    monkeypatch.setattr(request_context, "get_finalized_history", lambda: [])
+    monkeypatch.setattr(
+        request_context, "get_asr_finalized_history", lambda: ["ASR 历史"]
+    )
+    monkeypatch.setattr(foreground, "_get_env", lambda *args, **kwargs: None)
 
-    context = llm_polish._prepare_polish_request_context()
+    context = request_context._prepare_polish_request_context()
 
     assert context.captured_textbox_context is captured
     assert context.textbox_context is None
@@ -289,7 +296,7 @@ def test_shared_capture_keeps_asr_textbox_separate_from_polish_toggle(monkeypatc
 def test_prepared_invisible_context_is_discarded(monkeypatch):
     captured = TextBoxContext(text="\u200b\ufeff", source="tsf", caret_offset=1)
     monkeypatch.setattr(
-        llm_polish,
+        request_context,
         "_cfg",
         lambda: {
             "enabled": True,
@@ -297,17 +304,19 @@ def test_prepared_invisible_context_is_discarded(monkeypatch):
             "history": {"enabled": False},
         },
     )
-    monkeypatch.setattr(llm_polish, "_qwen_asr_textbox_enabled", lambda: False)
-    monkeypatch.setattr(llm_polish, "get_recent_vision_context_summary", lambda: None)
-    monkeypatch.setattr(llm_polish, "get_finalized_history", lambda: [])
-    monkeypatch.setattr(llm_polish, "get_asr_finalized_history", lambda: [])
-    monkeypatch.setattr(llm_polish, "_get_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(request_context, "_qwen_asr_textbox_enabled", lambda: False)
+    monkeypatch.setattr(
+        request_context, "get_recent_vision_context_summary", lambda: None
+    )
+    monkeypatch.setattr(request_context, "get_finalized_history", lambda: [])
+    monkeypatch.setattr(request_context, "get_asr_finalized_history", lambda: [])
+    monkeypatch.setattr(foreground, "_get_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         "src.infra.user_lexicon.get_lexicon_user_message",
         lambda: None,
     )
 
-    context = llm_polish._prepare_polish_request_context(
+    context = request_context._prepare_polish_request_context(
         captured_textbox_context=captured,
         textbox_context_prepared=True,
     )

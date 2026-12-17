@@ -14,7 +14,7 @@ from src.polish.workspace_symbols import (
     identifier_words,
     workspace_symbol_recall_phrases,
 )
-from src.polish.llm_polish import _build_messages
+from src.polish.prompt_builder import _build_messages
 
 
 def _commit(

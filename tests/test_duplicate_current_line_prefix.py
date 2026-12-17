@@ -5,6 +5,7 @@ import logging
 
 import pytest
 
+from src.polish import foreground
 from src.polish import llm_polish
 from src.polish.postprocessors import (
     PolishPostprocessContext,
@@ -158,7 +159,7 @@ def test_polish_final_result_filters_prefix_with_real_postprocessor_chain(monkey
         return None
 
     monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
-    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
+    monkeypatch.setattr(foreground, "get_polish_provider", get_provider)
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_rule_message", no_preference
     )

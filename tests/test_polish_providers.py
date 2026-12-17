@@ -5,6 +5,7 @@ import logging
 from typing import Any
 
 import pytest
+from src.polish import foreground
 
 from src.polish.providers.base import (
     PolishCompletionRequest,
@@ -94,23 +95,25 @@ _PROFILE_OPTIONS = {
 
 def _patch_context_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
     import src.infra.user_lexicon as user_lexicon
-    import src.polish.llm_polish as llm_polish
+    from src.polish import request_context
 
-    monkeypatch.setattr(llm_polish, "_qwen_asr_textbox_enabled", lambda: False)
-    monkeypatch.setattr(llm_polish, "get_recent_vision_context_summary", lambda: None)
-    monkeypatch.setattr(llm_polish, "get_finalized_history", lambda: [])
-    monkeypatch.setattr(llm_polish, "get_asr_finalized_history", lambda: [])
+    monkeypatch.setattr(request_context, "_qwen_asr_textbox_enabled", lambda: False)
+    monkeypatch.setattr(
+        request_context, "get_recent_vision_context_summary", lambda: None
+    )
+    monkeypatch.setattr(request_context, "get_finalized_history", lambda: [])
+    monkeypatch.setattr(request_context, "get_asr_finalized_history", lambda: [])
     monkeypatch.setattr(user_lexicon, "get_lexicon_user_message", lambda: None)
 
 
 def test_polish_context_uses_litellm_native_model_and_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import src.polish.llm_polish as llm_polish
+    from src.polish import request_context
 
     _patch_context_dependencies(monkeypatch)
     monkeypatch.setattr(
-        llm_polish,
+        request_context,
         "_cfg",
         lambda: {
             "enabled": True,
@@ -126,14 +129,14 @@ def test_polish_context_uses_litellm_native_model_and_options(
         },
     )
     monkeypatch.setattr(
-        llm_polish,
+        foreground,
         "_get_env",
         lambda name, default=None: {
             "LLM_POLISH_API_KEY": "workload-key",
         }.get(name, default),
     )
 
-    context = llm_polish._prepare_polish_request_context()
+    context = request_context._prepare_polish_request_context()
 
     assert context.provider_name == "openrouter"
     assert context.model == "openrouter/deepseek/deepseek-v3.2"
@@ -148,11 +151,11 @@ def test_polish_context_uses_litellm_native_model_and_options(
 def test_polish_context_allows_litellm_to_resolve_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import src.polish.llm_polish as llm_polish
+    from src.polish import request_context
 
     _patch_context_dependencies(monkeypatch)
     monkeypatch.setattr(
-        llm_polish,
+        request_context,
         "_cfg",
         lambda: {
             "enabled": True,
@@ -160,9 +163,9 @@ def test_polish_context_allows_litellm_to_resolve_credentials(
             "textbox_context": {"enabled": False},
         },
     )
-    monkeypatch.setattr(llm_polish, "_get_env", lambda _name, default=None: default)
+    monkeypatch.setattr(foreground, "_get_env", lambda _name, default=None: default)
 
-    context = llm_polish._prepare_polish_request_context()
+    context = request_context._prepare_polish_request_context()
 
     assert context.provider_name == "anthropic"
     assert context.api_key is None

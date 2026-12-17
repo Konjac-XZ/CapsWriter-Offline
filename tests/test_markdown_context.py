@@ -1,6 +1,6 @@
 import pytest
 
-from src.polish import llm_polish
+from src.polish import request_context
 from src.polish.active_textbox_state import ActiveTextBoxState
 from src.polish.markdown_context import (
     MarkdownContext,
@@ -207,7 +207,7 @@ def test_polish_context_preparation_integrates_markdown_analysis(monkeypatch):
         window_title="README.md - Visual Studio Code",
     )
     monkeypatch.setattr(
-        llm_polish,
+        request_context,
         "_cfg",
         lambda: {
             "enabled": True,
@@ -215,16 +215,18 @@ def test_polish_context_preparation_integrates_markdown_analysis(monkeypatch):
             "active_textbox_state": {"enabled": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "read_session_constraint", lambda: "")
-    monkeypatch.setattr(llm_polish, "get_recent_vision_context_summary", lambda: None)
-    monkeypatch.setattr(llm_polish, "get_finalized_history", lambda: [])
-    monkeypatch.setattr(llm_polish, "get_asr_finalized_history", lambda: [])
+    monkeypatch.setattr(request_context, "read_session_constraint", lambda: "")
+    monkeypatch.setattr(
+        request_context, "get_recent_vision_context_summary", lambda: None
+    )
+    monkeypatch.setattr(request_context, "get_finalized_history", lambda: [])
+    monkeypatch.setattr(request_context, "get_asr_finalized_history", lambda: [])
     monkeypatch.setattr(
         "src.infra.user_lexicon.get_lexicon_user_message",
         lambda: None,
     )
 
-    context = llm_polish._prepare_polish_request_context(
+    context = request_context._prepare_polish_request_context(
         captured_textbox_context=captured,
         textbox_context_prepared=True,
         active_textbox_state=state,

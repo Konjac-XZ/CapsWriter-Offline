@@ -2,6 +2,7 @@ import asyncio
 import time
 
 from src.infra.runtime_logging import TRACE_LEVEL
+from src.polish import request_context, foreground
 from src.polish import active_textbox_state
 from src.polish.active_textbox_state import ActiveTextBoxState
 from src.polish import llm_polish
@@ -139,11 +140,11 @@ def test_prefetch_captures_rich_state_independently_from_tsf_context(monkeypatch
         async def capture(self, _options):
             return captured
 
-    monkeypatch.setattr(llm_polish, "is_llm_polish_enabled", lambda: True)
-    monkeypatch.setattr(llm_polish, "_qwen_asr_context_enabled", lambda: False)
-    monkeypatch.setattr(llm_polish, "_qwen_asr_textbox_enabled", lambda: False)
+    monkeypatch.setattr(request_context, "is_llm_polish_enabled", lambda: True)
+    monkeypatch.setattr(request_context, "_qwen_asr_context_enabled", lambda: False)
+    monkeypatch.setattr(request_context, "_qwen_asr_textbox_enabled", lambda: False)
     monkeypatch.setattr(
-        llm_polish,
+        request_context,
         "_cfg",
         lambda: {
             "textbox_context": {"enabled": True},
@@ -154,15 +155,17 @@ def test_prefetch_captures_rich_state_independently_from_tsf_context(monkeypatch
         "src.polish.context_providers.DEFAULT_CONTEXT_PROVIDER_REGISTRY",
         Registry(),
     )
-    monkeypatch.setattr(llm_polish, "get_active_textbox_state", lambda **_kwargs: state)
+    monkeypatch.setattr(
+        request_context, "get_active_textbox_state", lambda **_kwargs: state
+    )
 
     def prepare(**kwargs):
         prepare_options.update(kwargs)
         return prepared
 
-    monkeypatch.setattr(llm_polish, "_prepare_polish_request_context", prepare)
+    monkeypatch.setattr(request_context, "_prepare_polish_request_context", prepare)
 
-    assert asyncio.run(llm_polish.prefetch_request_context()) is prepared
+    assert asyncio.run(request_context.prefetch_request_context()) is prepared
     assert prepare_options["captured_textbox_context"] is captured
     assert prepare_options["active_textbox_state"] is state
     assert prepare_options["active_textbox_state_prepared"] is True
@@ -177,11 +180,11 @@ def test_prefetch_state_does_not_enable_textbox_context_capture(monkeypatch):
         async def capture(self, _options):
             raise AssertionError("textbox context capture should remain disabled")
 
-    monkeypatch.setattr(llm_polish, "is_llm_polish_enabled", lambda: True)
-    monkeypatch.setattr(llm_polish, "_qwen_asr_context_enabled", lambda: False)
-    monkeypatch.setattr(llm_polish, "_qwen_asr_textbox_enabled", lambda: False)
+    monkeypatch.setattr(request_context, "is_llm_polish_enabled", lambda: True)
+    monkeypatch.setattr(request_context, "_qwen_asr_context_enabled", lambda: False)
+    monkeypatch.setattr(request_context, "_qwen_asr_textbox_enabled", lambda: False)
     monkeypatch.setattr(
-        llm_polish,
+        request_context,
         "_cfg",
         lambda: {
             "textbox_context": {"enabled": False},
@@ -192,15 +195,17 @@ def test_prefetch_state_does_not_enable_textbox_context_capture(monkeypatch):
         "src.polish.context_providers.DEFAULT_CONTEXT_PROVIDER_REGISTRY",
         Registry(),
     )
-    monkeypatch.setattr(llm_polish, "get_active_textbox_state", lambda **_kwargs: state)
+    monkeypatch.setattr(
+        request_context, "get_active_textbox_state", lambda **_kwargs: state
+    )
 
     def prepare(**kwargs):
         prepare_options.update(kwargs)
         return prepared
 
-    monkeypatch.setattr(llm_polish, "_prepare_polish_request_context", prepare)
+    monkeypatch.setattr(request_context, "_prepare_polish_request_context", prepare)
 
-    assert asyncio.run(llm_polish.prefetch_request_context()) is prepared
+    assert asyncio.run(request_context.prefetch_request_context()) is prepared
     assert prepare_options["captured_textbox_context"] is None
     assert prepare_options["active_textbox_state"] is state
 
@@ -250,7 +255,7 @@ def test_polish_request_attaches_state_message_and_logs_outcome(monkeypatch, cap
         timing={},
     )
     monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
-    monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(foreground, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_rule_message",
         no_preference,

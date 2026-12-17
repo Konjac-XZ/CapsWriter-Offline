@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from src.polish import foreground
 from src.polish import config_cache, llm_polish
 from src.polish.providers.base import PolishCompletionResult
 
@@ -34,7 +35,7 @@ def test_translation_request_uses_only_prompt_and_source(monkeypatch, polish_ena
             "litellm": {"reuse_client": True},
         },
     )
-    monkeypatch.setattr(llm_polish, "get_polish_provider", provider_factory)
+    monkeypatch.setattr(foreground, "get_polish_provider", provider_factory)
 
     result = asyncio.run(llm_polish.translate_text("你好", on_text=on_text))
 

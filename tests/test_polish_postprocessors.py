@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from src.polish import foreground, polish_service
 from src.polish import llm_polish
 from src.polish.active_textbox_state import ActiveTextBoxState
 from src.polish.postprocessors import (
@@ -306,9 +307,9 @@ def test_polish_text_runs_postprocessors_once_after_valid_provider_result(monkey
         streamed.append(text)
 
     monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
-    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
-    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", run)
-    monkeypatch.setattr(llm_polish, "apply_regex_replacements", replace_polish)
+    monkeypatch.setattr(foreground, "get_polish_provider", get_provider)
+    monkeypatch.setattr(polish_service, "run_polish_postprocessors", run)
+    monkeypatch.setattr(polish_service, "apply_regex_replacements", replace_polish)
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_rule_message",
         no_preference,
@@ -350,8 +351,10 @@ def test_polish_text_skips_workspace_query_when_context_source_is_disabled(
         return None
 
     monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
-    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
-    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", lambda text, *_: text)
+    monkeypatch.setattr(foreground, "get_polish_provider", get_provider)
+    monkeypatch.setattr(
+        polish_service, "run_polish_postprocessors", lambda text, *_: text
+    )
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_rule_message", no_preference
     )
@@ -416,8 +419,10 @@ def test_polish_text_recalls_partial_workspace_match_and_keeps_other_companions(
         return None
 
     monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
-    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
-    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", lambda text, *_: text)
+    monkeypatch.setattr(foreground, "get_polish_provider", get_provider)
+    monkeypatch.setattr(
+        polish_service, "run_polish_postprocessors", lambda text, *_: text
+    )
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_rule_message", no_preference
     )
@@ -486,8 +491,10 @@ def test_polish_uses_short_spoken_names_and_title_case_typo_candidates(
         return None
 
     monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
-    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
-    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", lambda text, *_: text)
+    monkeypatch.setattr(foreground, "get_polish_provider", get_provider)
+    monkeypatch.setattr(
+        polish_service, "run_polish_postprocessors", lambda text, *_: text
+    )
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_rule_message", no_preference
     )
@@ -522,10 +529,10 @@ def test_polish_text_does_not_postprocess_empty_provider_results(
         return None
 
     monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
-    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
+    monkeypatch.setattr(foreground, "get_polish_provider", get_provider)
     postprocess = pytest.fail
-    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", postprocess)
-    monkeypatch.setattr(llm_polish, "apply_regex_replacements", pytest.fail)
+    monkeypatch.setattr(polish_service, "run_polish_postprocessors", postprocess)
+    monkeypatch.setattr(polish_service, "apply_regex_replacements", pytest.fail)
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_rule_message",
         no_preference,
@@ -560,9 +567,9 @@ def test_polish_text_does_not_postprocess_provider_failure(monkeypatch):
         return None
 
     monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
-    monkeypatch.setattr(llm_polish, "get_polish_provider", get_provider)
-    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", pytest.fail)
-    monkeypatch.setattr(llm_polish, "apply_regex_replacements", pytest.fail)
+    monkeypatch.setattr(foreground, "get_polish_provider", get_provider)
+    monkeypatch.setattr(polish_service, "run_polish_postprocessors", pytest.fail)
+    monkeypatch.setattr(polish_service, "apply_regex_replacements", pytest.fail)
     monkeypatch.setattr(
         "src.personalization.retrieval.retrieve_rule_message",
         no_preference,
@@ -585,7 +592,7 @@ def test_polish_text_does_not_postprocess_provider_failure(monkeypatch):
 
 def test_polish_text_does_not_postprocess_when_polishing_is_skipped(monkeypatch):
     monkeypatch.setattr(llm_polish, "should_polish_text", lambda _text: False)
-    monkeypatch.setattr(llm_polish, "run_polish_postprocessors", pytest.fail)
+    monkeypatch.setattr(polish_service, "run_polish_postprocessors", pytest.fail)
     monkeypatch.setattr(llm_polish, "prefetch_polish_request_context", pytest.fail)
 
     assert asyncio.run(llm_polish.polish_text("ASR 原文")) == "ASR 原文"

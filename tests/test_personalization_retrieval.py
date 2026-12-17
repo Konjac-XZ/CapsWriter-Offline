@@ -9,9 +9,11 @@ from src.personalization.retrieval import (
     render_rule_message,
 )
 from src.personalization.store import RetrievedRule
+from src.polish import foreground
 from src.polish import llm_polish
 from src.polish.active_textbox_state import ActiveTextBoxState
-from src.polish.llm_polish import PolishRequestContext, _build_messages
+from src.polish.request_context import PolishRequestContext
+from src.polish.prompt_builder import _build_messages
 from src.polish.providers.base import PolishCompletionResult, PolishUsage
 
 
@@ -226,7 +228,7 @@ def test_every_polish_request_retrieves_and_attaches_matching_preferences(
         timing={},
     )
     monkeypatch.setattr(llm_polish, "_cfg", lambda: {"enabled": True})
-    monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(foreground, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(retrieval, "search_rules", fake_search)
     monkeypatch.setattr(
         "src.personalization.store.record_rule_usage",
@@ -289,7 +291,7 @@ def test_retrieval_failure_logs_warning_and_polish_continues(monkeypatch, caplog
         timing={},
     )
     monkeypatch.setattr(llm_polish, "_cfg", lambda: {"enabled": True})
-    monkeypatch.setattr(llm_polish, "get_polish_provider", fake_get_provider)
+    monkeypatch.setattr(foreground, "get_polish_provider", fake_get_provider)
     monkeypatch.setattr(retrieval, "retrieve_rule_message", failed_retrieve)
 
     with caplog.at_level(logging.WARNING, logger="capswriter.polish.llm"):
