@@ -275,11 +275,14 @@ def test_sentence_end_deduplication_can_be_disabled():
 
 def test_polish_text_runs_postprocessors_once_after_valid_provider_result(monkeypatch):
     context = _request_context()
+    original_model = context.model
+    monkeypatch.setattr(llm_polish, "get_polish_model_name", lambda: "openai/new-model")
     calls: list[tuple[str, PolishPostprocessContext, Mapping[str, Any]]] = []
     streamed = []
 
     class Provider:
         async def complete(self, _request, *, on_text, **_kwargs):
+            assert _request.model == "openai/new-model"
             await on_text("LLM 最终")
             await on_text("LLM 最终结果")
             return PolishCompletionResult("  LLM 最终结果  ", 200)
@@ -316,6 +319,7 @@ def test_polish_text_runs_postprocessors_once_after_valid_provider_result(monkey
     )
 
     assert result == "替换后的润色结果"
+    assert context.model == original_model
     assert len(calls) == 1
     text, postprocess_context, config = calls[0]
     assert text == "LLM 最终结果"

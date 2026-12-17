@@ -12,46 +12,18 @@ from dataclasses import replace
 from src.audio.upload import FileUpload
 from src.infra.transport_warmup import cancel_warmup_before_request
 from src.pipeline.transcription_state import TranscriptionTaskMachine
-from src.polish.llm_polish import PolishRequestContext, prefetch_request_context
+from src.polish.llm_polish import prefetch_request_context
 from src.provider.domain import InputMode, ResolvedModel, TranscriptionResult
 from src.transcribe.api import transcribe_audio
 from src.transcribe.context_builder import (
     build_recognition_context,
     build_recognition_options,
-    enrich_recognition_context,
 )
+from src.transcribe.context_snapshot import recognition_snapshot
+from src.transcribe.contracts import ContextCaptureStatus
 from src.transcribe.providers import context_capture_policy_for_model
 
 logger = logging.getLogger("capswriter.transcribe.file_submission")
-
-
-async def _await_asr_context(
-    context_task: asyncio.Task | None,
-    resolved_model: ResolvedModel,
-) -> tuple[PolishRequestContext | None, bool]:
-    if context_task is None:
-        return None, False
-    try:
-        policy = context_capture_policy_for_model(resolved_model)
-        if policy is None:
-            return None, False
-        timeout = policy.timeout_seconds
-        if timeout <= 0:
-            if not context_task.done():
-                return None, True
-            return context_task.result(), False
-        context = await asyncio.wait_for(asyncio.shield(context_task), timeout=timeout)
-        return context, False
-    except asyncio.TimeoutError:
-        return None, True
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if current is not None and current.cancelling():
-            raise
-        # The optional prefetch was cancelled, not the dictation.
-        return None, False
-    except Exception:
-        return None, False
 
 
 def resolve_file_model(model: ResolvedModel) -> ResolvedModel:
@@ -83,21 +55,20 @@ async def transcribe_file(
     capture_model = resolved_model
     fell_back = resolved_model.input_mode is InputMode.LIVE_AUDIO
     resolved_model = resolve_file_model(capture_model)
-    if (
-        context_capture_policy_for_model(capture_model) is not None
-        and context_task is None
-    ):
+    policy = context_capture_policy_for_model(capture_model)
+    if policy is not None and context_task is None:
         context_task = asyncio.create_task(
             prefetch_request_context(capture_model),
             name=f"request_context:{task_id}",
         )
         job.context_prefetch = context_task
-    captured_context, asr_context_timed_out = await _await_asr_context(
-        context_task, capture_model
-    )
-    recognition_context = enrich_recognition_context(
+    recognition_context = await recognition_snapshot(
         build_recognition_context(resolved_model),
-        captured_context,
+        context_task,
+        policy.timeout_seconds if policy is not None else None,
+    )
+    asr_context_timed_out = (
+        recognition_context.capture_status is ContextCaptureStatus.TIMED_OUT
     )
 
     await cancel_warmup_before_request(

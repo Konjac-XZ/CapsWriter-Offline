@@ -14,6 +14,13 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 
+class ContextCaptureStatus(StrEnum):
+    DISABLED = "disabled"
+    READY = "ready"
+    UNAVAILABLE = "unavailable"
+    TIMED_OUT = "timed_out"
+
+
 class TextContextKind(StrEnum):
     BACKGROUND = "background"
     DOMAIN = "domain"
@@ -95,6 +102,8 @@ class RecognitionContext:
     hotwords: tuple[HotwordHint, ...] = ()
     language_hints: tuple[str, ...] = ()
     captured_at: float = field(default_factory=time.time)
+    # None means no task snapshot was requested (e.g. standalone SDK use).
+    capture_status: ContextCaptureStatus | None = None
 
     def __post_init__(self) -> None:
         background = str(self.background).strip() if self.background else None

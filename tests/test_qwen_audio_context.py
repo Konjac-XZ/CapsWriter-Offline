@@ -20,7 +20,12 @@ from src.provider.domain import (
     TranscriptionTiming,
 )
 from src.transcribe import file_submission
-from src.transcribe.contracts import RecognitionContext, TextContextKind
+from src.transcribe.context_snapshot import await_snapshot
+from src.transcribe.contracts import (
+    ContextCaptureStatus,
+    RecognitionContext,
+    TextContextKind,
+)
 from src.transcribe.events import RecordingMode, TranscriptionFinalEvent
 from src.transcribe.providers import context_capture_policy_for_model
 from src.transcribe.qwen_audio import qwen_audio_transcribe_http as qwen_audio
@@ -345,30 +350,14 @@ def test_asr_history_records_even_when_polish_history_is_disabled(
     history.clear_finalized_history()
 
 
-def test_asr_context_timeout_does_not_cancel_shared_capture(monkeypatch):
-    monkeypatch.setattr(qwen_audio, "should_use_asr_context", lambda: True)
-    monkeypatch.setattr(
-        qwen_audio,
-        "get_asr_context_capture_timeout_seconds",
-        lambda: 0.01,
-    )
-
+def test_asr_context_timeout_does_not_cancel_shared_capture():
     async def run_case():
         async def slow_capture():
             await asyncio.sleep(1)
             return "context"
 
         task = asyncio.create_task(slow_capture())
-        context, timed_out = await file_submission._await_asr_context(
-            task,
-            cast(
-                ResolvedModel,
-                SimpleNamespace(
-                    adapter_type="qwen-audio",
-                    settings={"asr_context": {"enabled": True}},
-                ),
-            ),
-        )
+        context, timed_out = await await_snapshot(task, 0.01)
         assert context is None
         assert timed_out is True
         assert task.cancelled() is False
@@ -394,8 +383,8 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
 
     monkeypatch.setattr(
         file_submission,
-        "_await_asr_context",
-        lambda task, _model: _resolved_context(task, marker),
+        "context_capture_policy_for_model",
+        lambda _: SimpleNamespace(timeout_seconds=1),
     )
     monkeypatch.setattr(send_audio, "should_polish_text", lambda text: False)
 
@@ -449,6 +438,7 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
     context = received["context"]
     assert isinstance(context, RecognitionContext)
     assert context.captured_at == 123.0
+    assert context.capture_status is ContextCaptureStatus.READY
     assert [(item.kind, item.text) for item in context.text_items] == [
         (TextContextKind.PRIOR_USER_TRANSCRIPT, "previous transcript"),
         (TextContextKind.FOREGROUND_TEXT, "current editor context"),
@@ -457,26 +447,13 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
     assert message.text == "识别结果"
 
 
-async def _resolved_context(task, expected):
-    assert await task is expected
-    return expected, False
-
-
-def test_prefetch_cancellation_does_not_look_like_abandoned_dictation(monkeypatch):
-    monkeypatch.setattr(
-        file_submission,
-        "context_capture_policy_for_model",
-        lambda model: SimpleNamespace(timeout_seconds=1),
-    )
-
+def test_prefetch_cancellation_does_not_look_like_abandoned_dictation():
     async def run():
         async def abort_capture():
             raise asyncio.CancelledError
 
         task = asyncio.create_task(abort_capture())
-        assert await file_submission._await_asr_context(
-            task, cast(ResolvedModel, object())
-        ) == (None, False)
+        assert await await_snapshot(task, 1) == (None, False)
         assert task.cancelled()
 
     asyncio.run(run())

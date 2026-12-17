@@ -16,6 +16,8 @@ from src.polish.providers import PolishProviderConfig, get_polish_provider
 from src.provider.domain import InputMode, ResolvedModel, TranscriptionResult
 from src.provider.provider_settings import use_resolved_model
 from src.transcribe.api import prepare_provider_runtime
+from src.transcribe.context_builder import build_recognition_context
+from src.transcribe.context_snapshot import recognition_snapshot
 from src.transcribe.streaming import StreamingTranscriptionSession
 
 logger = logging.getLogger("capswriter.transcribe.live")
@@ -105,6 +107,14 @@ async def open_recording_session(
 
         streaming_session = None
         try:
+            policy = provider.context_capture_policy(resolved_model)
+            context = await recognition_snapshot(
+                build_recognition_context(resolved_model),
+                context_task,
+                policy.timeout_seconds if policy is not None else None,
+            )
+            if machine.job.cancelled:
+                return resolved_model, None
             if realtime_debug_enabled():
                 logger.debug(
                     "启用实时转写链路 provider=%s task_id=%s", provider.name(), task_id
@@ -113,6 +123,7 @@ async def open_recording_session(
                 resolved_model,
                 task_id,
                 time_start,
+                context=context,
                 revision_sink=machine.emit_live_revision,
             )
             await streaming_session.start()

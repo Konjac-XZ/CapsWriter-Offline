@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, cast
 import numpy as np
 from src.audio.pcm import StreamingPCM16, audio_to_pcm16
 
+from src.infra.async_submission import cancel_background
 from src.infra.runtime_logging import log_event, log_exception
 from src.provider.domain import (
     FailureCategory,
@@ -26,6 +27,8 @@ from src.provider.provider_settings import (
     get_int as ps_get_int,
     get_str as ps_get_str,
 )
+from src.transcribe.context_snapshot import await_snapshot
+from src.transcribe.contracts import ContextCaptureStatus
 from src.transcribe.qwen_audio.qwen_audio_transcribe_http import (
     build_asr_context_messages,
     get_api_key,
@@ -377,26 +380,11 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         )
         timeout = get_asr_context_capture_timeout_seconds()
         try:
-            if timeout <= 0:
-                if not task.done():
-                    self._context_timed_out = True
-                    task.add_done_callback(
-                        lambda done: done.exception() if not done.cancelled() else None
-                    )
-                    return None
-                return task.result()
-            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-        except asyncio.TimeoutError:
-            self._context_timed_out = True
-            task.add_done_callback(
-                lambda done: done.exception() if not done.cancelled() else None
-            )
-            return None
-        except asyncio.CancelledError:
-            task.cancel()
-            raise
-        except Exception:
-            return None
+            captured, self._context_timed_out = await await_snapshot(task, timeout)
+            return captured
+        finally:
+            # Standalone sessions own this capture. No other stage can reuse it.
+            cancel_background(task)
 
     def _create_recognition(
         self,
@@ -442,7 +430,18 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
             name=f"qwen_stream_callbacks:{self.task_id}",
         )
         try:
-            if self._prepared_request is not None:
+            captured = None
+            if (
+                self._prepared_request is not None
+                and self._prepared_request.context.capture_status is not None
+            ):
+                # The task already projected this attempt's snapshot. Even when
+                # unavailable or timed out, never sample a different foreground.
+                self._context_timed_out = (
+                    self._prepared_request.context.capture_status
+                    is ContextCaptureStatus.TIMED_OUT
+                )
+            elif self._prepared_request is not None:
                 from src.transcribe.backend_profiles import get_backend_profile
                 from src.transcribe.context_builder import enrich_recognition_context
 
@@ -463,8 +462,9 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                         .payload
                     )
             if self._projection is None:
-                request_context = await self._capture_request_context()
-                context_messages = build_asr_context_messages(request_context)
+                if self._prepared_request is None:
+                    captured = await self._capture_request_context()
+                context_messages = build_asr_context_messages(captured)
             else:
                 projected_input = self._projection.get("input")
                 raw_messages = (

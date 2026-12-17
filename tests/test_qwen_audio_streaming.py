@@ -138,6 +138,167 @@ def test_provider_streaming_support_follows_realtime_switch(monkeypatch):
     assert QwenAudioProvider().supports_streaming_input() is False
 
 
+@pytest.mark.parametrize(
+    "mode", ["ready", "timeout", "unavailable", "cancelled", "disabled"]
+)
+def test_task_context_is_shared_by_stream_and_file_fallback(monkeypatch, mode):
+    from src.pipeline.dictation import DictationTask
+    from src.pipeline.transcription_state import TranscriptionTaskMachine
+    from src.polish import llm_polish
+    from src.provider.domain import InputMode, ModelRef, ResolvedModel
+    from src.provider.provider_config import provider_manager
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from src.transcribe import file_submission, live
+    from src.transcribe.contracts import ContextCaptureStatus
+
+    _configure_streaming(monkeypatch)
+    monkeypatch.setattr(streaming, "build_recognition_options", lambda *_: {})
+    monkeypatch.setattr(streaming, "should_use_asr_context", lambda: True)
+    model = ResolvedModel(
+        ModelRef("fake", "qwen"),
+        "fake",
+        "qwen-audio",
+        "fake",
+        "fake",
+        InputMode.LIVE_AUDIO,
+        frozenset(InputMode),
+        False,
+        {
+            "asr_context": {
+                "enabled": mode != "disabled",
+                "history": {"enabled": True},
+                "capture_timeout_ms": 20 if mode == "timeout" else 500,
+            }
+        },
+    )
+    monkeypatch.setattr(provider_manager, "resolve_model", lambda: model)
+    provider = QwenAudioProvider()
+    monkeypatch.setattr(live, "prepare_provider_runtime", lambda _: provider)
+    monkeypatch.setattr(
+        provider,
+        "create_prepared_streaming_session",
+        lambda request: streaming.QwenAudioStreamingSession.from_request(
+            request, recognition_factory=FakeRecognition
+        ),
+    )
+    captured = SimpleNamespace(
+        asr_history=["original"],
+        captured_textbox_context=None,
+        prepared_at=1.0,
+        api_key=None,
+    )
+    calls = []
+    gate = asyncio.Event()
+
+    async def prefetch(bound=None):
+        calls.append(bound)
+        if mode == "timeout" and bound:
+            await gate.wait()
+        if mode == "cancelled":
+            raise asyncio.CancelledError
+        return captured if mode != "unavailable" else None
+
+    monkeypatch.setattr(live, "prefetch_request_context", prefetch)
+    monkeypatch.setattr(llm_polish, "prefetch_request_context", prefetch)
+
+    async def run():
+        job = DictationTask("sample", RecordingMode.POLISH)
+        machine = TranscriptionTaskMachine(job, asyncio.Queue())
+        _, session = await live.open_recording_session(1.0, machine)
+        gate.set()
+        assert session is not None
+        await session.cancel()
+        assert job.polish_warmup is not None
+        if mode == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await job.polish_warmup
+        else:
+            await job.polish_warmup
+        assert calls == [model]
+        request = AsyncMock(
+            return_value=TranscriptionResult.success("ok", TranscriptionTiming(1, 2, 3))
+        )
+        monkeypatch.setattr(file_submission, "transcribe_audio", request)
+        monkeypatch.setattr(
+            provider_manager,
+            "resolve_model",
+            lambda *_: replace(model, input_mode=InputMode.FILE_UPLOAD),
+        )
+        await file_submission.transcribe_file(
+            upload=audio_upload.FileUpload(
+                audio=audio_upload.EncodedAudio(b"audio", "audio/wav", 0, 16000, 1),
+                started_at=1,
+                stopped_at=2,
+                finish_received_at=2,
+                duration=1,
+            ),
+            resolved_model=model,
+            machine=machine,
+        )
+        assert request.await_args is not None
+        context = request.await_args.kwargs["context"]
+        assert calls == [model]
+        if mode in ("ready", "timeout"):
+            assert context.capture_status is ContextCaptureStatus.READY
+            assert context.captured_at == captured.prepared_at
+            assert "original" in [item.text for item in context.text_items]
+        else:
+            assert context.capture_status is (
+                ContextCaptureStatus.DISABLED
+                if mode == "disabled"
+                else ContextCaptureStatus.UNAVAILABLE
+            )
+        assert ("original" in repr(FakeRecognition.instances[0].start_kwargs)) == (
+            mode == "ready"
+        )
+
+    asyncio.run(run())
+
+
+def test_missing_projection_does_not_recapture_expired_snapshot(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from src.transcribe.contracts import ContextCaptureStatus, RecognitionContext
+    from src.provider.domain import StreamingTranscriptionRequest
+
+    _configure_streaming(monkeypatch)
+    request = Mock(spec=StreamingTranscriptionRequest)
+    request.context = RecognitionContext(capture_status=ContextCaptureStatus.TIMED_OUT)
+    capture = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        streaming.QwenAudioStreamingSession, "_capture_request_context", capture
+    )
+
+    async def run():
+        session = streaming.QwenAudioStreamingSession(
+            "task", 1.0, recognition_factory=FakeRecognition, prepared_request=request
+        )
+        await session.start()
+        await session.cancel()
+        capture.assert_not_awaited()
+        assert session._context_timed_out
+
+    asyncio.run(run())
+
+
+def test_polish_does_not_recapture_after_unavailable_task_snapshot(monkeypatch):
+    from src.polish import llm_polish
+    from unittest.mock import AsyncMock
+
+    recapture = AsyncMock(return_value=None)
+    monkeypatch.setattr(llm_polish, "should_polish_text", lambda _: True)
+    monkeypatch.setattr(llm_polish, "prefetch_polish_request_context", recapture)
+
+    async def run():
+        unavailable = asyncio.create_task(asyncio.sleep(0))
+        assert (
+            await llm_polish.polish_text("raw", prepared_context=unavailable) == "raw"
+        )
+        recapture.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_sdk_start_passes_context_hotwords_and_official_model(monkeypatch):
     _configure_streaming(monkeypatch)
     request_context = SimpleNamespace(asr_history=["上一条输入"])
@@ -327,9 +488,14 @@ def test_context_capture_timeout_does_not_delay_stream_start(monkeypatch):
         lambda: 0.01,
     )
 
+    retired = asyncio.Event()
+
     async def slow_capture():
-        await asyncio.sleep(1)
-        return SimpleNamespace(asr_history=["too late"])
+        try:
+            await asyncio.sleep(1)
+            return SimpleNamespace(asr_history=["too late"])
+        finally:
+            retired.set()
 
     monkeypatch.setattr(
         "src.polish.llm_polish.prefetch_request_context",
@@ -347,6 +513,8 @@ def test_context_capture_timeout_does_not_delay_stream_start(monkeypatch):
         elapsed = time.monotonic() - started
         timed_out = session._context_timed_out
         await session.cancel()
+        await asyncio.sleep(0)
+        assert retired.is_set()
         return elapsed, timed_out
 
     elapsed, timed_out = asyncio.run(run_case())

@@ -7,7 +7,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import yaml
@@ -1288,7 +1288,7 @@ async def polish_text(
             raise
         except Exception:
             context = None
-    if context is None:
+    else:
         context = await prefetch_polish_request_context()
     if context is None:
         if raise_on_failure:
@@ -1306,7 +1306,7 @@ async def polish_text(
     # newly persisted setting without restarting the backend.
     live_model = get_polish_model_name()
     if live_model:
-        context.model = live_model
+        context = replace(context, model=live_model)
 
     if not context.model or not _is_litellm_model_name(context.model):
         if not _missing_config_warned:

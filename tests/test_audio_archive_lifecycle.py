@@ -3,7 +3,7 @@ import io
 import threading
 import time
 from dataclasses import replace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -136,6 +136,7 @@ def test_streaming_start_failure_keeps_file_fallback_even_if_cleanup_fails(
     monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
     monkeypatch.setattr(live, "prefetch_request_context", AsyncMock(return_value=None))
     provider = Mock()
+    provider.context_capture_policy.return_value = None
     provider.warm_transport = AsyncMock(return_value=None)
     monkeypatch.setattr(live, "prepare_provider_runtime", lambda _: provider)
     session = Mock()
@@ -167,7 +168,11 @@ def test_streaming_start_failure_keeps_file_fallback_even_if_cleanup_fails(
                 assert model is bound
                 assert streaming is None
             factory.assert_called_once_with(
-                bound, machine.task_id, 1.0, revision_sink=machine.emit_live_revision
+                bound,
+                machine.task_id,
+                1.0,
+                context=ANY,
+                revision_sink=machine.emit_live_revision,
             )
             provider.warm_transport.assert_not_awaited()
             if failure_stage != "construction":

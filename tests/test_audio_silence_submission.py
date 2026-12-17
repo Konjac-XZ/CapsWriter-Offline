@@ -24,6 +24,7 @@ from src.provider.domain import (
     TranscriptionTiming,
 )
 from src.transcribe import file_submission
+from src.transcribe.contracts import RecognitionContext
 from src.transcribe.events import (
     RecordingMode,
     TranscriptionCancelledEvent,
@@ -151,8 +152,9 @@ def test_retry_owns_sender_and_timed_out_context(monkeypatch, tmp_path, stage):
         "context_capture_policy_for_model",
         lambda _: Mock(timeout_seconds=0),
     )
-    monkeypatch.setattr(file_submission, "build_recognition_context", Mock())
-    monkeypatch.setattr(file_submission, "enrich_recognition_context", Mock())
+    monkeypatch.setattr(
+        file_submission, "build_recognition_context", lambda _: RecognitionContext()
+    )
     monkeypatch.setattr(file_submission, "build_recognition_options", Mock())
     monkeypatch.setattr(send_audio, "should_polish_text", lambda _: True)
 
@@ -628,9 +630,8 @@ def test_submission_preserves_provider_metadata_and_full_duration(
     monkeypatch.setattr(
         file_submission, "context_capture_policy_for_model", lambda _: None
     )
-    monkeypatch.setattr(file_submission, "build_recognition_context", Mock())
     monkeypatch.setattr(
-        file_submission, "enrich_recognition_context", lambda context, _: context
+        file_submission, "build_recognition_context", lambda _: RecognitionContext()
     )
     monkeypatch.setattr(file_submission, "build_recognition_options", Mock())
     monkeypatch.setattr(send_audio, "should_polish_text", lambda _: False)
