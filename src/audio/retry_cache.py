@@ -20,6 +20,7 @@ from typing import Any
 
 import numpy as np
 
+from src.transcribe.events import RecordingMode
 from src.infra.runtime_logging import (
     application_data_directory,
     log_event,
@@ -218,7 +219,99 @@ def _recording_groups(root: Path) -> list[tuple[float, list[Path]]]:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class RetryRecording:
+    path: Path
+    mode: RecordingMode
+
+
+def _archive_stem(recorded_at: float, task_id: str) -> str:
+    timestamp = datetime.fromtimestamp(recorded_at, UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    safe_task_id = re.sub(r"[^A-Za-z0-9_-]+", "_", task_id).strip("_") or "task"
+    return f"{timestamp}_{safe_task_id}"
+
+
+_unavailable_index: Path | None = None
+
+
+def reserve_latest_recording(
+    task_id: str, recorded_at: float, mode: RecordingMode
+) -> None:
+    """Pin retry to this task before encoding, even if its archive later fails."""
+    global _unavailable_index
+    index = RECORDINGS_DIR / "latest.json"
+    _unavailable_index = index
+    data = {"stem": _archive_stem(recorded_at, task_id), "mode": mode.value}
+    try:
+        RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+        _atomic_write(index, json.dumps(data).encode())
+    except OSError as exc:
+        # An empty index also blocks legacy fallback after restart on a full disk.
+        try:
+            if not index.exists() or not _is_reparse_or_link(index):
+                index.write_bytes(b"")
+        except OSError:
+            pass
+        log_exception(
+            _LOGGER,
+            "WARNING",
+            "recording.retry_index_failed",
+            "无法记录最近录音，已禁用本次重试",
+            exc,
+            task_id=task_id,
+        )
+        return
+    _unavailable_index = None
+
+
+def get_latest_recording() -> RetryRecording | None:
+    index = RECORDINGS_DIR / "latest.json"
+    if _unavailable_index == index:
+        return None
+    try:
+        raw = index.read_bytes()
+    except FileNotFoundError:
+        path = _legacy_latest_audio_path()
+        return RetryRecording(path, RecordingMode.POLISH) if path else None
+    except OSError:
+        return None
+    try:
+        data = json.loads(raw)
+        stem = data["stem"]
+        mode = RecordingMode(data["mode"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    if (
+        not isinstance(stem, str)
+        or stem.lower().endswith(".trimmed")
+        or not _RECORDING_PATTERN.fullmatch(f"{stem}.wav")
+    ):
+        return None
+    for suffix in (".mp3", ".wav"):
+        path = RECORDINGS_DIR / f"{stem}{suffix}"
+        if _usable_recording(path):
+            return RetryRecording(path, mode)
+    return None
+
+
+def _usable_recording(path: Path) -> bool:
+    try:
+        details = path.lstat()
+    except OSError:
+        return False
+    return (
+        details.st_size > 0
+        and stat.S_ISREG(details.st_mode)
+        and not _is_reparse_or_link_stat(details)
+    )
+
+
 def get_latest_audio_path() -> Path | None:
+    latest = get_latest_recording()
+    return latest.path if latest else None
+
+
+def _legacy_latest_audio_path() -> Path | None:
     try:
         names = os.listdir(RECORDINGS_DIR)
     except OSError:
@@ -231,15 +324,7 @@ def get_latest_audio_path() -> Path | None:
         ):
             continue
         path = RECORDINGS_DIR / name
-        try:
-            details = path.lstat()
-        except OSError:
-            continue
-        if (
-            details.st_size > 0
-            and stat.S_ISREG(details.st_mode)
-            and not _is_reparse_or_link_stat(details)
-        ):
+        if _usable_recording(path):
             return path
 
     # Preserve retry/playback across an upgrade until the first new archive exists.
@@ -503,12 +588,9 @@ def write_recording_archive(
     if not audio_bytes:
         raise ValueError("recording archive cannot be empty")
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.fromtimestamp(recorded_at, UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-    safe_task_id = re.sub(r"[^A-Za-z0-9_-]+", "_", task_id).strip("_") or "task"
+    stem = _archive_stem(recorded_at, task_id)
     variant = ".trimmed" if trimmed else ""
-    target = (
-        RECORDINGS_DIR / f"{timestamp}_{safe_task_id}{variant}{suffix_for_mime(mime)}"
-    )
+    target = RECORDINGS_DIR / f"{stem}{variant}{suffix_for_mime(mime)}"
     target = _atomic_write(target, audio_bytes)
     _schedule_recording_retention(target.parent)
     return target

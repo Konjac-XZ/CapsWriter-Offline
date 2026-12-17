@@ -435,9 +435,15 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         if Cosmic.on or bool(getattr(Cosmic, "transcribe_busy", False)):
             raise RuntimeError("当前正在录音或识别，不能重试最近录音")
 
+        from src.audio.retry_cache import get_latest_recording
         from src.audio.send_audio import retry_latest_audio
 
-        asyncio.create_task(retry_latest_audio(), name="native_gui_retry_latest")
+        recording = get_latest_recording()
+        if recording is None:
+            raise RuntimeError("没有可重试的最近录音")
+        asyncio.create_task(
+            retry_latest_audio(recording), name="native_gui_retry_latest"
+        )
         return {"accepted": True}
     if command in {"get_latest_audio", "get_latest_wav"}:
         from src.audio.retry_cache import get_latest_playback_path

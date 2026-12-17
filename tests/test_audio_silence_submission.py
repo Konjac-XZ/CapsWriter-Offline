@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 
-from src.audio import send_audio
+from src.audio import retry_cache, send_audio
 from src.audio.silence import DetectionStatus, PreparedAudio
 from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic
@@ -18,7 +18,7 @@ from src.provider.domain import (
     TranscriptionResult,
     TranscriptionTiming,
 )
-from src.transcribe.events import TranscriptionEmptyEvent
+from src.transcribe.events import RecordingMode, TranscriptionEmptyEvent
 
 ORIGINAL_SUBMIT = send_audio._submit_payload
 
@@ -51,7 +51,9 @@ def analysis(audio, status=DetectionStatus.SPEECH, shortened=False):
 
 
 @pytest.fixture
-def setup_recording(monkeypatch):
+def setup_recording(monkeypatch, tmp_path):
+    monkeypatch.setattr(retry_cache, "RECORDINGS_DIR", tmp_path / "recordings")
+    monkeypatch.setattr(retry_cache, "RETRY_AUDIO_DIR", tmp_path / "legacy")
     # Keep upload fixtures independent of settings changed in the running app.
     monkeypatch.setattr(Config, "auto_speed", 1.0)
     monkeypatch.setattr(Config, "long_pause_ms", 1000)
@@ -99,6 +101,56 @@ def setup_recording(monkeypatch):
     monkeypatch.setattr(send_audio, "_submit_payload", submit)
     monkeypatch.setattr(send_audio, "prepare_audio", detector)
     return audio, bound, gather, encoder, archive, submit, detector
+
+
+@pytest.mark.parametrize("mode", list(RecordingMode))
+def test_retry_uses_archived_recording_mode(monkeypatch, setup_recording, mode):
+    from src.provider.provider_config import provider_manager
+
+    audio, bound, _, _, _, submit, _ = setup_recording
+    monkeypatch.setattr(retry_cache, "_schedule_recording_retention", Mock())
+    monkeypatch.setattr(
+        send_audio, "write_recording_archive", retry_cache.write_recording_archive
+    )
+    monkeypatch.setattr(send_audio, "decode_recording", lambda _: audio)
+    monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
+    asyncio.run(send_audio.send_audio(mode))
+    submit.reset_mock()
+    asyncio.run(send_audio.retry_latest_audio())
+    submit.assert_awaited_once()
+    machine = submit.call_args.kwargs["machine"]
+    asyncio.run(
+        machine.emit_result(
+            TranscriptionResult.success("ok", TranscriptionTiming(1, 2, 3))
+        )
+    )
+    assert Cosmic.queue_out.get_nowait().recording_mode is mode
+
+
+def test_failed_archive_blocks_stale_retry_and_gui_acceptance(
+    monkeypatch, setup_recording
+):
+    from src.gui_api.service import _dispatch_command
+
+    _, _, _, _, archive, submit, _ = setup_recording
+    monkeypatch.setattr(Cosmic, "on", False)
+    monkeypatch.setattr(retry_cache, "_schedule_recording_retention", Mock())
+    old = retry_cache.write_recording_archive(
+        b"old", "audio/wav", task_id="old", recorded_at=1
+    )
+    assert retry_cache.get_latest_recording() == retry_cache.RetryRecording(
+        old, RecordingMode.POLISH
+    )
+    archive.side_effect = OSError("disk full")
+    asyncio.run(send_audio.send_audio())
+    submit.assert_awaited_once()
+    submit.reset_mock()
+    assert old.exists()
+    assert retry_cache.get_latest_recording() is None
+    asyncio.run(send_audio.retry_latest_audio())
+    submit.assert_not_awaited()
+    with pytest.raises(RuntimeError, match="没有可重试"):
+        asyncio.run(_dispatch_command("retry_latest", {}))
 
 
 @pytest.mark.parametrize("trim_enabled", [False, True])
@@ -257,7 +309,11 @@ def test_explicit_retry_always_submits_original_when_not_shortened(
     path = tmp_path / "original.mp3"
     path.write_bytes(b"retry original")
     monkeypatch.setattr(Config, "trim_long_pauses", True)
-    monkeypatch.setattr(send_audio, "get_latest_audio_path", lambda: path)
+    monkeypatch.setattr(
+        send_audio,
+        "get_latest_recording",
+        lambda: retry_cache.RetryRecording(path, RecordingMode.POLISH),
+    )
     monkeypatch.setattr(send_audio, "decode_recording", lambda _: audio)
     monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
     detector.return_value = analysis(audio, status)
@@ -280,7 +336,11 @@ def test_retry_decode_failure_or_disabled_trimming_still_submits(
     path = tmp_path / "original.mp3"
     path.write_bytes(b"retry original")
     monkeypatch.setattr(Config, "trim_long_pauses", trim_enabled)
-    monkeypatch.setattr(send_audio, "get_latest_audio_path", lambda: path)
+    monkeypatch.setattr(
+        send_audio,
+        "get_latest_recording",
+        lambda: retry_cache.RetryRecording(path, RecordingMode.POLISH),
+    )
     monkeypatch.setattr(
         send_audio, "decode_recording", Mock(side_effect=RuntimeError("no ffmpeg"))
     )
@@ -300,7 +360,11 @@ def test_retry_without_trimming_measures_original_duration(
     path = tmp_path / "original.mp3"
     path.write_bytes(b"retry original")
     monkeypatch.setattr(Config, "trim_long_pauses", False)
-    monkeypatch.setattr(send_audio, "get_latest_audio_path", lambda: path)
+    monkeypatch.setattr(
+        send_audio,
+        "get_latest_recording",
+        lambda: retry_cache.RetryRecording(path, RecordingMode.POLISH),
+    )
     monkeypatch.setattr(send_audio, "decode_recording", lambda _: audio)
     monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
     asyncio.run(send_audio.retry_latest_audio())
@@ -320,7 +384,11 @@ def test_explicit_retry_saves_shortened_sibling_and_preserves_full(
     path = tmp_path / "original.mp3"
     path.write_bytes(b"retry original")
     monkeypatch.setattr(Config, "trim_long_pauses", True)
-    monkeypatch.setattr(send_audio, "get_latest_audio_path", lambda: path)
+    monkeypatch.setattr(
+        send_audio,
+        "get_latest_recording",
+        lambda: retry_cache.RetryRecording(path, RecordingMode.POLISH),
+    )
     monkeypatch.setattr(send_audio, "decode_recording", lambda _: audio)
     monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
     detector.return_value = analysis(audio, shortened=True)

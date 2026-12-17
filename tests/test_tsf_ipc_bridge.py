@@ -10,7 +10,7 @@ from src.polish.workspace_symbols import (
     WORKSPACE_SYMBOL_CACHE,
     WorkspaceSymbolContext,
 )
-from src.tsf_ipc.bridge import TsfSpeechTipBridge
+from src.tsf_ipc.bridge import TsfSpeechTipBridge, _InputTarget
 from src.tsf_ipc.context_snapshot import encode_context_snapshot
 from src.tsf_ipc.protocol import (
     CompositionStyle,
@@ -347,6 +347,10 @@ def test_successful_internal_cancel_overrides_concurrent_retirement(
             return reply
 
     broker = RetireDuringCancel()
+    monkeypatch.setattr(
+        "src.tsf_ipc.bridge._foreground_target",
+        lambda: _InputTarget(broker.process_id, 10, 20),
+    )
     if defer_final:
         broker.process_name = "ChatGPT.exe"
     else:
@@ -354,8 +358,10 @@ def test_successful_internal_cancel_overrides_concurrent_retirement(
     bridge = TsfSpeechTipBridge(broker)
     pasted = []
 
-    async def paste(text):
+    async def paste(text, *, allow_input):
+        assert allow_input()
         pasted.append(text)
+        return True
 
     monkeypatch.setattr(pipeline, "type_result", paste)
 
@@ -437,8 +443,10 @@ def test_failed_acquire_cannot_bypass_unresolved_native_recovery(
     bridge = TsfSpeechTipBridge(broker)
     pasted = []
 
-    async def paste(text):
+    async def paste(text, *, allow_input):
+        assert allow_input()
         pasted.append(text)
+        return True
 
     monkeypatch.setattr(pipeline, "type_result", paste)
 
@@ -1612,6 +1620,53 @@ def test_chatgpt_multiline_revision_cancels_before_sending_it(enable_bridge):
         Operation.BEGIN,
         Operation.CANCEL,
     ]
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        _InputTarget(1234, 11, 20),
+        _InputTarget(1234, 10, 21),
+        _InputTarget(4567, 10, 20),
+        None,
+    ],
+)
+def test_deferred_preview_keeps_original_target(enable_bridge, monkeypatch, other):
+    broker = FakeBroker(process_name="ChatGPT.exe")
+    bridge = TsfSpeechTipBridge(broker)
+    original = _InputTarget(1234, 10, 20)
+    monkeypatch.setattr("src.tsf_ipc.bridge._foreground_target", lambda: original)
+
+    async def exercise():
+        assert await bridge.begin_or_revise("task", "原文")
+        assert not await bridge.begin_or_revise("task", "第一段\n第二段")
+        assert bridge.can_fallback_to_foreground("task")
+        monkeypatch.setattr("src.tsf_ipc.bridge._foreground_target", lambda: other)
+        assert not await bridge.begin_or_revise("task", "下一次更新")
+        assert not bridge.can_fallback_to_foreground("task")
+        assert bridge.can_fallback_to_foreground("unbound")
+        bridge.release_input_target("task")
+        assert bridge.can_fallback_to_foreground("task")
+
+    asyncio.run(exercise())
+    assert [f.operation for f in broker.frames] == [Operation.BEGIN, Operation.CANCEL]
+
+
+@pytest.mark.parametrize("before", [None, _InputTarget(1234, 10, 19)])
+def test_unverifiable_begin_disallows_fallback(enable_bridge, monkeypatch, before):
+    bridge = TsfSpeechTipBridge(FakeBroker())
+    after = _InputTarget(1234, 10, 20)
+    targets = iter([before, after])
+    monkeypatch.setattr(
+        "src.tsf_ipc.bridge._foreground_target", lambda: next(targets, after)
+    )
+
+    async def exercise():
+        assert await bridge.begin_or_revise("task", "原文")
+        assert await bridge.cancel("task")
+        assert not bridge.can_fallback_to_foreground("task")
+
+    asyncio.run(exercise())
 
 
 def test_chatgpt_failed_preemptive_cancel_blocks_revisions_and_commit(enable_bridge):

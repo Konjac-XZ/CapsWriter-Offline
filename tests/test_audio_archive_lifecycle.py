@@ -36,6 +36,7 @@ def test_cancelled_transcription_preserves_archive_and_bound_model(
     write_release = threading.Event()
     observed_models = []
     output_path = tmp_path / "recording.mp3"
+    monkeypatch.setattr("src.audio.retry_cache.RECORDINGS_DIR", tmp_path)
 
     async def scenario():
         encoding_started = asyncio.Event()

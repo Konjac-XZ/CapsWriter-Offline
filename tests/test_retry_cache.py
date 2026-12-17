@@ -15,9 +15,31 @@ from src.audio import send_audio
 from src.audio import retry_cache
 from src.audio import control_requests
 from src.transcribe.openai import openai_transcribe_audio
+from src.transcribe.events import RecordingMode
 
 
 class RetryCacheTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = mock.patch.object(retry_cache, "RECORDINGS_DIR", Path(temp.name))
+        root.start()
+        self.addCleanup(root.stop)
+
+    def test_failed_index_update_does_not_enable_legacy_retry_after_restart(self):
+        old = retry_cache.RECORDINGS_DIR / "20260110T000000.000000Z_old.wav"
+        old.write_bytes(b"old")
+        with (
+            mock.patch.object(retry_cache, "_unavailable_index", None),
+            mock.patch.object(
+                retry_cache, "_atomic_write", side_effect=OSError("disk full")
+            ),
+        ):
+            retry_cache.reserve_latest_recording("new", 100, RecordingMode.TRANSLATE)
+            self.assertIsNone(retry_cache.get_latest_recording())
+        self.assertIsNone(retry_cache.get_latest_recording())
+        self.assertTrue(old.exists())
+
     def test_latest_archive_skips_unusable_newer_entries(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

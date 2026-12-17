@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import platform
+from collections.abc import Callable
 
 import clipman
 import keyboard
@@ -11,7 +12,9 @@ from src.infra.config import config as Config
 _LOGGER = logging.getLogger("capswriter.pipeline.type_result")
 
 
-async def type_result(text):
+async def type_result(
+    text: str, *, allow_input: Callable[[], bool] | None = None
+) -> bool:
     # 模拟粘贴
     if Config.paste:
         saved_clipboard = None
@@ -29,6 +32,9 @@ async def type_result(text):
         # 复制结果
         clipman.set(text)
 
+        # Clipboard access may have blocked while focus or cancellation changed.
+        if allow_input is not None and not allow_input():
+            return False
         # 粘贴结果
         if platform.system() == "Darwin":  # Mac
             keyboard.press(55)
@@ -45,7 +51,10 @@ async def type_result(text):
 
     # 模拟打印
     else:
+        if allow_input is not None and not allow_input():
+            return False
         keyboard.write(text)
+    return True
 
 
 # 直打（用于增量转录结果输出）。不改动 Config.paste，以调用方控制"键入"与"粘贴"。

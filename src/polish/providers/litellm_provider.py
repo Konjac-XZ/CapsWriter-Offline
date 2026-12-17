@@ -58,10 +58,23 @@ def _extract_content(value: Any) -> str | None:
     return "".join(parts) or None
 
 
+def _check_completion(choice: Any) -> None:
+    reason = _value(choice, "finish_reason")
+    if isinstance(reason, str) and reason.casefold() in {
+        "length",
+        "max_tokens",
+        "max_output_tokens",
+        "content_filter",
+    }:
+        raise ValueError(f"Incomplete model response (finish_reason={reason})")
+
+
 def _extract_delta(chunk: Any) -> str | None:
     choices = _value(chunk, "choices", [])
     if not choices:
         return None
+    # The terminal chunk may contain only finish_reason, with no delta.
+    _check_completion(choices[0])
     delta = _value(choices[0], "delta")
     return _extract_content(_value(delta, "content"))
 
@@ -70,6 +83,7 @@ def _extract_result_text(result: Any) -> str | None:
     choices = _value(result, "choices", [])
     if not choices:
         return None
+    _check_completion(choices[0])
     message = _value(choices[0], "message")
     return _extract_content(_value(message, "content"))
 

@@ -188,6 +188,108 @@ def test_cancelled_hides_task_without_provider_failure(monkeypatch):
     assert failures == []
 
 
+@pytest.mark.parametrize("change_during_copy", [False, True])
+def test_target_change_holds_final_without_paste(monkeypatch, change_during_copy):
+    from src.pipeline import type_result as output
+
+    bridge = FakeBridge()
+    released, copied, sent = [], [], []
+    monkeypatch.setattr(
+        bridge,
+        "can_fallback_to_foreground",
+        lambda _: change_during_copy and not copied,
+        raising=False,
+    )
+    monkeypatch.setattr(bridge, "release_input_target", released.append, raising=False)
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _: False)
+    monkeypatch.setattr(pipeline.Config, "paste", True)
+    monkeypatch.setattr(pipeline.clipman, "init", lambda: None)
+    monkeypatch.setattr(pipeline.clipman, "get", lambda: "old")
+    monkeypatch.setattr(pipeline.clipman, "set", copied.append)
+    monkeypatch.setattr(output.keyboard, "send", sent.append)
+    monkeypatch.setattr(pipeline, "record_input_characters", pytest.fail)
+    monkeypatch.setattr(pipeline, "record_finalized_text", pytest.fail)
+    now = time.time()
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text="result",
+        ),
+        bridge,
+    )
+    assert released == ["task"]
+    assert not sent and copied[-1] == Cosmic.last_request_final_text == "result"
+
+
+def test_auxiliary_failures_do_not_stop_next_delivery(monkeypatch):
+    from src.keyboard import play_music
+
+    bridge = FakeBridge()
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(args)
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(pipeline, "should_polish_text", lambda _: False)
+    monkeypatch.setattr(pipeline.Config, "save_audio", True)
+    monkeypatch.setattr(pipeline.Config, "save_markdown", True)
+    monkeypatch.setattr(Cosmic, "audio_files", {"first": "first", "second": "second"})
+    for name in (
+        "rename_audio",
+        "write_md",
+        "record_input_characters",
+        "record_finalized_text",
+    ):
+        monkeypatch.setattr(pipeline, name, fail)
+    monkeypatch.setattr(play_music, "play_completion_sound", fail)
+    monkeypatch.setattr(pipeline, "get_tsf_speech_tip_bridge", lambda: bridge)
+    now = time.time()
+
+    async def run():
+        queue = asyncio.Queue()
+        Cosmic.queue_out = queue
+        for task_id in ("first", "second"):
+            queue.put_nowait(
+                TranscriptionRevisionEvent(
+                    task_id=task_id,
+                    revision=TranscriptionRevision(
+                        "draft", RevisionStability.REVISABLE
+                    ),
+                )
+            )
+            queue.put_nowait(
+                TranscriptionFinalEvent(
+                    task_id=task_id,
+                    timing=TranscriptionTiming(now - 1, now, now),
+                    text=task_id,
+                )
+            )
+        consumer = asyncio.create_task(pipeline.recv_result())
+        try:
+            await asyncio.wait_for(queue.join(), timeout=2)
+        finally:
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await consumer
+
+    asyncio.run(run())
+    assert bridge.commits == [("first", "first"), ("second", "second")]
+    assert len(calls) == 10
+
+
+def test_rename_audio_removes_control_characters(monkeypatch, tmp_path):
+    source = tmp_path / "audio.wav"
+    source.write_bytes(b"audio")
+    monkeypatch.setattr(Cosmic, "audio_files", {"task": source})
+    monkeypatch.setattr(pipeline.Config, "audio_name_len", 30)
+    renamed = pipeline.rename_audio("task", "a\nb\tc\r\nd\x00e", time.time())
+    assert renamed is not None and renamed.name.endswith("a b c d e.wav")
+    assert renamed.read_bytes() == b"audio"
+
+
 def test_final_commit_gates_history_stats_and_completion_sound(monkeypatch):
     now = time.time()
     bridge = FakeBridge()
@@ -388,6 +490,66 @@ def test_translation_uses_cleaned_asr_without_successful_polishing(
     assert bridge.commits == [("task", "translated")]
     assert ("INFO", "translation.result", "翻译结果：translated") in records
     assert not any(event == "polish.result" for _level, event, _message in records)
+
+
+@pytest.mark.parametrize("truncated", [True, False])
+def test_unchanged_polish_and_truncated_fallback_have_distinct_status(
+    monkeypatch, truncated
+):
+    from src.polish import llm_polish
+    from src.polish.providers import litellm_provider
+    from tests.test_polish_postprocessors import _request_context
+
+    context = _request_context()
+    bridge = FakeBridge()
+    records = {}
+    text = "完整原文"
+
+    async def prepare():
+        return context
+
+    async def complete(**kwargs):
+        content = "部分" if truncated else text
+        reason = "length" if truncated else "stop"
+        if not kwargs["stream"]:
+            return {
+                "choices": [{"message": {"content": content}, "finish_reason": reason}]
+            }
+
+        async def stream():
+            yield {"choices": [{"delta": {"content": content}}]}
+            yield {"choices": [{"delta": {}, "finish_reason": reason}]}
+
+        return stream()
+
+    monkeypatch.setattr(llm_polish, "_cfg", lambda: context.cfg)
+    monkeypatch.setattr(llm_polish, "prefetch_polish_request_context", prepare)
+    monkeypatch.setattr(litellm_provider, "acompletion", complete)
+    monkeypatch.setattr(
+        pipeline,
+        "log_event",
+        lambda _l, _level, event, _m, **kw: records.update({event: kw}),
+    )
+    monkeypatch.setattr(pipeline, "record_input_characters", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "record_finalized_text", lambda *a, **kw: None)
+    monkeypatch.setattr("src.keyboard.play_music.play_completion_sound", lambda: None)
+    monkeypatch.setattr(pipeline.Config, "save_markdown", False)
+    now = time.time()
+    _run_one(
+        monkeypatch,
+        TranscriptionFinalEvent(
+            task_id="task",
+            timing=TranscriptionTiming(now - 1, now, now),
+            text=text,
+        ),
+        bridge,
+    )
+    assert bridge.commits == [("task", text)]
+    if truncated:
+        assert "polish.result" not in records
+        assert records["transcription.final_text"]["polish_succeeded"] is False
+    else:
+        assert records["polish.result"]["polish_succeeded"] is True
 
 
 def test_final_output_constraint_removes_only_sentence_end_punctuation():
@@ -857,7 +1019,8 @@ def test_failed_delivery_copies_completed_result_without_insertion(
         await on_text("partial translation")
         return " completed translation "
 
-    async def paste(_text):
+    async def paste(_text, *, allow_input):
+        assert allow_input()
         assert delivery_failure == "paste"
         raise RuntimeError("paste failed")
 

@@ -6,6 +6,8 @@ import asyncio
 import logging
 import math
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 
 import clipman
@@ -47,8 +49,10 @@ logger = logging.getLogger("capswriter.pipeline.recv_result")
 
 
 class DeliveryOutcome(StrEnum):
+    CANCELLED = "cancelled"
     COMMITTED = "committed"
     FALLBACK_PASTED = "fallback_pasted"
+    TARGET_CHANGED = "target_changed"
     SUPPRESSED = "suppressed"
     FAILED = "failed"
 
@@ -105,7 +109,7 @@ async def _cancel_composition(tsf_bridge, task_id: str) -> bool:
 
 async def _handle_revision(tsf_bridge, event: TranscriptionRevisionEvent) -> None:
     revision = event.revision
-    if revision is None:
+    if revision is None or Cosmic.is_abandoned(event.task_id):
         return
     # Revisions only update an uncommitted TSF composition. When TSF has no
     # foreground context, retain the hypothesis in bridge/overlay state and
@@ -129,18 +133,32 @@ async def _handle_revision(tsf_bridge, event: TranscriptionRevisionEvent) -> Non
 
 
 async def _deliver_final(tsf_bridge, task_id: str, text: str) -> DeliveryOutcome:
+    if Cosmic.is_abandoned(task_id):
+        await _cancel_composition(tsf_bridge, task_id)
+        return DeliveryOutcome.CANCELLED
     if tsf_bridge.owns_task(task_id):
         if await tsf_bridge.commit(task_id, text):
             return DeliveryOutcome.COMMITTED
-        if not await _cancel_composition(tsf_bridge, task_id):
+        rolled_back = await _cancel_composition(tsf_bridge, task_id)
+        if Cosmic.is_abandoned(task_id):
+            return DeliveryOutcome.CANCELLED
+        if not rolled_back:
             return DeliveryOutcome.SUPPRESSED
     elif getattr(
         tsf_bridge, "take_failed_termination_rollback", lambda _task_id: False
     )(task_id):
         return DeliveryOutcome.SUPPRESSED
 
+    check_target = getattr(tsf_bridge, "can_fallback_to_foreground", lambda _: True)
+
+    def allow_input() -> bool:
+        return check_target(task_id) and not Cosmic.is_abandoned(task_id)
+
     try:
-        await type_result(text)
+        if not allow_input() or not await type_result(text, allow_input=allow_input):
+            if Cosmic.is_abandoned(task_id):
+                return DeliveryOutcome.CANCELLED
+            return DeliveryOutcome.TARGET_CHANGED
     except Exception as exc:
         log_exception(
             logger,
@@ -154,7 +172,36 @@ async def _deliver_final(tsf_bridge, task_id: str, text: str) -> DeliveryOutcome
     return DeliveryOutcome.FALLBACK_PASTED
 
 
+@contextmanager
+def _after_delivery(task_id: str, operation: str) -> Iterator[None]:
+    """A secondary failure must not undo delivery or stop the consumer."""
+    try:
+        yield
+    except Exception as exc:
+        log_exception(
+            logger,
+            "WARNING",
+            "delivery.side_effect_failed",
+            f"文本已上屏，{operation}失败",
+            exc,
+            task_id=task_id,
+            operation=operation,
+        )
+
+
+async def _stop_if_abandoned(tsf_bridge, event: TranscriptionFinalEvent) -> bool:
+    if not Cosmic.is_abandoned(event.task_id):
+        return False
+    for task in (event.polish_prefetch_task, event.polish_warmup_task):
+        if task is not None and not task.done():
+            task.cancel()
+    await _cancel_composition(tsf_bridge, event.task_id)
+    return True
+
+
 async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
+    if await _stop_if_abandoned(tsf_bridge, event):
+        return
     if event.timing is None:
         raise RuntimeError("Final transcription event is missing timing")
     raw_asr = event.text
@@ -195,6 +242,8 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     async def apply_working_text(revised_text: str) -> None:
         # Ownership can change while a preceding revision waits for its ACK,
         # for example when a host processor defers to final paste.
+        if Cosmic.is_abandoned(event.task_id):
+            return
         if not tsf_bridge.owns_task(event.task_id):
             return
         await tsf_bridge.begin_or_revise(
@@ -210,12 +259,16 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         # The final ASR event can contain a suffix that was not present in the
         # last streaming revision. Keep the complete ASR hypothesis visible
         # until the first cumulative polish revision replaces it.
+        if await _stop_if_abandoned(tsf_bridge, event):
+            return
         await tsf_bridge.begin_or_revise(
             event.task_id,
             text,
             CompositionStyle.TRANSCRIPTION,
         )
 
+        if await _stop_if_abandoned(tsf_bridge, event):
+            return
         revision_stream = LatestTextRevisionCoalescer(
             apply_working_text,
             label=event.task_id,
@@ -250,6 +303,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         polish_task = asyncio.create_task(
             polish_text(
                 text,
+                raise_on_failure=True,
                 task_id=event.task_id,
                 on_text=on_polished_text,
                 on_request_context=capture_polish_context,
@@ -269,10 +323,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             polish_succeeded = True
         except asyncio.CancelledError:
             await revision_stream.cancel()
-            if Cosmic.abandon_requested or event.task_id in Cosmic.abandoned_task_ids:
-                await _cancel_composition(tsf_bridge, event.task_id)
-                Cosmic.abandoned_task_ids.discard(event.task_id)
-                Cosmic.abandon_requested = False
+            if await _stop_if_abandoned(tsf_bridge, event):
                 return
             raise
         except Exception as exc:
@@ -290,6 +341,8 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             await revision_stream.close(flush=False)
             if Cosmic.active_polish_task is polish_task:
                 Cosmic.active_polish_task = None
+    if await _stop_if_abandoned(tsf_bridge, event):
+        return
     text = pangu.spacing_text(text)
     text = _apply_final_output_constraints(
         text,
@@ -329,6 +382,8 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             await _cancel_warmup_before_request(
                 event.polish_warmup_task, stage="translation"
             )
+            if await _stop_if_abandoned(tsf_bridge, event):
+                return
             await tsf_bridge.begin_or_revise(
                 event.task_id, text, CompositionStyle.TRANSCRIPTION
             )
@@ -338,6 +393,8 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
                 event.task_id, text, CompositionStyle.POLISHING
             )
 
+        if await _stop_if_abandoned(tsf_bridge, event):
+            return
         polished_source = text
         translation_stream = LatestTextRevisionCoalescer(
             apply_working_text, label=event.task_id
@@ -369,10 +426,7 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             translation_succeeded = True
         except asyncio.CancelledError:
             await translation_stream.cancel()
-            if Cosmic.abandon_requested or event.task_id in Cosmic.abandoned_task_ids:
-                await _cancel_composition(tsf_bridge, event.task_id)
-                Cosmic.abandoned_task_ids.discard(event.task_id)
-                Cosmic.abandon_requested = False
+            if await _stop_if_abandoned(tsf_bridge, event):
                 return
             raise
         except Exception as exc:
@@ -390,9 +444,6 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             await translation_stream.close(flush=False)
             if Cosmic.active_polish_task is translation_task:
                 Cosmic.active_polish_task = None
-    # Keep the final, post-processing result available even when delivery to
-    # the foreground application cannot be confirmed.
-    Cosmic.last_request_final_text = text
     if translation_succeeded or not polish_succeeded:
         result_label = "翻译结果" if translation_succeeded else "识别结果"
         log_event(
@@ -444,7 +495,15 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
         ),
     )
     delivery = await _deliver_final(tsf_bridge, event.task_id, text)
-    if delivery in {DeliveryOutcome.SUPPRESSED, DeliveryOutcome.FAILED}:
+    if delivery is DeliveryOutcome.CANCELLED:
+        return
+    # Retain failed deliveries for recovery, but never publish abandoned text.
+    Cosmic.last_request_final_text = text
+    if delivery in {
+        DeliveryOutcome.SUPPRESSED,
+        DeliveryOutcome.FAILED,
+        DeliveryOutcome.TARGET_CHANGED,
+    }:
         clipboard_copied = False
         try:
             clipman.init()
@@ -468,10 +527,16 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
             delivery=delivery.value,
             clipboard_copied=clipboard_copied,
         )
+        reason = {
+            DeliveryOutcome.TARGET_CHANGED: "输入目标已变化或无法确认，已停止自动上屏",
+            DeliveryOutcome.FAILED: "粘贴最终转录结果失败",
+            DeliveryOutcome.SUPPRESSED: "无法确认撤销未完成文本，已抑制最终输出以避免重复",
+        }[delivery]
         gui_log_event(
             "ERROR",
             "delivery.final_failed",
-            "无法确认撤销未完成文本，已抑制最终输出以避免重复；"
+            reason
+            + "；"
             + (
                 "最终结果已复制到剪贴板"
                 if clipboard_copied
@@ -517,31 +582,38 @@ async def _handle_final(tsf_bridge, event: TranscriptionFinalEvent) -> None:
     # All persistent/user side effects are gated by confirmed delivery.
     file_audio = None
     if Config.save_audio and event.task_id in Cosmic.audio_files:
-        file_audio = rename_audio(event.task_id, text, event.timing.started_at)
+        with _after_delivery(event.task_id, "重命名录音"):
+            file_audio = rename_audio(event.task_id, text, event.timing.started_at)
     if Config.save_markdown:
-        write_md(text, event.timing.started_at, file_audio)
-    count = record_input_characters(
-        text,
-        audio_duration_seconds=event.audio_duration_seconds or 0.0,
-        submitted_audio_duration_seconds=event.submitted_audio_duration_seconds,
-        log_interval=Config.daily_input_log_interval,
-    )
-    if count is not None:
-        gui_event("daily_input_count", count=count)
-    tracked_session_id = getattr(
-        tsf_bridge, "take_committed_session_id", lambda _task_id: None
-    )(event.task_id)
-    if not translation_succeeded:
-        record_finalized_text(
+        with _after_delivery(event.task_id, "保存 Markdown"):
+            write_md(text, event.timing.started_at, file_audio)
+    with _after_delivery(event.task_id, "更新输入统计"):
+        count = record_input_characters(
             text,
-            tracked_session_id,
-            asr_text=raw_asr,
-            polish_textbox_context=polish_textbox_context,
-            polish_history_context=polish_history_context,
+            audio_duration_seconds=event.audio_duration_seconds or 0.0,
+            submitted_audio_duration_seconds=event.submitted_audio_duration_seconds,
+            log_interval=Config.daily_input_log_interval,
         )
-    from src.keyboard.play_music import play_completion_sound
+        if count is not None:
+            gui_event("daily_input_count", count=count)
+    tracked_session_id = None
+    with _after_delivery(event.task_id, "获取上屏会话"):
+        tracked_session_id = getattr(
+            tsf_bridge, "take_committed_session_id", lambda _task_id: None
+        )(event.task_id)
+    if not translation_succeeded:
+        with _after_delivery(event.task_id, "保存历史"):
+            record_finalized_text(
+                text,
+                tracked_session_id,
+                asr_text=raw_asr,
+                polish_textbox_context=polish_textbox_context,
+                polish_history_context=polish_history_context,
+            )
+    with _after_delivery(event.task_id, "播放完成提示音"):
+        from src.keyboard.play_music import play_completion_sound
 
-    play_completion_sound()
+        play_completion_sound()
     log_event(
         logger,
         "DEBUG",
@@ -598,8 +670,6 @@ async def _handle_failure(tsf_bridge, event: TranscriptionFailureEvent) -> None:
 
 async def _handle_cancelled(tsf_bridge, event: TranscriptionCancelledEvent) -> None:
     await _cancel_composition(tsf_bridge, event.task_id)
-    Cosmic.abandoned_task_ids.discard(event.task_id)
-    Cosmic.abandon_requested = False
     log_event(
         logger,
         "DEBUG",
@@ -621,12 +691,7 @@ async def recv_result() -> None:
                 await _handle_revision(tsf_bridge, event)
                 continue
             if isinstance(event, TranscriptionFinalEvent):
-                if event.task_id in Cosmic.abandoned_task_ids:
-                    await _cancel_composition(tsf_bridge, event.task_id)
-                    Cosmic.abandoned_task_ids.discard(event.task_id)
-                    Cosmic.abandon_requested = False
-                else:
-                    await _handle_final(tsf_bridge, event)
+                await _handle_final(tsf_bridge, event)
             elif isinstance(event, TranscriptionEmptyEvent):
                 await _handle_empty(tsf_bridge, event)
             elif isinstance(event, TranscriptionFailureEvent):
@@ -636,7 +701,13 @@ async def recv_result() -> None:
             else:
                 raise TypeError(f"Unsupported pipeline event: {type(event).__name__}")
             _emit_status_overlay("hide")
+            Cosmic.abandoned_task_ids.discard(event.task_id)
             if Cosmic.active_task_id == event.task_id:
+                Cosmic.abandon_requested = False
                 Cosmic.active_task_id = None
         finally:
             Cosmic.queue_out.task_done()
+            if not isinstance(event, TranscriptionRevisionEvent):
+                release = getattr(tsf_bridge, "release_input_target", None)
+                if release is not None:
+                    release(event.task_id)

@@ -40,3 +40,9 @@ class Cosmic:
         "polish_elapsed_ms": None,
         "polish_ttft_ms": None,
     }
+
+    @classmethod
+    def is_abandoned(cls, task_id: str) -> bool:
+        return task_id in cls.abandoned_task_ids or (
+            cls.abandon_requested and cls.active_task_id == task_id
+        )

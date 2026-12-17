@@ -520,7 +520,8 @@ def test_sdk_stop_timeout_returns_empty_result_for_http_fallback(monkeypatch):
     assert result.failure.code is FailureCode.TIMED_OUT
 
 
-def test_empty_streaming_result_continues_to_http_upload(monkeypatch):
+def test_empty_streaming_result_continues_to_http_upload(monkeypatch, tmp_path):
+    monkeypatch.setattr("src.audio.retry_cache.RECORDINGS_DIR", tmp_path)
     from src.audio import send_audio as send_audio_module
     from src.provider.domain import InputMode, ModelRef
 

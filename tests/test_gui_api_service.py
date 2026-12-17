@@ -1,5 +1,6 @@
 import asyncio
 import io
+import os
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -562,7 +563,11 @@ def test_command_loop_emits_correlated_result(monkeypatch):
 
     assert events[0] == (
         "protocol_hello",
-        {"protocol_version": 2, "translation_shortcut_enabled": False},
+        {
+            "protocol_version": 2,
+            "process_id": os.getpid(),
+            "translation_shortcut_enabled": False,
+        },
     )
     assert events[1][0] == "command_result"
     assert events[1][1]["request_id"] == "abc"

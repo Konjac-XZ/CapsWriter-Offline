@@ -26,7 +26,9 @@ from src.infra.cosmic import Cosmic
 from src.audio.create_file import create_file
 from src.audio.finish_file import finish_file
 from src.audio.retry_cache import (
-    get_latest_audio_path,
+    RetryRecording,
+    get_latest_recording,
+    reserve_latest_recording,
     mime_for_path,
     write_recording_archive,
     write_optional_trimmed_recording,
@@ -221,8 +223,12 @@ async def _prepare_and_archive_recording(
     audio_concat: np.ndarray,
     task_id: str,
     time_start: float,
+    recording_mode: RecordingMode = RecordingMode.POLISH,
 ) -> tuple[bytes, str, float, int, int]:
     """Archive the full recording; reuse this payload when no shortening is needed."""
+    await asyncio.to_thread(
+        reserve_latest_recording, task_id, time_start, recording_mode
+    )
     audio_proc, actual_sr = preprocess_audio(audio_concat)
     (
         payload_buf,
@@ -938,6 +944,7 @@ async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
                     audio_concat=audio_concat,
                     task_id=task_id,
                     time_start=time_start,
+                    recording_mode=recording_mode,
                 ),
                 name=f"recording_archive:{task_id}",
             )
@@ -1162,18 +1169,21 @@ async def send_audio(recording_mode: RecordingMode = RecordingMode.POLISH):
         Cosmic.transcribe_busy = False
 
 
-async def retry_latest_audio() -> None:
+async def retry_latest_audio(recording: RetryRecording | None = None) -> None:
+    recording = recording or get_latest_recording()
+    if recording is None:
+        logger.warning("没有可重试的最近录音")
+        return
+    latest_path = recording.path
     task_id = str(uuid.uuid1())
     with capture_lock:
         Cosmic.recording_owner = task_id
         Cosmic.abandon_requested = False
-    machine = TranscriptionTaskMachine(task_id, Cosmic.queue_out)
+    machine = TranscriptionTaskMachine(
+        task_id, Cosmic.queue_out, recording_mode=recording.mode
+    )
     await machine.begin()
     get_tsf_speech_tip_bridge().reset_route_log()
-    latest_path = get_latest_audio_path()
-    if latest_path is None:
-        logger.warning("没有可重试的最近录音")
-        return
 
     try:
         Cosmic.transcribe_busy = True

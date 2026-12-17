@@ -1699,6 +1699,7 @@ async def translate_text(
 async def polish_text(
     text: str,
     *,
+    raise_on_failure: bool = False,
     task_id: str | None = None,
     on_delta: PolishStreamCallback | None = None,
     on_text: PolishStreamCallback | None = None,
@@ -1716,6 +1717,8 @@ async def polish_text(
         _feature_state_logged = True
 
     if not should_polish_text(text):
+        if raise_on_failure:
+            raise RuntimeError("Polish disabled before request")
         return text
 
     context: PolishRequestContext | None = None
@@ -1735,6 +1738,8 @@ async def polish_text(
     if context is None:
         context = await prefetch_polish_request_context()
     if context is None:
+        if raise_on_failure:
+            raise RuntimeError("Polish context unavailable")
         return text
 
     if on_request_context is not None:
@@ -1753,6 +1758,8 @@ async def polish_text(
     if not context.model or not _is_litellm_model_name(context.model):
         if not _missing_config_warned:
             _missing_config_warned = True
+        if raise_on_failure:
+            raise RuntimeError("Polish model unavailable")
         return text
 
     _missing_config_warned = False
@@ -1988,7 +1995,6 @@ async def polish_text(
         await invoke_callback(on_text, revised_text)
 
     try:
-        _t_http = time.monotonic()
         if on_request_ready is not None:
             on_request_ready()
         if ttft_monitor is not None:
@@ -2015,6 +2021,8 @@ async def polish_text(
         finally:
             if not bool(context.provider_options.get("reuse_client", True)):
                 await provider.close()
+        if not isinstance(result.text, str) or not result.text.strip():
+            raise ValueError("Polish provider returned no usable text")
         if learned_rule_ids:
             try:
                 from src.personalization.store import record_rule_usage
@@ -2055,25 +2063,19 @@ async def polish_text(
                 result.usage_is_final,
                 result.termination_reason,
             )
-        polished = result.text
-        _http_elapsed = time.monotonic() - _t_http
-        if isinstance(polished, str) and polished.strip():
-            polished_text = polished.strip()
-            polished_text = run_polish_postprocessors(
-                polished_text,
-                PolishPostprocessContext(
-                    source_text=text,
-                    textbox_context=context.captured_textbox_context,
-                    active_textbox_state=context.active_textbox_state,
-                ),
-                context.cfg,
-            )
-            # Current-line prefix removal is handled by the conservative
-            # postprocessor; do not use the legacy arbitrary-overlap helper.
-            return apply_regex_replacements(polished_text, stage="polish")
-
-        return text
+        polished_text = run_polish_postprocessors(
+            result.text.strip(),
+            PolishPostprocessContext(
+                source_text=text,
+                textbox_context=context.captured_textbox_context,
+                active_textbox_state=context.active_textbox_state,
+            ),
+            context.cfg,
+        )
+        return apply_regex_replacements(polished_text, stage="polish")
     except Exception:
+        if raise_on_failure:
+            raise
         return text
     finally:
         if hard_warning_timer is not None:

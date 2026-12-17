@@ -36,7 +36,8 @@ record_shortcut_pressed = False
 translation_shortcut_pressed = False
 textbox_context_toggle_pressed = False
 escape_abort_pressed = False
-sessions = []
+# Only the recording worker touches these Core Audio handles.
+_muted_volumes: list[Any] = []
 _debug_action_count = 0
 _DEBUG_SLOW_MS = 250.0
 _FEEDBACK_AUDIO_PROCESS_NAMES = frozenset({"ffplay.exe", "capswriter.winui.exe"})
@@ -187,10 +188,13 @@ def shortcut_correct(e: keyboard.KeyboardEvent, shortcut: str | None = None):
     return True
 
 
-def mute_all_sessions():
-    global sessions
-    with _timed_step("mute:GetAllSessions"):
-        sessions = AudioUtilities.GetAllSessions()
+def mute_all_sessions() -> None:
+    try:
+        with _timed_step("mute:GetAllSessions"):
+            sessions = AudioUtilities.GetAllSessions()
+    except Exception:
+        _LOGGER.warning("无法枚举音频会话，继续录音", exc_info=True)
+        return
     muted_count = 0
     feedback_skipped = 0
     for session in sessions:
@@ -200,7 +204,10 @@ def mute_all_sessions():
             continue
         try:
             volume = session.SimpleAudioVolume
+            if volume.GetMute():
+                continue
             volume.SetMute(1, None)
+            _muted_volumes.append(volume)
             muted_count += 1
         except Exception:
             continue
@@ -210,25 +217,17 @@ def mute_all_sessions():
     )
 
 
-def unmute_all_sessions():
-    global sessions
+def unmute_all_sessions() -> None:
+    global _muted_volumes
+    volumes, _muted_volumes = _muted_volumes, []
     unmuted_count = 0
-    feedback_skipped = 0
-    for session in sessions:
-        process_name = _safe_session_process_name(session)
-        if _is_feedback_audio_process(process_name):
-            feedback_skipped += 1
-            continue
+    for volume in volumes:
         try:
-            volume = session.SimpleAudioVolume
             volume.SetMute(0, None)
             unmuted_count += 1
         except Exception:
-            continue
-    _debug_log(
-        f"unmute:sessions total={len(sessions)} unmuted={unmuted_count} "
-        f"feedback_skipped={feedback_skipped}"
-    )
+            _LOGGER.debug("恢复音频会话静音状态失败", exc_info=True)
+    _debug_log(f"unmute:sessions total={len(volumes)} unmuted={unmuted_count}")
 
 
 def launch_task(
@@ -377,9 +376,8 @@ def cancel_task():
             _emit_status_overlay("hide")
 
     # 取消音频静音
-    if Config.mute_other_audio:
-        with _timed_step("cancel:unmute_all_sessions"):
-            unmute_all_sessions()
+    with _timed_step("cancel:unmute_all_sessions"):
+        unmute_all_sessions()
 
     # 取消音频暂停
     global unpause_needed
@@ -422,8 +420,7 @@ def _restore_abandoned_recording() -> None:
     else:
         status.stop()
         _emit_status_overlay("hide")
-        if Config.mute_other_audio:
-            unmute_all_sessions()
+        unmute_all_sessions()
 
         global unpause_needed
         if Config.pause_other_audio and unpause_needed:
@@ -459,14 +456,11 @@ def finish_task():
         end_recording("finish", stopped_at)
     with _timed_step("finish:status_stop"):
         status.stop()
+    with _timed_step("finish:unmute_all_sessions"):
+        unmute_all_sessions()
     if Cosmic.loop is None:
         _emit_status_overlay("hide")
         return
-
-    # 取消音频静音
-    if Config.mute_other_audio:
-        with _timed_step("finish:unmute_all_sessions"):
-            unmute_all_sessions()
 
     # 结束任务时播放提示音
     if Config.play_stop_music:

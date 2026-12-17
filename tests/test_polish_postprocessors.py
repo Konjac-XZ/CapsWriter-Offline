@@ -571,6 +571,15 @@ def test_polish_text_does_not_postprocess_empty_provider_results(
         == "ASR 原文"
     )
 
+    with pytest.raises(ValueError, match="no usable text"):
+        asyncio.run(
+            llm_polish.polish_text(
+                "ASR 原文",
+                prepared_context=context,
+                raise_on_failure=True,
+            )
+        )
+
 
 def test_polish_text_does_not_postprocess_provider_failure(monkeypatch):
     context = _request_context()
@@ -598,6 +607,15 @@ def test_polish_text_does_not_postprocess_provider_failure(monkeypatch):
         asyncio.run(llm_polish.polish_text("ASR 原文", prepared_context=context))
         == "ASR 原文"
     )
+
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        asyncio.run(
+            llm_polish.polish_text(
+                "ASR 原文",
+                prepared_context=context,
+                raise_on_failure=True,
+            )
+        )
 
 
 def test_polish_text_does_not_postprocess_when_polishing_is_skipped(monkeypatch):

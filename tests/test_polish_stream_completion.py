@@ -165,6 +165,47 @@ def test_incomplete_stream_waits_for_more_text_before_completion(
     assert result.termination_reason is PolishTerminationReason.HIGH_CONFIDENCE_IDLE
 
 
+@pytest.mark.parametrize("reason", ["length", "max_tokens", "content_filter"])
+@pytest.mark.parametrize("retry_complete", [True, False])
+def test_truncated_stream_never_commits_partial_text(
+    monkeypatch, reason, retry_complete
+):
+    from src.polish.providers import litellm_provider
+
+    stream = _HangingStream(
+        [
+            {"choices": [{"delta": {"content": "partial"}}]},
+            {"choices": [{"delta": {}, "finish_reason": reason}]},
+        ]
+    )
+    calls = []
+
+    async def complete(**kwargs):
+        calls.append(kwargs["stream"])
+        if kwargs["stream"]:
+            return stream
+        return {
+            "choices": [
+                {
+                    "message": {"content": "complete" if retry_complete else "partial"},
+                    "finish_reason": "stop" if retry_complete else reason,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(litellm_provider, "acompletion", complete)
+    request = PolishCompletionRequest(model="openai/test", messages=[])
+    if retry_complete:
+        result = asyncio.run(_provider().complete(request))
+        assert result.text == "complete"
+        assert result.termination_reason is PolishTerminationReason.NONSTREAM_FALLBACK
+    else:
+        with pytest.raises(ValueError, match=reason):
+            asyncio.run(_provider().complete(request))
+    assert calls == [True, False]
+    assert stream.close_calls == 1
+
+
 def test_external_cancellation_is_not_converted_to_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

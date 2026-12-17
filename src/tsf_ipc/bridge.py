@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import json
 import logging
@@ -11,7 +12,9 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from src.infra.config import config as Config
+from src.infra.cosmic import Cosmic
 from src.infra.runtime_logging import TRACE_LEVEL, log_event, trace
+from src.polish.textbox_context import GUITHREADINFO, _get_window_process_id
 
 from .host_processor import (
     DEFAULT_HOST_PROCESSOR_REGISTRY,
@@ -76,6 +79,28 @@ class SpeechTipBroker(Protocol):
     def set_event_handler(self, handler: Callable[[Frame], None] | None) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _InputTarget:
+    process_id: int
+    window: int
+    focus: int
+
+
+def _foreground_target() -> _InputTarget | None:
+    """Read the active window and native keyboard focus in a single snapshot."""
+    info = GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(info)
+    try:
+        if not ctypes.windll.user32.GetGUIThreadInfo(0, ctypes.byref(info)):
+            return None
+    except (AttributeError, OSError):
+        return None
+    if not info.hwndActive or not info.hwndFocus:
+        return None
+    pid = _get_window_process_id(info.hwndFocus)
+    return _InputTarget(pid, info.hwndActive, info.hwndFocus) if pid else None
+
+
 @dataclass(slots=True)
 class _CompositionState:
     task_id: str
@@ -106,6 +131,9 @@ class TsfSpeechTipBridge:
         self._broker = broker or WindowsNamedPipeBroker()
         self._processor_registry = processor_registry or DEFAULT_HOST_PROCESSOR_REGISTRY
         self._state: _CompositionState | None = None
+        # An applied BEGIN binds its task even after a successful CANCEL.
+        # A missing entry is unbound; None is bound but unverifiable.
+        self._input_targets: dict[str, _InputTarget | None] = {}
         self._lifecycle_epoch = 0
         self._acquisition_uncertain = False
         self._lock = asyncio.Lock()
@@ -1187,6 +1215,15 @@ class TsfSpeechTipBridge:
                 frame.text,
             )
 
+    def can_fallback_to_foreground(self, task_id: str) -> bool:
+        if task_id not in self._input_targets:
+            return True
+        target = self._input_targets[task_id]
+        return target is not None and target == _foreground_target()
+
+    def release_input_target(self, task_id: str) -> None:
+        self._input_targets.pop(task_id, None)
+
     async def begin_or_revise(
         self,
         task_id: str,
@@ -1231,6 +1268,11 @@ class TsfSpeechTipBridge:
                     state.text = text
                 return applied is not None
 
+            # A deferred/terminated preview must not acquire a new foreground
+            # client when another revision arrives for the same task.
+            if task_id in self._input_targets:
+                return False
+
             # Once a new speech task starts, no later edit event may revise the
             # preceding history item. This also protects against hosts whose
             # committed TSF range has forward gravity.
@@ -1262,6 +1304,7 @@ class TsfSpeechTipBridge:
 
             self._rollback_confirmed_tasks.discard(task_id)
             self._rollback_failed_tasks.discard(task_id)
+            target = _foreground_target()
             session_id = uuid.uuid4()
             acquire = getattr(self._broker, "acquire", None)
             selected = (
@@ -1322,11 +1365,19 @@ class TsfSpeechTipBridge:
                 client_handle=state.client_handle,
                 accept_rejection=True,
             )
-            if not self._composition_is_current(state):
-                return False
             begin_applied = reply is not None and reply.frame.status == int(
                 Status.APPLIED
             )
+            if begin_applied and reply is not None:
+                self._input_targets[task_id] = (
+                    target
+                    if target is not None
+                    and target.process_id == reply.process_id
+                    and target == _foreground_target()
+                    else None
+                )
+            if not self._composition_is_current(state):
+                return False
             state.defer_final = not begin_applied
             if begin_applied and reply is not None:
                 self._acquisition_uncertain = False
@@ -1436,6 +1487,10 @@ class TsfSpeechTipBridge:
                 if not revised or not self._composition_is_current(state):
                     return False
                 state.text = final_text
+            # Escape can arrive while the host acknowledges the final REVISE.
+            # Let the caller roll back the composition instead of committing it.
+            if Cosmic.is_abandoned(task_id):
+                return False
             state.revision += 1
             session_id = str(state.session_id)
             self._active_tracked_session_id = session_id
