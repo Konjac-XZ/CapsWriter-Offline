@@ -140,3 +140,50 @@ def test_asr_terminal_is_not_dictation_terminal():
         assert queue.empty()
 
     asyncio.run(run())
+
+
+def test_cancel_work_interrupts_only_owned_workers_and_preserves_cleanup():
+    async def run():
+        job = DictationTask("job", RecordingMode.POLISH)
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+        archive = asyncio.create_task(release.wait())
+
+        async def request():
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        job.archive = archive
+        worker = job.sender = asyncio.create_task(request())
+        await asyncio.sleep(0)
+        try:
+            await asyncio.to_thread(job.cancel_work)
+            await asyncio.wait_for(cleaning.wait(), 1)
+            assert job.cancelled
+            job.cancel_work()
+            await asyncio.sleep(0)
+            assert worker.cancelling() == 1 and not worker.done()
+            assert not archive.cancelling()
+        finally:
+            release.set()
+            if not worker.cancelling():
+                worker.cancel()
+            await asyncio.gather(worker, archive, return_exceptions=True)
+        assert worker.cancelled() and archive.result()
+
+    asyncio.run(run())
+
+
+def test_delayed_cancellation_skips_sender_after_ownership_transfer():
+    async def run():
+        job = DictationTask("one", RecordingMode.POLISH)
+        worker = job.sender = asyncio.create_task(asyncio.sleep(0, result=42))
+        job.cancel_work()
+        job.sender = None
+        assert await worker == 42
+        assert job.cancelled
+
+    asyncio.run(run())

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from src.infra.async_submission import consume_detached_task
+from src.infra.async_submission import cancel_background
 
 logger = logging.getLogger("capswriter.transport_warmup")
 
@@ -36,8 +36,7 @@ async def cancel_warmup_before_request(
     if task is None:
         return
     if not task.done():
-        task.cancel()
-        task.add_done_callback(consume_detached_task)
+        cancel_background(task)
         logger.debug("Transport warm-up yielded to real request stage=%s", stage)
         # Give cancellation one event-loop turn to release any connection-pool
         # lease without waiting for a network timeout.

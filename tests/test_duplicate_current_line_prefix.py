@@ -12,7 +12,7 @@ from src.polish.postprocessors import (
 )
 from src.polish.providers.base import PolishCompletionResult
 from src.polish.textbox_context import TextBoxContext
-from tests.test_polish_postprocessors import _request_context
+from tests.support.polish import request_context
 
 
 def _captured(text: str, caret: int) -> TextBoxContext:
@@ -144,7 +144,7 @@ def test_filter_logs_one_info_event_only_when_text_changes(caplog):
 
 
 def test_polish_final_result_filters_prefix_with_real_postprocessor_chain(monkeypatch):
-    context = _request_context()
+    context = request_context()
     context.captured_textbox_context = _captured("\n1. \n\n", 4)
 
     class Provider:

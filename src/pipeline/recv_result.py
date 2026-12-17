@@ -17,7 +17,7 @@ from src.infra.gui_output import gui_event, gui_log_event
 from src.infra.runtime_logging import log_event, log_exception
 from src.pipeline.dictation import DeliveryOutcome, DictationTask, Phase
 from src.pipeline.final_text import FinalText
-from src.infra.async_submission import consume_detached_task
+from src.infra.async_submission import cancel_background
 from src.pipeline.type_result import type_result
 from src.pipeline.write_md import write_md
 from src.polish.history import record_finalized_text
@@ -149,17 +149,15 @@ async def _handle_final(
     try:
         text = await processing.process()
     except asyncio.CancelledError:
-        if not job.cancelled:
+        owner = asyncio.current_task()
+        if not job.cancelled or (owner is not None and owner.cancelling()):
             raise
         await _cancel_composition(tsf_bridge, event.task_id)
         return
     finally:
         # The sender transferred these handles to the terminal event.
-        for task in (event.polish_prefetch_task, event.polish_warmup_task):
-            if task is not None:
-                if not task.done():
-                    task.cancel()
-                task.add_done_callback(consume_detached_task)
+        cancel_background(event.polish_warmup_task)
+        cancel_background(event.polish_prefetch_task)
     if not text:
         await _cancel_composition(tsf_bridge, event.task_id)
         return

@@ -628,7 +628,9 @@ def test_command_loop_tolerates_bom_on_first_v2_command(monkeypatch):
 
 
 def test_reload_providers_rejects_active_recording(monkeypatch):
-    monkeypatch.setattr(service.Cosmic, "on", True)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(service.Cosmic, "capture", SimpleNamespace(active=True))
 
     try:
         asyncio.run(service._dispatch_command("reload_providers", {}))

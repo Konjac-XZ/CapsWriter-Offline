@@ -9,13 +9,49 @@ from typing import Any, TypeVar
 
 _T = TypeVar("_T")
 _LOGGER = logging.getLogger("capswriter.async_submission")
+_closing: set[asyncio.Task[Any]] = set()
+
+
+async def wait_for_completion(task: asyncio.Task[_T]) -> _T:
+    """Defer caller cancellation until required I/O or a worker join completes.
+
+    Cancelling the asyncio waiter cannot stop an in-flight thread. Closing its
+    file or reusing its device early is unsafe, even on repeated cancellation.
+    A worker failure is still surfaced to the owner.
+    """
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    result = task.result()
+    if cancellation is not None:
+        raise cancellation
+    return result
 
 
 def consume_detached_task(task: asyncio.Task[Any]) -> None:
+    _closing.discard(task)
     try:
-        task.exception()
+        error = task.exception()
     except asyncio.CancelledError:
-        pass
+        return
+    if error is not None:
+        _LOGGER.debug("后台工作结束时发生异常 task=%s", task.get_name(), exc_info=error)
+
+
+def cancel_background(task: asyncio.Task[Any] | None) -> None:
+    """Retire speculative work without blocking a real request or cancelling twice."""
+    if task is None or task in _closing:
+        return
+    if task.done():
+        consume_detached_task(task)
+        return
+    _closing.add(task)
+    task.add_done_callback(consume_detached_task)
+    if not task.cancelling():
+        task.cancel()
 
 
 def submit_coroutine_threadsafe(

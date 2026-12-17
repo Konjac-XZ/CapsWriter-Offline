@@ -35,7 +35,13 @@ from src.audio.retry_cache import (
 from src.audio.write_file import write_file
 from src.audio.silence import DetectionStatus, PreparedAudio, prepare_audio
 from src.audio.recording_decode import decode_recording, payload_duration_seconds
-from src.audio.recording import discard_input_ready
+from src.audio.events import (
+    AudioChunk,
+    RecordingStarted,
+    RecordingCancelled,
+    RecordingFinished,
+    RecordingOptions,
+)
 from src.infra.config import config as Config
 from src.infra.runtime_logging import log_event, log_exception
 import logging
@@ -61,7 +67,11 @@ from src.polish.llm_polish import (
     should_polish_text,
 )
 from src.polish.providers import PolishProviderConfig, get_polish_provider
-from src.infra.async_submission import consume_detached_task
+from src.infra.async_submission import (
+    cancel_background,
+    consume_detached_task,
+    wait_for_completion,
+)
 from src.infra.transport_warmup import (
     TransportWarmupResult,
     cancel_warmup_before_request,
@@ -93,15 +103,6 @@ class FileUpload:
         if self.preprocessing is None:
             return self.duration
         return cast(float, self.preprocessing["submitted_duration_seconds"])
-
-
-@dataclass(frozen=True, slots=True)
-class RecordingOptions:
-    trim_long_pauses: bool
-    long_pause_ms: int = 1000
-    speech_pad_ms: int = 150
-    boundary_silence_ms: int = 100
-    auto_speed: float = 1.0
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -397,11 +398,7 @@ async def _persist_trimmed_recording(
             optional_original=job.saved_audio_path,
         )
     )
-    try:
-        await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        worker.add_done_callback(consume_detached_task)
-        raise
+    await wait_for_completion(worker)
 
 
 async def _publish_result(
@@ -660,11 +657,7 @@ async def _open_recording_session(
 async def _complete_file_io(operation: Callable[..., Any], *args: Any) -> None:
     """Finish a file operation before cancellation can close its writer."""
     worker = asyncio.create_task(asyncio.to_thread(operation, *args))
-    try:
-        await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        await asyncio.shield(worker)
-        raise
+    await wait_for_completion(worker)
 
 
 async def _gather_audio_once(
@@ -672,7 +665,6 @@ async def _gather_audio_once(
 ) -> CapturedRecording:
     """Consume only this recording's blocks and finalize optional output on every exit."""
     time_start = 0.0
-    recording_id = None
     task_id = machine.task_id
     options: RecordingOptions | None = None
     completed = False
@@ -725,49 +717,38 @@ async def _gather_audio_once(
 
     try:
         while True:
-            task = await Cosmic.queue_in.get()
-            Cosmic.queue_in.task_done()
-            ttype = task.get("type")
-            if ttype == "begin":
+            event = await Cosmic.capture.events.get()
+            Cosmic.capture.events.task_done()
+            if event.recording_id != task_id:
+                logger.debug(
+                    "Discarded stale recording event id=%s", event.recording_id
+                )
+                continue
+            if isinstance(event, RecordingStarted):
                 if options is not None:
                     raise RuntimeError("A recording received a second begin marker")
-                recording_id = task.get("recording_id")
-                if recording_id is not None and recording_id != task_id:
-                    logger.debug(
-                        "Discarded stale recording begin marker id=%s", recording_id
-                    )
-                    continue
-                time_start = task["time"]
-                options = RecordingOptions(
-                    trim_long_pauses=bool(
-                        task.get("trim_long_pauses", Config.trim_long_pauses)
-                    ),
-                    long_pause_ms=task.get("long_pause_ms", Config.long_pause_ms),
-                    speech_pad_ms=task.get("speech_pad_ms", Config.speech_pad_ms),
-                    boundary_silence_ms=task.get(
-                        "boundary_silence_ms", Config.boundary_silence_ms
-                    ),
-                    auto_speed=task.get("auto_speed", Config.auto_speed),
-                )
+                time_start = event.time
+                options = event.options
                 resolved_model, streaming_session = await _open_recording_session(
                     time_start, machine
                 )
                 continue
-            if options is None or task.get("recording_id") != recording_id:
-                logger.debug("Discarded stale recording queue item type=%s", ttype)
+            if options is None:
+                logger.debug("Discarded audio before start id=%s", task_id)
                 continue
-            if ttype == "data":
-                cache.append(task["data"])
-                if task["time"] - time_start < Config.threshold:
+            if isinstance(event, AudioChunk):
+                cache.append(event.data)
+                if event.time - time_start < Config.threshold:
                     continue
                 data = np.concatenate(cache) if len(cache) > 1 else cache[0]
                 cache.clear()
                 await append_audio(data)
-            elif ttype in {"finish", "cancel"}:
-                record_stop = task.get("time", time.time())
+            elif isinstance(event, (RecordingFinished, RecordingCancelled)):
+                record_stop = event.time
                 t_finish_entry = time.time()
                 accepted = (
-                    ttype == "finish" and record_stop - time_start >= Config.threshold
+                    isinstance(event, RecordingFinished)
+                    and record_stop - time_start >= Config.threshold
                 )
                 if not accepted:
                     if streaming_session is not None:
@@ -873,12 +854,10 @@ async def _sender(job: DictationTask) -> AsyncIterator[TranscriptionTaskMachine]
                     TranscriptionTiming(started_at, None, time.time()),
                 )
         finally:
-            discard_input_ready(job.task_id)
-            for task in (job.context_prefetch, job.asr_warmup, job.polish_warmup):
-                if task is not None:
-                    if not task.done():
-                        task.cancel()
-                    task.add_done_callback(consume_detached_task)
+            Cosmic.capture.discard_input_ready(job.task_id)
+            cancel_background(job.asr_warmup)
+            cancel_background(job.polish_warmup)
+            cancel_background(job.context_prefetch)
             job.context_prefetch = job.asr_warmup = job.polish_warmup = None
             Cosmic.dictation.finish_sender(job)
 

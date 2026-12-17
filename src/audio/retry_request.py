@@ -16,7 +16,7 @@ def start_retry(
 
     busy = "当前正在录音或识别，不能重试最近录音"
     session = Cosmic.dictation
-    if Cosmic.on or session.busy:
+    if Cosmic.capture.active or session.busy:
         raise RuntimeError(busy)
     recording = get_latest_recording()
     if recording is None:

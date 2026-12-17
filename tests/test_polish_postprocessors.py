@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -10,7 +9,6 @@ import pytest
 
 from src.polish import llm_polish
 from src.polish.active_textbox_state import ActiveTextBoxState
-from src.polish.llm_polish import PolishRequestContext
 from src.polish.postprocessors import (
     DEFAULT_POLISH_POSTPROCESSORS,
     PolishPostprocessContext,
@@ -25,6 +23,7 @@ from src.polish.postprocessors.duplicate_current_line_prefix import (
 from src.polish.postprocessors.smart_quotes import SMART_QUOTES_POSTPROCESSOR
 from src.polish.providers.base import PolishCompletionResult
 from src.polish.textbox_context import TextBoxContext
+from tests.support.polish import request_context as _request_context
 
 
 @dataclass
@@ -271,44 +270,6 @@ def test_sentence_end_deduplication_can_be_disabled():
             processors=(DUPLICATE_SENTENCE_END_PUNCTUATION_POSTPROCESSOR,),
         )
         == "润色结果。"
-    )
-
-
-def _request_context() -> PolishRequestContext:
-    captured = TextBoxContext(
-        text="前文后文",
-        source="uia_text",
-        caret_offset=2,
-        selection_start=2,
-        selection_end=2,
-    )
-    state = ActiveTextBoxState(source="uia", process_name="Code.exe")
-    return PolishRequestContext(
-        cfg={
-            "enabled": True,
-            "model": "openai/test-model",
-            "smart_quotes": {"enabled": False},
-        },
-        provider_name="openai",
-        provider_options={"reuse_client": True},
-        base_url="https://example.test",
-        api_key="test-key",
-        model="openai/test-model",
-        timeout_s=5,
-        temperature=0,
-        max_output_tokens=100,
-        prompt="校对",
-        session_constraint="",
-        captured_textbox_context=captured,
-        textbox_context="前文<|caret|>后文",
-        textbox_context_has_position=True,
-        active_textbox_state=state,
-        vision_context=None,
-        history=[],
-        asr_history=[],
-        lexicon_message=None,
-        prepared_at=time.time(),
-        timing={},
     )
 
 

@@ -61,7 +61,17 @@ class TextStage:
             job.processor = child
             if job.cancelled:
                 child.cancel()
-            result = await child
+            try:
+                result = await child
+            except asyncio.CancelledError as exc:
+                owner = asyncio.current_task()
+                if job.cancelled or (owner is not None and owner.cancelling()):
+                    raise
+                # A provider abort is a stage failure. It must not tear down
+                # the long-lived consumer that accepts subsequent recordings.
+                raise RuntimeError(
+                    f"{self.phase} request cancelled by provider"
+                ) from exc
             if job.cancelled:
                 raise asyncio.CancelledError
             # A final commit must never overtake a pending preview ACK.

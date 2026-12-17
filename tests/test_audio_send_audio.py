@@ -8,6 +8,13 @@ import pytest
 from src.transcribe.events import RecordingMode
 from src.pipeline.dictation import DictationTask
 from src.audio import send_audio
+from src.audio.events import (
+    AudioChunk,
+    RecordingStarted,
+    RecordingFinished,
+    RecordingCancelled,
+    RecordingOptions,
+)
 from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic
 
@@ -26,8 +33,10 @@ def machine(task_id="task"):
 
 
 def recording_queue() -> asyncio.Queue:
-    queue = asyncio.Queue()
-    queue.put_nowait({"type": "begin", "time": 0.0})
+    queue = Cosmic.capture.events
+    queue.put_nowait(
+        RecordingStarted("task", 0.0, RecordingOptions(trim_long_pauses=False))
+    )
     return queue
 
 
@@ -35,10 +44,9 @@ def test_gather_audio_returns_contiguous_buffer_without_final_copy(monkeypatch) 
     first = np.full((800, 1), 0.25, dtype=np.float32)
     second = np.full((800, 1), 0.5, dtype=np.float32)
     queue = recording_queue()
-    queue.put_nowait({"type": "data", "time": 1.0, "data": first})
-    queue.put_nowait({"type": "data", "time": 2.0, "data": second})
-    queue.put_nowait({"type": "finish", "time": 3.0, "data": None})
-    monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
+    queue.put_nowait(AudioChunk("task", 1.0, first))
+    queue.put_nowait(AudioChunk("task", 2.0, second))
+    queue.put_nowait(RecordingFinished("task", 3.0))
     monkeypatch.setattr(Config, "save_audio", False)
 
     result = asyncio.run(send_audio._gather_audio_once(machine()))
@@ -60,14 +68,9 @@ def test_initial_buffer_flush_preserves_current_block(
     queue = recording_queue()
     for index, timestamp in enumerate([0.1, 0.2, flush_time, 0.4]):
         queue.put_nowait(
-            {
-                "type": "data",
-                "time": timestamp,
-                "data": expected[index * 800 : (index + 1) * 800],
-            }
+            AudioChunk("task", timestamp, expected[index * 800 : (index + 1) * 800])
         )
-    queue.put_nowait({"type": "finish", "time": 0.5})
-    monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
+    queue.put_nowait(RecordingFinished("task", 0.5))
     monkeypatch.setattr(Config, "threshold", 0.3)
     monkeypatch.setattr(Config, "save_audio", save_audio)
     saved_file = Mock()
@@ -109,14 +112,9 @@ def test_finish_resolves_threshold_without_a_flushing_callback(
     expected = np.arange(2400, dtype=np.float32).reshape(-1, 1) / 2400
     for index, timestamp in enumerate([0.1, 0.2, 0.299]):
         queue.put_nowait(
-            {
-                "type": "data",
-                "time": timestamp,
-                "data": expected[index * 800 : (index + 1) * 800],
-            }
+            AudioChunk("task", timestamp, expected[index * 800 : (index + 1) * 800])
         )
-    queue.put_nowait({"type": "finish", "time": finish_time})
-    monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
+    queue.put_nowait(RecordingFinished("task", finish_time))
     monkeypatch.setattr(Config, "threshold", 0.3)
     monkeypatch.setattr(Config, "save_audio", False)
     result = asyncio.run(send_audio._gather_audio_once(machine()))
@@ -132,22 +130,20 @@ def test_finish_resolves_threshold_without_a_flushing_callback(
 def test_stale_audio_is_rejected_before_begin_and_during_next_recording(monkeypatch):
     expected = np.full((800, 1), 0.25, dtype=np.float32)
     stale = np.full((800, 1), 0.75, dtype=np.float32)
-    queue = asyncio.Queue()
+    queue = Cosmic.capture.events
+    queue.put_nowait(AudioChunk("old", 0.5, stale))
     queue.put_nowait(
-        {"type": "data", "time": 0.5, "recording_id": "old", "data": stale}
+        RecordingStarted("old", 0.6, RecordingOptions(trim_long_pauses=False))
     )
-    queue.put_nowait({"type": "begin", "time": 0.6, "recording_id": "old"})
-    queue.put_nowait({"type": "cancel", "time": 0.7, "recording_id": "old"})
-    queue.put_nowait({"type": "begin", "time": 1.0, "recording_id": "new"})
+    queue.put_nowait(RecordingCancelled("old", 0.7))
     queue.put_nowait(
-        {"type": "data", "time": 1.4, "recording_id": "old", "data": stale}
+        RecordingStarted("new", 1.0, RecordingOptions(trim_long_pauses=False))
     )
-    queue.put_nowait({"type": "finish", "time": 1.5, "recording_id": "old"})
-    queue.put_nowait(
-        {"type": "data", "time": 1.4, "recording_id": "new", "data": expected}
-    )
-    queue.put_nowait({"type": "finish", "time": 1.5, "recording_id": "new"})
-    monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
+    queue.put_nowait(AudioChunk("old", 1.4, stale))
+    queue.put_nowait(RecordingStarted("old", 1.45, RecordingOptions(False)))
+    queue.put_nowait(RecordingFinished("old", 1.5))
+    queue.put_nowait(AudioChunk("new", 1.4, expected))
+    queue.put_nowait(RecordingFinished("new", 1.5))
     monkeypatch.setattr(Config, "save_audio", False)
     result = asyncio.run(send_audio._gather_audio_once(machine("new")))
     np.testing.assert_array_equal(result.audio, expected)
@@ -160,11 +156,8 @@ def test_optional_writer_is_finalized_and_removed_on_abort(
     path = tmp_path / "partial.wav"
     path.write_bytes(b"partial")
     queue = recording_queue()
-    queue.put_nowait(
-        {"type": "data", "time": 0.4, "data": np.ones((800, 1), dtype=np.float32)}
-    )
-    queue.put_nowait({"type": "cancel", "time": 0.5})
-    monkeypatch.setattr(Cosmic, "queue_in", queue, raising=False)
+    queue.put_nowait(AudioChunk("task", 0.4, np.ones((800, 1), dtype=np.float32)))
+    queue.put_nowait(RecordingCancelled("task", 0.5))
     monkeypatch.setattr(Config, "save_audio", True)
     saved_file = Mock()
     monkeypatch.setattr(

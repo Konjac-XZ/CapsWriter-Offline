@@ -119,6 +119,27 @@ class DictationTask:
     def request_cancel(self) -> None:
         self._abort.set()
 
+    def cancel_work(self) -> None:
+        """Signal immediately from any thread, then interrupt only this job's I/O."""
+        self.request_cancel()
+        for task in (self.processor, self.sender):
+            if task is None:
+                continue
+            loop = task.get_loop()
+            try:
+                loop.call_soon_threadsafe(self._cancel_if_owned, task)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+    def _cancel_if_owned(self, task: asyncio.Task[Any]) -> None:
+        # A delayed callback must not interrupt a coroutine after it has handed
+        # off its work, or issue a second cancellation inside provider.close().
+        if task is not self.sender and task is not self.processor:
+            return
+        if not task.done() and not task.cancelling():
+            task.cancel()
+
     @property
     def result_done(self) -> bool:
         return self._result_done

@@ -1,22 +1,17 @@
 from asyncio import AbstractEventLoop, Queue, Task
-from typing import Any, Union
+from typing import Any
 
-import sounddevice as sd
-
+from src.audio.recording import AudioCapture
 from src.pipeline.dictation import DictationSession
 
 
 class Cosmic:
     """Process-local state shared by the recording pipeline."""
 
-    on: bool | float = False
-    queue_in: Queue
+    capture = AudioCapture()
     queue_out: Queue
-    loop: Union[None, AbstractEventLoop] = None
-    stream: Union[None, sd.InputStream] = None
+    loop: AbstractEventLoop | None = None
     transcribe_subtitles = False
-    builtin_microphone_warning_shown = False
-    first_audio_seen = False
     dictation = DictationSession()
     vision_context: dict[str, Any] = {}
     vision_context_task: Task[None] | None = None

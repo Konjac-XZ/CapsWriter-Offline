@@ -268,23 +268,20 @@ def test_real_mp3_upload_duration_includes_encoded_padding(monkeypatch, speed):
 
 
 def test_recording_begin_snapshots_all_postprocessing_settings(monkeypatch):
-    from src.audio import recording
-
     async def scenario():
-        monkeypatch.setattr(Cosmic, "loop", asyncio.get_running_loop())
-        monkeypatch.setattr(Cosmic, "queue_in", asyncio.Queue(), raising=False)
-        monkeypatch.setattr(Cosmic, "on", False)
-        monkeypatch.setattr(recording, "_recording_id", None)
         monkeypatch.setattr(client_config.config, "auto_speed", 1.35)
         monkeypatch.setattr(client_config.config, "long_pause_ms", 1700)
-        recording.begin_recording(1.0, task_id="snapshot")
+        Cosmic.capture.begin("snapshot", 1.0, loop=asyncio.get_running_loop())
         monkeypatch.setattr(client_config.config, "auto_speed", 1.5)
         monkeypatch.setattr(client_config.config, "long_pause_ms", 2200)
-        recording.end_recording("finish", 2.0)
+        Cosmic.capture.finish("snapshot", 2.0)
         await asyncio.sleep(0)
-        begin = Cosmic.queue_in.get_nowait()
-        assert begin["auto_speed"] == 1.35
-        assert begin["long_pause_ms"] == 1700
+        from src.audio.events import RecordingStarted
+
+        begin = Cosmic.capture.events.get_nowait()
+        assert isinstance(begin, RecordingStarted)
+        assert begin.options.auto_speed == 1.35
+        assert begin.options.long_pause_ms == 1700
 
     asyncio.run(scenario())
 

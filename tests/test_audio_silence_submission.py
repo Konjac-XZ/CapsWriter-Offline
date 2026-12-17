@@ -262,7 +262,6 @@ def test_failed_archive_blocks_stale_retry_and_gui_acceptance(
     from src.gui_api.service import _dispatch_command
 
     _, _, _, _, archive, submit, _ = setup_recording
-    monkeypatch.setattr(Cosmic, "on", False)
     monkeypatch.setattr(retry_cache, "_schedule_recording_retention", Mock())
     old = retry_cache.write_recording_archive(
         b"old", "audio/wav", task_id="old", recorded_at=1
@@ -590,19 +589,13 @@ def test_explicit_retry_saves_shortened_sibling_and_preserves_full(
 
 
 def test_recording_begin_snapshots_setting_before_queue_is_consumed(monkeypatch):
-    from src.audio import recording
-
     async def scenario():
-        monkeypatch.setattr(Cosmic, "loop", asyncio.get_running_loop())
-        monkeypatch.setattr(Cosmic, "queue_in", asyncio.Queue(), raising=False)
-        monkeypatch.setattr(Cosmic, "on", False)
-        monkeypatch.setattr(recording, "_recording_id", None)
         monkeypatch.setattr(Config, "trim_long_pauses", True)
-        recording.begin_recording(1.0, task_id="snapshot")
-        recording_id = recording.recording_id()
+        Cosmic.capture.begin("snapshot", 1.0, loop=asyncio.get_running_loop())
+        recording_id = Cosmic.capture.recording_id
         assert recording_id
         monkeypatch.setattr(Config, "trim_long_pauses", False)
-        recording.end_recording("finish", 2.0)
+        Cosmic.capture.finish("snapshot", 2.0)
         await asyncio.sleep(0)
         monkeypatch.setattr(
             send_audio,

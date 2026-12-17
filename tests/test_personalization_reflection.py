@@ -454,7 +454,6 @@ def test_reflection_timeout_defaults_to_600_and_is_independent(monkeypatch):
 
 def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
     lease_options: list[tuple[float, int, bool]] = []
-    monkeypatch.setattr(Cosmic, "on", True)
     assert Cosmic.dictation.claim(RecordingMode.POLISH)
     monkeypatch.setattr(
         reflection,
@@ -491,7 +490,6 @@ def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
 
 
 def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
-    monkeypatch.setattr(Cosmic, "on", True)
     assert Cosmic.dictation.claim(RecordingMode.POLISH)
     record_correction(
         session_id="session-1",

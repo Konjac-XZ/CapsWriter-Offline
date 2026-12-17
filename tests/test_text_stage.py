@@ -73,3 +73,22 @@ def test_cancel_before_processing_never_starts_provider():
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(stage.run(unexpected))
     assert job.processor is None
+
+
+def test_provider_self_cancellation_is_a_recoverable_stage_error():
+    async def run():
+        job = DictationTask("task", RecordingMode.POLISH, retry=True)
+
+        async def provider(_):
+            raise asyncio.CancelledError()
+
+        async def revise(_):
+            pytest.fail("unexpected preview")
+
+        stage = TextStage(job, Phase.POLISHING, revise)
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await stage.run(provider)
+        assert not job.cancelled
+        assert job.processor is None
+
+    asyncio.run(run())

@@ -13,12 +13,12 @@ OVERLAY_LEVEL_FLOOR_DB = -55.0
 OVERLAY_LEVEL_CEILING_DB = 0.0
 
 _level_lock = threading.Lock()
-_latest_level: tuple[float, float] | None = None
+_latest_level: tuple[str, float, float] | None = None
 _level_available: asyncio.Event | None = None
 
 
-def update_latest_level(indata: np.ndarray) -> None:
-    if not Config.show_listening_overlay:
+def update_latest_level(indata: np.ndarray, recording_id: str) -> None:
+    if not Config.show_listening_overlay or not indata.size:
         return
     try:
         rms = float(np.sqrt(np.mean(np.square(indata, dtype=np.float32))))
@@ -33,10 +33,9 @@ def update_latest_level(indata: np.ndarray) -> None:
 
     global _latest_level
     with _level_lock:
-        pending_peak_db = (
-            max(_latest_level[1], peak_db) if _latest_level is not None else peak_db
-        )
-        _latest_level = level, pending_peak_db
+        if _latest_level is not None and _latest_level[0] == recording_id:
+            peak_db = max(_latest_level[2], peak_db)
+        _latest_level = recording_id, level, peak_db
 
 
 def notify_level_available() -> None:
@@ -44,7 +43,7 @@ def notify_level_available() -> None:
         _level_available.set()
 
 
-def _take_latest_level() -> tuple[float, float] | None:
+def _take_latest_level() -> tuple[str, float, float] | None:
     global _latest_level
     with _level_lock:
         latest = _latest_level
@@ -57,7 +56,7 @@ async def publish_overlay_levels() -> None:
     available = asyncio.Event()
     with _level_lock:
         _level_available = available
-        if _latest_level is not None and Cosmic.on:
+        if _latest_level is not None:
             available.set()
 
     try:
@@ -65,13 +64,12 @@ async def publish_overlay_levels() -> None:
             await available.wait()
             available.clear()
             latest = _take_latest_level()
-            if not Config.show_listening_overlay or not Cosmic.on:
+            if latest is None or not Config.show_listening_overlay:
                 continue
 
-            if latest is None:
+            recording_id, level, peak_db = latest
+            if recording_id != Cosmic.capture.recording_id:
                 continue
-
-            level, peak_db = latest
             gui_event("status_overlay", action="level", level=level, peak_db=peak_db)
     finally:
         with _level_lock:

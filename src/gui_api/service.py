@@ -167,7 +167,7 @@ def build_service_snapshot() -> dict[str, object]:
         "protocol_version": GUI_PROTOCOL_VERSION,
         "service": {
             "process_id": os.getpid(),
-            "recording": bool(Cosmic.on),
+            "recording": Cosmic.capture.active,
             "transcribing": job is not None,
             "active_task_id": job.task_id if job else None,
         },
@@ -427,7 +427,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
             raise ValueError(f"cannot set {ref.key} to {mode.value}")
         return {"model": ref.key, "mode": mode.value, "apply_mode": "next_recording"}
     if command == "reload_providers":
-        if Cosmic.on or Cosmic.dictation.busy:
+        if Cosmic.capture.active or Cosmic.dictation.busy:
             raise RuntimeError("当前正在录音或识别，不能重载转录配置")
         await asyncio.to_thread(provider_manager.load_providers)
         active, models = await asyncio.to_thread(_model_snapshot)
@@ -449,8 +449,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         return {"accepted": True, "queued": True}
     if command == "toggle_recording":
         from src.keyboard.shortcut_handler import (
-            finish_task,
-            launch_task,
+            toggle_recording,
             native_record_shortcut_matches,
             queue_recording_action,
         )
@@ -460,25 +459,20 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         if (is_translation and not Config.translation_shortcut_enabled) or (
             not native_record_shortcut_matches(shortcut)
         ):
-            return {"accepted": False, "recording": bool(Cosmic.on)}
+            return {"accepted": False, "recording": Cosmic.capture.active}
 
         feedback_id = payload.get("feedback_id")
-        feedback_fields = (
-            {"feedback_id": feedback_id}
-            if isinstance(feedback_id, str) and feedback_id
-            else {}
-        )
+        from src.transcribe.events import RecordingMode
+
+        mode = RecordingMode.TRANSLATE if is_translation else RecordingMode.POLISH
 
         def toggle() -> None:
-            if Cosmic.on:
-                finish_task()
-            else:
-                from src.transcribe.events import RecordingMode
-
-                launch_task(
-                    RecordingMode.TRANSLATE if is_translation else RecordingMode.POLISH,
-                    **feedback_fields,
-                )
+            toggle_recording(
+                mode,
+                feedback_id=feedback_id
+                if isinstance(feedback_id, str) and feedback_id
+                else None,
+            )
 
         # Acknowledge queue acceptance immediately so the stdin owner can read
         # a following abandon command while Core Audio restoration is slow.

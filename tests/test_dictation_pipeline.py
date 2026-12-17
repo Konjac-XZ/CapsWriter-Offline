@@ -1,19 +1,23 @@
 import asyncio
 import time
-from unittest.mock import AsyncMock
 
-import numpy as np
 import pytest
 
 from src.audio import retry_cache, send_audio
 from src.gui_api import service
 from src.infra.cosmic import Cosmic
-from src.pipeline import final_text
-from src.pipeline import recv_result as pipeline
 from src.pipeline.dictation import DeliveryOutcome, Phase
-from src.provider.domain import TranscriptionResult, TranscriptionTiming
-from src.transcribe.events import RecordingMode, TranscriptionFinalEvent
-from tests.test_tsf_pipeline_integration import FakeBridge
+from src.provider.domain import (
+    RevisionStability,
+    TranscriptionRevision,
+    TranscriptionTiming,
+)
+from src.transcribe.events import (
+    RecordingMode,
+    TranscriptionFinalEvent,
+    TranscriptionRevisionEvent,
+)
+from tests.support.dictation import DictationHarness
 
 
 def final(task_id, text, mode=RecordingMode.POLISH):
@@ -26,96 +30,137 @@ def final(task_id, text, mode=RecordingMode.POLISH):
     )
 
 
-def test_only_owner_may_deliver_and_publish(monkeypatch):
-    session = Cosmic.dictation
-    job = session.claim(RecordingMode.TRANSLATE)
-    assert job
-    bridge = FakeBridge()
-    releases = []
-    monkeypatch.setattr(bridge, "release_input_target", releases.append, raising=False)
-    monkeypatch.setattr(pipeline, "get_tsf_speech_tip_bridge", lambda: bridge)
-    monkeypatch.setattr(final_text, "should_polish_text", lambda _: True)
-    monkeypatch.setattr(pipeline, "record_input_characters", lambda *a, **kw: None)
-    monkeypatch.setattr(pipeline, "record_finalized_text", pytest.fail)
-    monkeypatch.setattr(pipeline, "type_result", pytest.fail)
-    monkeypatch.setattr("src.keyboard.play_music.play_completion_sound", lambda: None)
-    monkeypatch.setattr(pipeline.Config, "save_markdown", False)
-    phases = []
-
-    async def polish(text, **kwargs):
-        phases.append((job.phase, job.processor is asyncio.current_task(), text))
-        return "polished"
-
-    async def translate(text, **kwargs):
-        phases.append((job.phase, job.processor is asyncio.current_task(), text))
-        return "translated"
-
-    monkeypatch.setattr(final_text, "polish_text", polish)
-    monkeypatch.setattr(final_text, "translate_text", translate)
-
+def test_cancel_capture_drains_audio_boundary_before_next_dictation(monkeypatch):
     async def run():
-        queue = asyncio.Queue()
-        monkeypatch.setattr(Cosmic, "queue_out", queue, raising=False)
-        archive_started = asyncio.Event()
-        finish_archive = asyncio.Event()
+        async with DictationHarness(monkeypatch) as h:
+            first = h.start(RecordingMode.TRANSLATE, cancel_recording=True)
+            await h.finish()
+            assert first.phase is Phase.CANCELLED
+            assert first.sender is first.archive is first.processor is None
+            h.stream.send_audio.assert_awaited_once()
+            h.stream.cancel.assert_awaited_once()
+            h.stream.finish.assert_not_awaited()
+            assert not h.archived and not h.phases
+            assert not h.delivery.commits and not h.stats
+            assert not h.session.busy
 
-        async def archive(**kwargs):
-            assert kwargs["job"] is job
-            archive_started.set()
-            await finish_archive.wait()
-
-        now = time.time()
-        stream = AsyncMock()
-        stream.finish.return_value = TranscriptionResult.success(
-            "raw", TranscriptionTiming(now - 1, now, now)
-        )
-        recording = send_audio.CapturedRecording(
-            audio=np.zeros(16000, dtype=np.float32),
-            duration=1,
-            started_at=now - 1,
-            stopped_at=now,
-            finish_received_at=now,
-            options=send_audio.RecordingOptions(trim_long_pauses=False),
-            model=None,
-            streaming_session=stream,
-        )
-        monkeypatch.setattr(
-            send_audio, "_gather_audio_once", AsyncMock(return_value=recording)
-        )
-        monkeypatch.setattr(send_audio, "_prepare_and_archive_recording", archive)
-        monkeypatch.setattr(send_audio, "should_polish_text", lambda _: True)
-        queue.put_nowait(final("old", "ignore"))
-        consumer = asyncio.create_task(pipeline.recv_result())
-        sender = asyncio.create_task(send_audio.send_audio(job=job))
-        try:
-            await asyncio.wait_for(archive_started.wait(), 2)
-            await asyncio.wait_for(queue.join(), 2)
-            assert job.result_done and session.busy and not sender.done()
-            queue.put_nowait(final(job.task_id, "duplicate", job.mode))
-            await asyncio.wait_for(queue.join(), 2)
-        finally:
-            finish_archive.set()
-            await asyncio.wait_for(sender, 2)
-            consumer.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await consumer
+            second = h.start(RecordingMode.TRANSLATE)
+            await h.finish()
+            assert second.phase is Phase.DELIVERED
+            assert h.archived == [second.task_id]
+            assert h.delivery.cancels == [first.task_id]
+            assert h.delivery.commits == [(second.task_id, "translated")]
 
     asyncio.run(run())
-    assert phases == [
-        (Phase.POLISHING, True, "raw"),
-        (Phase.TRANSLATING, True, "polished"),
-    ]
-    assert (job.asr_text, job.polished_text, job.translated_text) == (
-        "raw",
-        "polished",
-        "translated",
-    )
-    assert job.phase is Phase.DELIVERED and job.delivery is DeliveryOutcome.COMMITTED
-    assert job.processor is None
-    assert releases == [job.task_id]
-    assert bridge.commits == [(job.task_id, "translated")]
-    assert session.latest.text == job.final_text == "translated"
-    assert not session.busy
+
+
+def test_cancelled_translation_keeps_previous_success_and_history(monkeypatch):
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            saved = h.start(RecordingMode.POLISH)
+            await h.finish()
+            assert saved.phase is Phase.DELIVERED
+            previous = h.session.latest
+            assert previous.text == "polished"
+
+            h.translate.pause()
+            abandoned = h.start(RecordingMode.TRANSLATE)
+            await h.translate.wait()
+            abandoned.request_cancel()
+            h.translate.resume()
+            await h.finish()
+            assert abandoned.phase is Phase.CANCELLED
+            assert h.session.latest is previous
+            assert h.delivery.commits == [(saved.task_id, "polished")]
+            assert h.delivery.cancels == [abandoned.task_id]
+            assert h.stats == h.history == ["polished"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["asr", "polish", "translate"])
+def test_cancelled_provider_result_cannot_reach_next_task(monkeypatch, stage):
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            blocked = getattr(h, stage)
+            blocked.pause()
+            first = h.start(RecordingMode.TRANSLATE)
+            await blocked.wait()
+            first.request_cancel()
+            # Providers can still yield a result after cancellation.
+            blocked.resume()
+            await h.finish()
+            assert first.phase is Phase.CANCELLED
+            assert first.sender is first.processor is first.archive is None
+            assert h.delivery.cancels == [first.task_id]
+            assert not h.delivery.commits and not h.stats
+            assert not h.session.latest.text
+            assert not h.session.busy
+
+            h.asr.pause()
+            second = h.start(RecordingMode.TRANSLATE)
+            await h.asr.wait()
+            previews = list(h.delivery.revisions)
+            await h.inject(
+                TranscriptionRevisionEvent(
+                    task_id=first.task_id,
+                    revision=TranscriptionRevision("late", RevisionStability.REVISABLE),
+                ),
+                final(first.task_id, "stale", first.mode),
+            )
+            assert h.delivery.revisions == previews
+            assert h.delivery.releases == [first.task_id]
+            assert not h.delivery.commits and not h.stats
+            assert h.session.current is second
+            h.asr.resume()
+            await h.finish()
+            assert second.phase is Phase.DELIVERED
+            assert h.delivery.commits == [(second.task_id, "translated")]
+            assert h.delivery.releases == [first.task_id, second.task_id]
+            assert h.stats == ["translated"]
+            assert not h.history
+            assert h.session.latest.text == "translated"
+            assert not h.session.busy
+
+    asyncio.run(run())
+
+
+def test_only_owner_may_deliver_and_publish(monkeypatch):
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            h.archive.pause()
+            job = h.start(RecordingMode.TRANSLATE)
+            await h.inject(final("old", "ignore"))
+            await h.archive.wait()
+            await asyncio.wait_for(h.delivery.released.wait(), 2)
+            assert (
+                job.result_done and h.session.busy and h.sender and not h.sender.done()
+            )
+            await h.inject(final(job.task_id, "duplicate", job.mode))
+            h.archive.resume()
+            await h.finish()
+            assert h.phases == [
+                (Phase.POLISHING, True, "raw"),
+                (Phase.TRANSLATING, True, "polished"),
+            ]
+            assert (job.asr_text, job.polished_text, job.translated_text) == (
+                "raw",
+                "polished",
+                "translated",
+            )
+            assert (
+                job.phase is Phase.DELIVERED
+                and job.delivery is DeliveryOutcome.COMMITTED
+            )
+            assert job.processor is None
+            assert h.delivery.releases == [job.task_id]
+            assert h.delivery.commits == [(job.task_id, "translated")]
+            assert h.session.latest.text == job.final_text == "translated"
+            assert h.stats == ["translated"]
+            assert not h.history
+            assert not h.session.busy
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("reject", [False, True])
@@ -124,7 +169,6 @@ def test_retry_never_started_releases_slot(monkeypatch, tmp_path, reject):
 
     recording = retry_cache.RetryRecording(tmp_path / "test.wav", RecordingMode.POLISH)
     monkeypatch.setattr(retry_cache, "get_latest_recording", lambda: recording)
-    monkeypatch.setattr(Cosmic, "on", False)
 
     from src.infra.task_supervisor import TaskSupervisor
 
@@ -147,16 +191,17 @@ def test_retry_never_started_releases_slot(monkeypatch, tmp_path, reject):
 
 def test_retry_claim_is_synchronous_and_rejects_pending_delivery(monkeypatch, tmp_path):
     session = Cosmic.dictation
-    monkeypatch.setattr(Cosmic, "on", False)
     recording = retry_cache.RetryRecording(
         tmp_path / "test.wav", RecordingMode.TRANSLATE
     )
     monkeypatch.setattr(retry_cache, "get_latest_recording", lambda: recording)
     calls = []
+    completed = asyncio.Event()
 
     async def retry(audio, *, job):
         calls.append((audio, job))
         session.finish_sender(job)
+        completed.set()
 
     monkeypatch.setattr(send_audio, "retry_latest_audio", retry)
 
@@ -166,12 +211,27 @@ def test_retry_claim_is_synchronous_and_rejects_pending_delivery(monkeypatch, tm
         assert job and job.mode is RecordingMode.TRANSLATE and job.retry
         with pytest.raises(RuntimeError):
             await service._dispatch_command("retry_latest", {})
-        await asyncio.sleep(0)
+        await asyncio.wait_for(completed.wait(), 2)
         assert calls == [(recording, job)]
         assert session.busy and not session.transcribing
         with pytest.raises(RuntimeError):
             await service._dispatch_command("retry_latest", {})
         session.finish_result(job)
         assert not session.busy
+
+    asyncio.run(run())
+
+
+def test_shutdown_is_not_swallowed_when_the_same_job_was_abandoned(monkeypatch):
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            h.polish.pause()
+            job = h.start(RecordingMode.POLISH)
+            await h.polish.wait()
+            job.request_cancel()
+            h.consumer.cancel()
+            done, _ = await asyncio.wait({h.consumer}, timeout=0.5)
+            assert done and h.consumer.cancelled()
+            await h.finish()
 
     asyncio.run(run())

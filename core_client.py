@@ -314,7 +314,6 @@ async def main_mic():
             )
 
     Cosmic.loop = asyncio.get_event_loop()
-    Cosmic.queue_in = asyncio.Queue()
     Cosmic.queue_out = asyncio.Queue()
     tsf_bridge = get_tsf_speech_tip_bridge()
     graceful_shutdown = asyncio.Event()

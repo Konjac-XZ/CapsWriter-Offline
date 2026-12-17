@@ -20,10 +20,16 @@ os.environ["CAPSWRITER_LOG_DIR"] = str(_PYTEST_LOG_DIRECTORY)
 
 @pytest.fixture(autouse=True)
 def isolated_dictation(monkeypatch):
+    import asyncio
+
+    from src.audio.recording import AudioCapture
     from src.infra.cosmic import Cosmic
     from src.pipeline.dictation import DictationSession
 
     monkeypatch.setattr(Cosmic, "dictation", DictationSession())
+    monkeypatch.setattr(Cosmic, "capture", AudioCapture())
+    monkeypatch.setattr(Cosmic, "queue_out", asyncio.Queue(), raising=False)
+    monkeypatch.setattr(Cosmic, "loop", None)
 
 
 def pytest_sessionfinish() -> None:

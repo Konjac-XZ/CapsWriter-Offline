@@ -1,3 +1,5 @@
+"""Adapt keyboard hooks and native commands to the shared recording worker."""
+
 import asyncio
 import logging
 import os
@@ -5,42 +7,27 @@ import queue
 import threading
 import time
 import uuid
-from contextlib import contextmanager
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, cast
 
-import keyboard
 import comtypes
-from pycaw.pycaw import AudioUtilities
+import keyboard
 
-from src.infra.cosmic import Cosmic
-from src.infra.async_submission import submit_coroutine_threadsafe
-from src.keyboard.pause_other_audio import audio_playering_app_name
-from src.audio.send_audio import send_audio
-from src.audio.stream import stream_start, stream_stop
 from src.infra.config import config as Config
+from src.infra.cosmic import Cosmic
 from src.infra.gui_output import gui_event
-from src.infra.my_status import Status
 from src.infra.runtime_logging import log_event
-from src.pipeline.dictation import DictationTask
+from src.keyboard.hotkey_timing import SLOW_MS, debug_log
+from src.keyboard.interaction import EscapeAction, RecordingAction, ShortcutInteraction
+from src.keyboard.recording_controller import RecordingController
 from src.polish.context_settings import toggle_textbox_context_enabled
 from src.transcribe.events import RecordingMode
 
 _LOGGER = logging.getLogger("capswriter.keyboard.shortcut_handler")
-status = Status("开始录音", spinner="point")
-unpause_needed = False
-record_shortcut_pressed = False
-translation_shortcut_pressed = False
-textbox_context_toggle_pressed = False
-escape_abort_pressed = False
-# Only the recording worker touches these Core Audio handles.
-_muted_volumes: list[Any] = []
+keys = ShortcutInteraction()
 _debug_action_count = 0
-_DEBUG_SLOW_MS = 250.0
-_FEEDBACK_AUDIO_PROCESS_NAMES = frozenset({"ffplay.exe", "capswriter.winui.exe"})
 
 
 @dataclass(frozen=True)
@@ -54,90 +41,9 @@ _record_shortcut_events: queue.SimpleQueue[
 ] = queue.SimpleQueue()
 _record_shortcut_worker: threading.Thread | None = None
 _record_shortcut_worker_lock = threading.Lock()
-_recording_feedback_lock = threading.Lock()
 
 
-def _debug_enabled(force: bool = False) -> bool:
-    if force:
-        return True
-    try:
-        from src.transcribe.qwen_audio_legacy.settings import (
-            should_show_realtime_logs,
-        )
-
-        return should_show_realtime_logs()
-    except Exception:
-        return False
-
-
-def _debug_log(message: str, *, force: bool = False) -> None:
-    if not _debug_enabled(force):
-        return
-    _LOGGER.debug("[timing][hotkey] %s", message)
-
-
-@contextmanager
-def _timed_step(name: str):
-    start = time.perf_counter()
-    try:
-        yield
-    finally:
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        _debug_log(
-            f"{name} {elapsed_ms:.1f}ms",
-            force=elapsed_ms >= _DEBUG_SLOW_MS,
-        )
-
-
-def _show_processing_if_unfinished(job: DictationTask) -> None:
-    # Delivery may have hidden the overlay while its sender still archives audio.
-    if Cosmic.dictation.current is job and not job.result_done and not job.cancelled:
-        _emit_status_overlay("show", "transcribing")
-
-
-def _cancel_async_task(task_obj: asyncio.Task[Any] | None) -> None:
-    if task_obj is None or task_obj.done():
-        return
-    try:
-        task_obj.get_loop().call_soon_threadsafe(task_obj.cancel)
-    except RuntimeError:
-        _LOGGER.debug("取消任务时事件循环已关闭", exc_info=True)
-
-
-def _safe_session_process_name(session) -> str | None:
-    process = getattr(session, "Process", None)
-    if not process:
-        return None
-    try:
-        return process.name()
-    except Exception:
-        return None
-
-
-def _is_feedback_audio_process(process_name: str | None) -> bool:
-    return (
-        process_name is not None
-        and process_name.casefold() in _FEEDBACK_AUDIO_PROCESS_NAMES
-    )
-
-
-def _emit_status_overlay(
-    action: str, state: str | None = None, *, feedback_id: str | None = None
-) -> None:
-    if not Config.show_listening_overlay:
-        return
-    try:
-        payload = {"action": action, "emitted_at": time.time()}
-        if state:
-            payload["state"] = state
-        if feedback_id:
-            payload["feedback_id"] = feedback_id
-        gui_event("status_overlay", **payload)
-    except Exception:
-        pass
-
-
-def shortcut_correct(e: keyboard.KeyboardEvent, shortcut: str | None = None):
+def shortcut_correct(e: keyboard.KeyboardEvent, shortcut: str | None = None) -> bool:
     # 在我的 Windows 电脑上，left ctrl 和 right ctrl 的 keycode 都是一样的，
     # keyboard 库按 keycode 判断触发
     # 即便设置 right ctrl 触发，在按下 left ctrl 时也会触发
@@ -149,354 +55,59 @@ def shortcut_correct(e: keyboard.KeyboardEvent, shortcut: str | None = None):
     ).replace("left ", "")
     key_name = e.name or ""
     key_actual = key_name.replace("left ", "")
-    if key_expect != key_actual:
-        return False
-    return True
-
-
-def mute_all_sessions() -> None:
-    try:
-        with _timed_step("mute:GetAllSessions"):
-            sessions = AudioUtilities.GetAllSessions()
-    except Exception:
-        _LOGGER.warning("无法枚举音频会话，继续录音", exc_info=True)
-        return
-    muted_count = 0
-    feedback_skipped = 0
-    for session in sessions:
-        process_name = _safe_session_process_name(session)
-        if _is_feedback_audio_process(process_name):
-            feedback_skipped += 1
-            continue
-        try:
-            volume = session.SimpleAudioVolume
-            if volume.GetMute():
-                continue
-            volume.SetMute(1, None)
-            _muted_volumes.append(volume)
-            muted_count += 1
-        except Exception:
-            continue
-    _debug_log(
-        f"mute:sessions total={len(sessions)} muted={muted_count} "
-        f"feedback_skipped={feedback_skipped}"
-    )
-
-
-def unmute_all_sessions() -> None:
-    global _muted_volumes
-    volumes, _muted_volumes = _muted_volumes, []
-    unmuted_count = 0
-    for volume in volumes:
-        try:
-            volume.SetMute(0, None)
-            unmuted_count += 1
-        except Exception:
-            _LOGGER.debug("恢复音频会话静音状态失败", exc_info=True)
-    _debug_log(f"unmute:sessions total={len(volumes)} unmuted={unmuted_count}")
-
-
-async def _run_sender(job: DictationTask) -> None:
-    from src.audio.recording import capture_lock, recording_id
-
-    def stop_if_still_capturing() -> None:
-        # A finish or a replacement may already be ahead of us on the worker.
-        with capture_lock:
-            if recording_id() != job.task_id:
-                return
-        cancel_task()
-
-    try:
-        await send_audio(job=job)
-    finally:
-        # A sender can fail before it receives a finish/cancel marker. Restore
-        # the microphone and media on the same COM worker that started them.
-        with capture_lock:
-            still_capturing = recording_id() == job.task_id
-        if still_capturing:
-            queue_recording_action(stop_if_still_capturing)
-
-
-def _submit_sender(job: DictationTask, loop: asyncio.AbstractEventLoop) -> bool:
-    submitted = None
-    try:
-        submitted = submit_coroutine_threadsafe(
-            _run_sender(job), loop, operation="shortcut.send_audio"
-        )
-        return submitted is not None
-    finally:
-        if submitted is None:
-            # No sender will consume this recording or release the reservation.
-            try:
-                if Cosmic.on:
-                    cancel_task()
-            finally:
-                Cosmic.dictation.abort_start(job)
+    return key_expect == key_actual
 
 
 def launch_task(
     recording_mode: RecordingMode = RecordingMode.POLISH,
     *,
     feedback_id: str | None = None,
-):
-    global unpause_needed
-    action_start = time.perf_counter()
-    from src.audio.recording import (
-        begin_recording,
-        capture_lock,
-        end_recording,
-        recording_id,
-    )
+) -> None:
+    controller.start(recording_mode, feedback_id=feedback_id)
 
-    loop = Cosmic.loop
-    # The shared audio queue permits only one consumer. Reserve it before
-    # feedback or stream startup so even an immediate Esc targets this job.
-    with capture_lock:
-        job = Cosmic.dictation.claim(recording_mode) if loop is not None else None
-        previous = Cosmic.dictation.current if job is None else None
-    if previous is not None and not Cosmic.on:
-        if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(_show_processing_if_unfinished, previous)
+
+def finish_task() -> None:
+    controller.finish()
+
+
+def cancel_task() -> None:
+    owner = Cosmic.capture.recording_id
+    if owner is not None:
+        controller.cancel(owner)
+
+
+def _execute(
+    action: RecordingAction, mode: RecordingMode, *, feedback_id: str | None = None
+) -> None:
+    if action is RecordingAction.START:
+        if feedback_id:
+            launch_task(mode, feedback_id=feedback_id)
         else:
-            _show_processing_if_unfinished(previous)
-        log_event(
-            _LOGGER,
-            "WARNING",
-            "transcription.start_deferred",
-            "上一条录音仍在处理中，请稍候",
-        )
-    if job is None or loop is None:
-        return
-
-    feedback_fields = {"feedback_id": feedback_id} if feedback_id else {}
-
-    def show_listening(expected_id: str, captured_at: float) -> None:
-        with _recording_feedback_lock:
-            with capture_lock:
-                if recording_id() != expected_id or job.cancelled:
-                    return
-            status.start()
-            _emit_status_overlay("show", "listening", **feedback_fields)
-            log_event(
-                _LOGGER,
-                "INFO",
-                "recording.listening_started",
-                "正在聆听……",
-                forward_to_gui=True,
-                started_at=t1,
-                input_ready_at=captured_at,
-                key_to_listening_ms=max(0.0, (time.time() - t1) * 1000.0),
-                **feedback_fields,
-            )
-
-    try:
-        if Config.play_start_music:
-            from src.keyboard.play_music import play_feedback_sound
-
-            with _timed_step("launch:play_start_music"):
-                play_feedback_sound(
-                    "start",
-                    Config.start_music_path,
-                    Config.start_music_volume,
-                    **feedback_fields,
-                )
-        t1 = time.time()
-        with _recording_feedback_lock:
-            with _timed_step("launch:queue_begin"):
-                begin_recording(t1, task_id=job.task_id, on_input_ready=show_listening)
-            _emit_status_overlay("show", "starting", **feedback_fields)
-    except Exception:
-        try:
-            if Cosmic.on:
-                end_recording("cancel", time.time())
-        finally:
-            Cosmic.dictation.abort_start(job)
-        raise
-
-    try:
-        with _timed_step("launch:stream_start"):
-            reused = stream_start()
-        _debug_log(f"launch:stream_reused={str(reused).lower()}")
-        log_event(
-            _LOGGER,
-            "DEBUG",
-            "recording.stream_started" if reused else "recording.waiting_for_input",
-            "录音流已启动" if reused else "等待默认输入设备就绪",
-            stream_reused=reused,
-            key_to_stream_started_ms=max(0.0, (time.time() - t1) * 1000.0),
-        )
-    except Exception as exc:
-        with _recording_feedback_lock:
-            end_recording("cancel", time.time())
-            status.stop()
-            _emit_status_overlay("hide")
-        _LOGGER.error(
-            "无法启动麦克风录音流 error_type=%s",
-            type(exc).__name__,
-            exc_info=True,
-        )
-        return
-
-    finally:
-        # Always consume the queued begin/data/cancel messages, including when
-        # stream startup failed, so they cannot leak into the next recording.
-        with _timed_step("launch:create_send_audio_task"):
-            submitted = _submit_sender(job, loop)
-
-    if not submitted:
-        return
-
-    # 录音时静音其他音频播放
-    if Config.mute_other_audio:
-        with _timed_step("launch:mute_all_sessions"):
-            mute_all_sessions()
-
-    # 录音时暂停其他音频播放 且 有音频正在播放
-    if Config.pause_other_audio and not unpause_needed:
-        with _timed_step("launch:audio_playering_app_name"):
-            process_name = audio_playering_app_name(_FEEDBACK_AUDIO_PROCESS_NAMES)
-        if process_name and not _is_feedback_audio_process(process_name):
-            with _timed_step("launch:keyboard_play_pause"):
-                keyboard.send("play/pause")
-            unpause_needed = True
-
-    total_ms = (time.perf_counter() - action_start) * 1000.0
-    _debug_log(f"launch end total={total_ms:.1f}ms", force=total_ms >= _DEBUG_SLOW_MS)
+            launch_task(mode)
+    elif action is RecordingAction.FINISH:
+        finish_task()
 
 
-def cancel_task():
-    action_start = time.perf_counter()
-    from src.audio.recording import end_recording
-
-    # 通知停止录音，关掉滚动条
-    with _recording_feedback_lock:
-        end_recording("cancel", time.time())
-        with _timed_step("cancel:status_stop"):
-            status.stop()
-        with _timed_step("cancel:overlay_hide"):
-            _emit_status_overlay("hide")
-
-    # 取消音频静音
-    with _timed_step("cancel:unmute_all_sessions"):
-        unmute_all_sessions()
-
-    # 取消音频暂停
-    global unpause_needed
-    if Config.pause_other_audio and unpause_needed:
-        with _timed_step("cancel:keyboard_play_pause"):
-            keyboard.send("play/pause")
-        unpause_needed = False
-
-    if Config.only_enable_microphones_when_pressed_record_shortcut:
-        with _timed_step("cancel:stream_stop"):
-            stream_stop()
-    total_ms = (time.perf_counter() - action_start) * 1000.0
-    _debug_log(f"cancel end total={total_ms:.1f}ms", force=total_ms >= _DEBUG_SLOW_MS)
-
-
-def _signal_abandon_current_task() -> str | None:
-    """Make cancellation visible immediately, without waiting for Core Audio."""
-    job = Cosmic.dictation.current
-    if job is None:
-        return None
-    job.request_cancel()
-    _cancel_async_task(job.processor)
-    if not Cosmic.on:
-        _cancel_async_task(job.sender)
-    return job.task_id
-
-
-def _restore_abandoned_recording() -> None:
-    global record_shortcut_pressed, translation_shortcut_pressed
-
-    if Cosmic.on:
-        cancel_task()
-    else:
-        status.stop()
-        _emit_status_overlay("hide")
-        unmute_all_sessions()
-
-        global unpause_needed
-        if Config.pause_other_audio and unpause_needed:
-            keyboard.send("play/pause")
-            unpause_needed = False
-
-    record_shortcut_pressed = False
-    translation_shortcut_pressed = False
-
-    from src.keyboard.play_music import play_feedback_sound
-
-    play_feedback_sound(
-        "cancel",
-        Path("assets/SpeechDisambiguation.wav"),
-        "100",
-    )
-
-
-def finish_task():
-    action_start = time.perf_counter()
-
-    # 通知停止录音，关掉滚动条
-    from src.audio.recording import end_recording
-
-    stopped_at = time.time()
-    with _recording_feedback_lock:
-        if Cosmic.loop is not None:
-            # Publish before the finish boundary can reach the asyncio consumer.
-            # A short recording can otherwise hide first, then get shown forever.
-            with _timed_step("finish:overlay_show_transcribing"):
-                _emit_status_overlay("show", "transcribing")
-        end_recording("finish", stopped_at)
-    with _timed_step("finish:status_stop"):
-        status.stop()
-    with _timed_step("finish:unmute_all_sessions"):
-        unmute_all_sessions()
-    if Cosmic.loop is None:
-        _emit_status_overlay("hide")
-        return
-
-    # 结束任务时播放提示音
-    if Config.play_stop_music:
-        with _timed_step("finish:play_stop_music_import"):
-            from src.keyboard.play_music import play_feedback_sound
-
-        with _timed_step("finish:play_stop_music"):
-            play_feedback_sound(
-                "stop",
-                Config.stop_music_path,
-                Config.stop_music_volume,
-            )
-
-    # 取消音频暂停
-    global unpause_needed
-    if Config.pause_other_audio and unpause_needed:
-        with _timed_step("finish:keyboard_play_pause"):
-            keyboard.send("play/pause")
-        unpause_needed = False
-    if Config.only_enable_microphones_when_pressed_record_shortcut:
-        with _timed_step("finish:stream_stop"):
-            stream_stop()
-    total_ms = (time.perf_counter() - action_start) * 1000.0
-    _debug_log(f"finish end total={total_ms:.1f}ms", force=total_ms >= _DEBUG_SLOW_MS)
-
-
-# ==================== 绑定 handler ===============================
+def toggle_recording(mode: RecordingMode, *, feedback_id: str | None = None) -> None:
+    """Native hotkeys arrive as an edge, evaluated on the COM worker."""
+    action = keys.toggle(capturing=Cosmic.capture.active)
+    _execute(action, mode, feedback_id=feedback_id)
 
 
 def record_shortcut_handler(
     e: keyboard.KeyboardEvent, recording_mode: RecordingMode = RecordingMode.POLISH
 ) -> None:
-    global _debug_action_count, record_shortcut_pressed, translation_shortcut_pressed
+    global _debug_action_count
     _debug_action_count += 1
     event_time = getattr(e, "time", None)
     event_lag_ms = (
         max(0.0, (time.time() - float(event_time)) * 1000.0) if event_time else None
     )
     lag_text = f" lag={event_lag_ms:.1f}ms" if event_lag_ms is not None else ""
-    _debug_log(
+    debug_log(
         f"event#{_debug_action_count} type={e.event_type} name={e.name}{lag_text} "
-        f"record_shortcut_pressed={record_shortcut_pressed} recording={bool(Cosmic.on)}",
-        force=(event_lag_ms is not None and event_lag_ms >= _DEBUG_SLOW_MS),
+        f"mode={recording_mode} recording={Cosmic.capture.active}",
+        force=(event_lag_ms is not None and event_lag_ms >= SLOW_MS),
     )
 
     shortcut = (
@@ -507,28 +118,10 @@ def record_shortcut_handler(
     if not shortcut_correct(e, shortcut):
         return
 
-    if e.event_type == keyboard.KEY_UP:
-        if recording_mode is RecordingMode.TRANSLATE:
-            translation_shortcut_pressed = False
-        else:
-            record_shortcut_pressed = False
-        return
-    pressed = (
-        translation_shortcut_pressed
-        if recording_mode is RecordingMode.TRANSLATE
-        else record_shortcut_pressed
+    action = keys.record(
+        recording_mode, e.event_type or "", capturing=Cosmic.capture.active
     )
-    if e.event_type != keyboard.KEY_DOWN or pressed:
-        return
-
-    if recording_mode is RecordingMode.TRANSLATE:
-        translation_shortcut_pressed = True
-    else:
-        record_shortcut_pressed = True
-    if Cosmic.on:
-        finish_task()
-    else:
-        launch_task(recording_mode)
+    _execute(action, recording_mode)
 
 
 def _process_record_shortcut_events() -> None:
@@ -584,18 +177,17 @@ async def run_recording_action(callback: Callable[[], None]) -> None:
     await asyncio.wrap_future(completion)
 
 
-def request_abandon_current_task() -> Future[None]:
-    """Cancel now; serialize restoration for this recording, even before submit."""
-    from src.audio.recording import capture_lock, recording_id
+controller = RecordingController(lambda callback: queue_recording_action(callback))
 
-    with capture_lock:
-        # A sender error can release the job before the microphone is stopped.
-        owner = _signal_abandon_current_task() or recording_id()
+
+def request_abandon_current_task() -> Future[None]:
+    """Signal now. Restore on the original worker unless ownership changed."""
+    owner = controller.signal_abandon()
 
     def restore_audio() -> None:
-        # The sender may not have started yet, or may already be done.
         if owner is not None and Cosmic.dictation.owner_id == owner:
-            _restore_abandoned_recording()
+            keys.reset_recording_keys()
+            controller.restore_abandoned(owner)
 
     return queue_recording_action(restore_audio)
 
@@ -638,15 +230,8 @@ def native_record_shortcut_matches(shortcut: str | None = None) -> bool:
 
 
 def textbox_context_toggle_handler(e: keyboard.KeyboardEvent) -> None:
-    global textbox_context_toggle_pressed
-
-    if e.event_type == keyboard.KEY_UP:
-        textbox_context_toggle_pressed = False
+    if not keys.toggle_context(e.event_type or ""):
         return
-    if e.event_type != keyboard.KEY_DOWN or textbox_context_toggle_pressed:
-        return
-
-    textbox_context_toggle_pressed = True
     enabled = toggle_textbox_context_enabled()
     if enabled is None:
         log_event(
@@ -668,20 +253,12 @@ def textbox_context_toggle_handler(e: keyboard.KeyboardEvent) -> None:
 
 
 def escape_abort_handler(e: keyboard.KeyboardEvent) -> bool:
-    global escape_abort_pressed
+    action = keys.escape(
+        e.event_type or "", busy=Cosmic.capture.active or Cosmic.dictation.busy
+    )
+    if action is not EscapeAction.CANCEL:
+        return action is EscapeAction.PASS
 
-    if e.event_type == keyboard.KEY_UP:
-        suppress = escape_abort_pressed
-        escape_abort_pressed = False
-        return not suppress
-    if e.event_type != keyboard.KEY_DOWN:
-        return True
-    if escape_abort_pressed:
-        return False
-    if not Cosmic.on and not Cosmic.dictation.busy:
-        return True
-
-    escape_abort_pressed = True
     request_abandon_current_task()
     gui_event(
         "log_event",

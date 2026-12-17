@@ -1,74 +1,154 @@
-"""Serialize recording boundaries and accepted callback blocks onto one queue."""
+"""Serialize capture boundaries and accepted callback blocks onto the event loop."""
 
+from __future__ import annotations
+
+import asyncio
+import logging
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, cast
 
-from src.infra.cosmic import Cosmic
+import numpy as np
+
+from src.audio.events import (
+    AudioChunk,
+    AudioEvent,
+    RecordingCancelled,
+    RecordingFinished,
+    RecordingOptions,
+    RecordingStarted,
+)
 from src.infra.config import postprocessing_snapshot
 
 
-capture_lock = threading.RLock()
-_recording_id: str | None = None
-_input_ready: Callable[[str, float], None] | None = None
+_LOGGER = logging.getLogger("capswriter.audio.recording")
+InputReady = Callable[[str, float], None]
 
 
-def recording_id() -> str | None:
-    """Read only while holding capture_lock."""
-    return _recording_id
+@dataclass(slots=True)
+class _Capture:
+    recording_id: str
+    started_at: float
+    loop: asyncio.AbstractEventLoop
+    on_input_ready: InputReady | None
+    first_audio_seen: bool = False
 
 
-def begin_recording(
-    time_start: float,
-    *,
-    task_id: str,
-    on_input_ready: Callable[[str, float], None] | None = None,
-) -> None:
-    global _recording_id, _input_ready
-    with capture_lock:
-        if Cosmic.loop is None:
-            return
-        Cosmic.loop.call_soon_threadsafe(
-            Cosmic.queue_in.put_nowait,
-            {
-                "type": "begin",
-                "time": time_start,
-                "recording_id": task_id,
-                **postprocessing_snapshot(),
-            },
-        )
-        _recording_id = task_id
-        _input_ready = on_input_ready
-        Cosmic.first_audio_seen = False
-        Cosmic.on = time_start
+class AudioCapture:
+    """One active recording, independent of whether the device is kept open.
 
+    Single-field reads take a snapshot. Hold lock across an identity check and
+    a write, including downmixing a block that must precede the stop boundary.
+    Never perform device I/O or call UI code under this lock.
+    """
 
-def publish_input_ready(expected_id: str, captured_at: float) -> None:
-    """Run the first-frame notification on the asyncio loop."""
-    global _input_ready
-    with capture_lock:
-        if _recording_id != expected_id:
-            return
-        callback = _input_ready
-        _input_ready = None
-    if callback is not None:
-        callback(expected_id, captured_at)
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.events: asyncio.Queue[AudioEvent] = asyncio.Queue()
+        self._current: _Capture | None = None
 
+    @property
+    def active(self) -> bool:
+        return self._current is not None
 
-def discard_input_ready(expected_id: str | None) -> None:
-    global _input_ready
-    with capture_lock:
-        if _recording_id == expected_id:
-            _input_ready = None
+    @property
+    def recording_id(self) -> str | None:
+        current = self._current
+        return current.recording_id if current else None
 
+    @property
+    def started_at(self) -> float | None:
+        current = self._current
+        return current.started_at if current else None
 
-def end_recording(kind: str, time_stop: float) -> None:
-    global _recording_id, _input_ready
-    with capture_lock:
-        Cosmic.on = False
-        if Cosmic.loop is not None and _recording_id is not None:
-            Cosmic.loop.call_soon_threadsafe(
-                Cosmic.queue_in.put_nowait,
-                {"type": kind, "time": time_stop, "recording_id": _recording_id},
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop | None:
+        current = self._current
+        return current.loop if current else None
+
+    @property
+    def first_audio_seen(self) -> bool:
+        current = self._current
+        return current is not None and current.first_audio_seen
+
+    def begin(
+        self,
+        task_id: str,
+        started_at: float,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        on_input_ready: InputReady | None = None,
+    ) -> None:
+        options = RecordingOptions(**cast(dict[str, Any], postprocessing_snapshot()))
+        with self.lock:
+            if self._current is not None:
+                raise RuntimeError("A recording is already active")
+            loop.call_soon_threadsafe(
+                self.events.put_nowait, RecordingStarted(task_id, started_at, options)
             )
-        _recording_id = None
-        _input_ready = None
+            self._current = _Capture(task_id, started_at, loop, on_input_ready)
+
+    def push(
+        self,
+        data: np.ndarray,
+        captured_at: float,
+        *,
+        on_queued: Callable[[], None] | None = None,
+    ) -> None:
+        with self.lock:
+            current = self._current
+            if current is None:
+                return
+            chunk = AudioChunk(current.recording_id, captured_at, data)
+            try:
+                current.loop.call_soon_threadsafe(self._enqueue, chunk, on_queued)
+                if not current.first_audio_seen and len(data):
+                    current.first_audio_seen = True
+                    current.loop.call_soon_threadsafe(
+                        self.publish_input_ready, current.recording_id, captured_at
+                    )
+            except RuntimeError:
+                # A device callback may race process shutdown.
+                if not current.loop.is_closed():
+                    raise
+
+    def _enqueue(self, chunk: AudioChunk, on_queued: Callable[[], None] | None) -> None:
+        self.events.put_nowait(chunk)
+        if on_queued is not None:
+            on_queued()
+
+    def publish_input_ready(self, expected_id: str, captured_at: float) -> None:
+        with self.lock:
+            current = self._current
+            if current is None or current.recording_id != expected_id:
+                return
+            callback = current.on_input_ready
+            current.on_input_ready = None
+        if callback is not None:
+            callback(expected_id, captured_at)
+        _LOGGER.debug(
+            "Recording received first audio block key_to_first_audio_ms=%.1f",
+            max(0.0, (captured_at - current.started_at) * 1000.0),
+        )
+
+    def discard_input_ready(self, expected_id: str) -> None:
+        with self.lock:
+            if self._current is not None and self._current.recording_id == expected_id:
+                self._current.on_input_ready = None
+
+    def finish(self, task_id: str, stopped_at: float) -> bool:
+        return self._end(RecordingFinished(task_id, stopped_at))
+
+    def cancel(self, task_id: str, stopped_at: float) -> bool:
+        return self._end(RecordingCancelled(task_id, stopped_at))
+
+    def _end(self, event: RecordingFinished | RecordingCancelled) -> bool:
+        with self.lock:
+            current = self._current
+            if current is None or current.recording_id != event.recording_id:
+                return False
+            self._current = None
+            if not current.loop.is_closed():
+                current.loop.call_soon_threadsafe(self.events.put_nowait, event)
+            return True
