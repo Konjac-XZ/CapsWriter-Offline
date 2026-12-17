@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from src.transcribe.events import RecordingMode
+
+if TYPE_CHECKING:
+    from src.audio.events import AudioEvent
 
 
 class Phase(StrEnum):
@@ -43,6 +47,11 @@ class DictationTask:
     mode: RecordingMode
     retry: bool = False
     _phase: Phase = field(init=False)
+    # The loop can receive callbacks after its reader failed. Never recycle the
+    # same PCM queue for another dictation, even when old frames are still pending.
+    audio_events: asyncio.Queue[AudioEvent] = field(
+        default_factory=asyncio.Queue, init=False, repr=False
+    )
     recording_path: Path | None = None
     saved_audio_path: Path | None = None
     sender: asyncio.Task[Any] | None = None
@@ -58,7 +67,7 @@ class DictationTask:
     delivery: DeliveryOutcome | None = None
     metrics: dict[str, float | None] = field(default_factory=dict)
     _abort: threading.Event = field(default_factory=threading.Event, init=False)
-    _sender_done: bool = field(default=False, init=False)
+    _sender_done: Future[None] = field(default_factory=Future, init=False, repr=False)
     _result_done: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
@@ -116,6 +125,10 @@ class DictationTask:
     def cancelled(self) -> bool:
         return self._abort.is_set()
 
+    async def wait_for_sender(self) -> None:
+        """Include an admitted sender that has not had its first loop turn yet."""
+        await asyncio.shield(asyncio.wrap_future(self._sender_done))
+
     def request_cancel(self) -> None:
         self._abort.set()
 
@@ -171,18 +184,25 @@ class DictationSession:
         self._lock = threading.Lock()
         self._current: DictationTask | None = None
         self._owner_id: str | None = None
+        self._closing = False
         self.latest = LastResult()
 
     def claim(
         self, mode: RecordingMode, *, retry: bool = False, task_id: str | None = None
     ) -> DictationTask | None:
         with self._lock:
-            if self._current is not None:
+            if self._closing or self._current is not None:
                 return None
             job = DictationTask(task_id or uuid.uuid4().hex, mode, retry)
             self._current = job
             self._owner_id = job.task_id
             return job
+
+    def stop_accepting(self) -> DictationTask | None:
+        """Atomically close both retry and microphone admission before shutdown."""
+        with self._lock:
+            self._closing = True
+            return self._current
 
     @property
     def current(self) -> DictationTask | None:
@@ -202,17 +222,19 @@ class DictationSession:
     @property
     def transcribing(self) -> bool:
         job = self.current
-        return job is not None and not job._sender_done
+        return job is not None and not job._sender_done.done()
 
     def abort_start(self, job: DictationTask) -> None:
         """Roll back admission when no producer was scheduled."""
         with self._lock:
             if self._current is job:
                 self._current = None
+                if not job._sender_done.done():
+                    job._sender_done.set_result(None)
 
     def _release_if_done(self, job: DictationTask) -> None:
         # Called under _lock. Archive writes can outlive a cancelled sender.
-        if job._sender_done and job._result_done and job.archive is None:
+        if job._sender_done.done() and job._result_done and job.archive is None:
             self._current = None
 
     def track_archive(self, job: DictationTask, task: asyncio.Task[Any]) -> None:
@@ -231,9 +253,9 @@ class DictationSession:
 
     def finish_sender(self, job: DictationTask) -> None:
         with self._lock:
-            if self._current is job:
+            if self._current is job and not job._sender_done.done():
                 job.sender = None
-                job._sender_done = True
+                job._sender_done.set_result(None)
                 self._release_if_done(job)
 
     def finish_result(self, job: DictationTask) -> None:

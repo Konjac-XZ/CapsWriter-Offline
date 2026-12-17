@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import comtypes
-import keyboard
 
+import keyboard
 from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic
 from src.infra.gui_output import gui_event
@@ -177,6 +177,21 @@ async def run_recording_action(callback: Callable[[], None]) -> None:
     await asyncio.wrap_future(completion)
 
 
+async def stop_recording() -> None:
+    """Restore audio on its COM worker, including a start/finish still in flight."""
+    worker = _record_shortcut_worker
+    if Cosmic.capture.active or (worker is not None and worker.is_alive()):
+        completion = asyncio.wrap_future(queue_recording_action(cancel_task))
+        try:
+            await asyncio.shield(completion)
+        except asyncio.CancelledError:
+            # The COM worker still owns the cleanup and logs any late error.
+            completion.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception()
+            )
+            raise
+
+
 controller = RecordingController(lambda callback: queue_recording_action(callback))
 
 
@@ -186,7 +201,7 @@ def request_abandon_current_task() -> Future[None]:
 
     def restore_audio() -> None:
         if owner is not None and Cosmic.dictation.owner_id == owner:
-            keys.reset_recording_keys()
+            # Auto-repeat still belongs to the physical press until key-up.
             controller.restore_abandoned(owner)
 
     return queue_recording_action(restore_audio)

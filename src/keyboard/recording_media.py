@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import keyboard
 from pycaw.pycaw import AudioUtilities
 
+import keyboard
 from src.keyboard.hotkey_timing import debug_log, timed_step
 from src.keyboard.pause_other_audio import audio_playering_app_name
 
@@ -37,9 +37,14 @@ class RecordingMedia:
         for session in sessions:
             try:
                 process = session.Process
-                if is_feedback_audio_process(process.name() if process else None):
-                    feedback_skipped += 1
-                    continue
+                name = process.name() if process else None
+            except Exception:
+                # Windows may deny process metadata while volume controls still work.
+                name = None
+            if is_feedback_audio_process(name):
+                feedback_skipped += 1
+                continue
+            try:
                 volume = session.SimpleAudioVolume
                 if not volume.GetMute():
                     volume.SetMute(1, None)

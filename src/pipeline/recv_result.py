@@ -140,6 +140,13 @@ def _after_delivery(task_id: str, operation: str) -> Iterator[None]:
         )
 
 
+def release_preparation(event: TranscriptionEvent) -> None:
+    """The sender transfers speculative work along with the final event."""
+    if isinstance(event, TranscriptionFinalEvent):
+        cancel_background(event.polish_warmup_task)
+        cancel_background(event.polish_prefetch_task)
+
+
 async def _handle_final(
     tsf_bridge, event: TranscriptionFinalEvent, job: DictationTask
 ) -> None:
@@ -155,9 +162,7 @@ async def _handle_final(
         await _cancel_composition(tsf_bridge, event.task_id)
         return
     finally:
-        # The sender transferred these handles to the terminal event.
-        cancel_background(event.polish_warmup_task)
-        cancel_background(event.polish_prefetch_task)
+        release_preparation(event)
     if not text:
         await _cancel_composition(tsf_bridge, event.task_id)
         return
@@ -334,6 +339,7 @@ async def recv_result() -> None:
         try:
             job = Cosmic.dictation.current
             if job is None or job.task_id != event.task_id or job.result_done:
+                release_preparation(event)
                 logger.debug("Ignoring late dictation event task_id=%s", event.task_id)
                 continue
             if isinstance(event, TranscriptionRevisionEvent):

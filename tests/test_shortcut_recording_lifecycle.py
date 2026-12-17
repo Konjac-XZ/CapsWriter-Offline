@@ -245,7 +245,7 @@ def test_aborted_transcription_emits_terminal_cancel(monkeypatch) -> None:
 
         output = asyncio.Queue()
         monkeypatch.setattr(Cosmic, "queue_out", output, raising=False)
-        monkeypatch.setattr(send_audio_module, "_gather_audio_once", wait_for_audio)
+        monkeypatch.setattr(send_audio_module, "gather_audio_once", wait_for_audio)
         monkeypatch.setattr(
             send_audio_module, "get_tsf_speech_tip_bridge", lambda: Mock()
         )

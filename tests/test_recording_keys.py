@@ -20,7 +20,7 @@ def test_native_toggle_and_fallback_key_down_choose_the_same_action(capturing, m
     )
 
 
-def test_abandon_rearms_recording_keys_without_releasing_escape_or_toggle():
+def test_abandon_keeps_all_held_keys_latched_until_their_own_key_up():
     keys = ShortcutInteraction()
     assert keys.toggle_context("down")
     assert not keys.toggle_context("down")
@@ -35,9 +35,10 @@ def test_abandon_rearms_recording_keys_without_releasing_escape_or_toggle():
         is RecordingAction.FINISH
     )
     assert keys.escape("down", busy=True) is EscapeAction.CANCEL
-    keys.reset_recording_keys()
     assert keys.escape("down", busy=False) is EscapeAction.SUPPRESS
     for mode in RecordingMode:
+        assert keys.record(mode, "down", capturing=False) is RecordingAction.IGNORE
+        assert keys.record(mode, "up", capturing=False) is RecordingAction.IGNORE
         assert keys.record(mode, "down", capturing=False) is RecordingAction.START
     assert not keys.toggle_context("down")
     assert not keys.toggle_context("up")

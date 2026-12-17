@@ -235,3 +235,184 @@ def test_shutdown_is_not_swallowed_when_the_same_job_was_abandoned(monkeypatch):
             await h.finish()
 
     asyncio.run(run())
+
+
+def test_failed_export_still_delivers_and_retries_the_new_recording(
+    monkeypatch, tmp_path
+):
+    from src.audio import recording_archive, recording_copy
+    from src.audio.upload import EncodedAudio
+
+    async def encode(pcm):
+        assert pcm.shape == (48000, 1)
+        return EncodedAudio(b"complete", "audio/mpeg", 0.1, 48000, 1)
+
+    def fail_close(_writer):
+        raise OSError("export volume full")
+
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            monkeypatch.setattr(retry_cache, "RECORDINGS_DIR", tmp_path / "archive")
+            monkeypatch.setattr(
+                retry_cache, "_schedule_recording_retention", lambda _: None
+            )
+            monkeypatch.setattr(recording_archive, "encode_audio", encode)
+            monkeypatch.setattr(
+                send_audio,
+                "prepare_and_archive_recording",
+                recording_archive.prepare_and_archive_recording,
+            )
+            first = h.start(RecordingMode.POLISH)
+            await h.finish()
+            assert retry_cache.get_latest_audio_path() == first.recording_path
+            assert first.recording_path is not None
+
+            partial = tmp_path / "partial.wav"
+            partial.write_bytes(b"partial")
+            monkeypatch.setattr(recording_copy.Config, "save_audio", True)
+            monkeypatch.setattr(
+                recording_copy, "create_file", lambda *_: (partial, object())
+            )
+            monkeypatch.setattr(recording_copy, "write_file", lambda *_: None)
+            monkeypatch.setattr(recording_copy, "finish_file", fail_close)
+            second = h.start(RecordingMode.TRANSLATE)
+            await h.finish()
+            assert second.phase is Phase.DELIVERED
+            assert second.saved_audio_path is None and not partial.exists()
+            assert second.recording_path != first.recording_path
+            latest = retry_cache.get_latest_recording()
+            assert latest is not None
+            assert latest.path == second.recording_path
+            assert latest.mode is RecordingMode.TRANSLATE
+            assert latest.path.read_bytes() == b"complete"
+
+    asyncio.run(run())
+
+
+def test_late_final_result_releases_its_own_preparation(monkeypatch):
+    from dataclasses import replace
+
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            context = asyncio.create_task(asyncio.sleep(60))
+            warmup = asyncio.create_task(asyncio.sleep(60))
+            try:
+                await h.inject(
+                    replace(
+                        final("expired", "stale"),
+                        polish_warmup_task=warmup,
+                        polish_prefetch_task=context,
+                    )
+                )
+                await asyncio.sleep(0)
+                assert context.cancelled() and warmup.cancelled()
+                assert not h.stats and not h.delivery.commits
+            finally:
+                for task in (warmup, context):
+                    task.cancel()
+                await asyncio.gather(warmup, context, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_shutdown_drains_archival_after_delivery_and_closes_admission(monkeypatch):
+    from src.pipeline.shutdown import shutdown_dictation
+
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            h.archive.pause()
+            job = h.start(RecordingMode.TRANSLATE)
+            await h.archive.wait()
+            await asyncio.wait_for(h.delivery.released.wait(), 2)
+            closing = asyncio.create_task(shutdown_dictation(h.consumer))
+            try:
+                await asyncio.sleep(0)
+                assert not closing.done() and h.session.busy
+                assert job.archive is not None and not job.archive.cancelling()
+            finally:
+                h.archive.resume()
+                await asyncio.wait_for(closing, 2)
+            assert h.sender is not None and h.sender.done()
+            assert h.session.latest.text == "translated"
+            assert job.phase is Phase.DELIVERED
+            assert not h.session.busy
+            for retry in (False, True):
+                assert h.session.claim(RecordingMode.POLISH, retry=retry) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["asr", "polish", "translate"])
+def test_shutdown_interrupts_blocked_request_before_stopping_consumer(
+    monkeypatch, stage
+):
+    from src.pipeline.shutdown import shutdown_dictation
+
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            gate = getattr(h, stage)
+            gate.pause()
+            job = h.start(RecordingMode.TRANSLATE)
+            await gate.wait()
+            await asyncio.wait_for(shutdown_dictation(h.consumer), 2)
+            assert job.phase is Phase.CANCELLED and job.result_done
+            assert job.sender is job.archive is job.processor is None
+            assert not h.consumer.done() and not h.session.busy
+            assert not h.delivery.commits and not h.stats
+            assert h.delivery.releases == [job.task_id]
+
+    asyncio.run(run())
+
+
+def test_shutdown_covers_retry_before_its_first_turn(monkeypatch, tmp_path):
+    from src.audio.retry_request import start_retry
+    from src.pipeline.shutdown import shutdown_dictation
+
+    recording = retry_cache.RetryRecording(tmp_path / "test.wav", RecordingMode.POLISH)
+    monkeypatch.setattr(retry_cache, "get_latest_recording", lambda: recording)
+
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            retry = start_retry("retry")
+            job = h.session.current
+            assert job is not None and job.sender is None
+            async with asyncio.timeout(2):
+                await shutdown_dictation(h.consumer)
+            assert retry.done() and job.phase is Phase.CANCELLED
+            assert not h.session.busy and not h.delivery.commits
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_shutdown_reclaims_final_event_if_consumer_is_gone(
+    monkeypatch, caplog, stop_fails
+):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from src.pipeline.shutdown import shutdown_dictation
+
+    stop = AsyncMock(side_effect=OSError("device disconnected") if stop_fails else None)
+    monkeypatch.setattr("src.pipeline.shutdown.stop_recording", stop)
+
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            h.consumer.cancel()
+            await asyncio.gather(h.consumer, return_exceptions=True)
+            job = h.session.claim(RecordingMode.POLISH, retry=True)
+            assert job is not None
+            context = asyncio.create_task(asyncio.sleep(60))
+            h.queue.put_nowait(
+                replace(final(job.task_id, "queued"), polish_prefetch_task=context)
+            )
+            h.session.finish_sender(job)
+            await asyncio.wait_for(shutdown_dictation(h.consumer), 2)
+            assert context.cancelled() and job.phase is Phase.CANCELLED
+            assert not h.session.busy and not h.stats
+            await asyncio.wait_for(h.queue.join(), 1)
+            stop.assert_awaited_once()
+            if stop_fails:
+                assert "device disconnected" in caplog.text
+
+    asyncio.run(run())

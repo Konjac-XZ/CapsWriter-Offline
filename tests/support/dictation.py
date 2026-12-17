@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import numpy as np
 import pytest
 
-from src.audio import send_audio
+from src.audio import collection, send_audio
 from src.infra.cosmic import Cosmic
 from src.pipeline import final_text, recv_result
 from src.pipeline.dictation import DictationTask, Phase
@@ -114,14 +114,15 @@ class DictationHarness:
         self.archived: list[str] = []
         self.queue: asyncio.Queue[TranscriptionEvent] = Cosmic.queue_out
         self.sender: asyncio.Task[None] | None = None
+        self.jobs: list[DictationTask] = []
         for module in (send_audio, recv_result):
             monkeypatch.setattr(
                 module, "get_tsf_speech_tip_bridge", lambda: self.delivery
             )
         for module in (send_audio, final_text):
             monkeypatch.setattr(module, "should_polish_text", lambda _: polish)
-        monkeypatch.setattr(send_audio, "_open_recording_session", self._open)
-        monkeypatch.setattr(send_audio, "_prepare_and_archive_recording", self._archive)
+        monkeypatch.setattr(collection, "open_recording_session", self._open)
+        monkeypatch.setattr(send_audio, "prepare_and_archive_recording", self._archive)
         monkeypatch.setattr(final_text, "polish_text", self._polish)
         monkeypatch.setattr(final_text, "translate_text", self._translate)
         monkeypatch.setattr(
@@ -164,7 +165,8 @@ class DictationHarness:
         if exc_type is None:
             assert not self.session.busy
             assert self.queue.empty()
-            assert not Cosmic.capture.active and Cosmic.capture.events.empty()
+            assert not Cosmic.capture.active
+            assert all(job.audio_events.empty() for job in self.jobs)
             assert not (asyncio.all_tasks() - self._baseline)
 
     def start(
@@ -173,11 +175,10 @@ class DictationHarness:
         job = self.session.claim(mode)
         assert job is not None
         self.delivery.released.clear()
-        self.stream = AsyncMock(spec=StreamingTranscriptionSession)
-        self.stream.finish.side_effect = self._recognize
         capture = Cosmic.capture
         now = time.time()
-        capture.begin(job.task_id, now - 1, loop=asyncio.get_running_loop())
+        self.jobs.append(job)
+        capture.begin(job, now - 1, loop=asyncio.get_running_loop())
         capture.push(np.zeros((48000, 1), dtype=np.float32), now)
         end = capture.cancel if cancel_recording else capture.finish
         closed = end(job.task_id, now)
@@ -196,6 +197,8 @@ class DictationHarness:
         await asyncio.wait_for(self.queue.join(), 2)
 
     async def _open(self, started_at, machine):
+        self.stream = AsyncMock(spec=StreamingTranscriptionSession)
+        self.stream.finish.side_effect = self._recognize
         return None, self.stream
 
     async def _recognize(self):

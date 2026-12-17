@@ -3,10 +3,11 @@ import os
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
-from src.transcribe.events import RecordingMode
-from src.pipeline.dictation import DictationTask
-from src.audio import rename_audio, retry_cache, send_audio
+from src.audio import recording_archive, rename_audio, retry_cache
+from src.audio import upload as audio_upload
 from src.gui_api import service
+from src.pipeline.dictation import DictationTask
+from src.transcribe.events import RecordingMode
 
 
 def test_archive_keeps_both_versions_and_playback_prefers_trimmed(
@@ -92,10 +93,10 @@ def test_optional_saved_recording_gets_shortened_copy(monkeypatch, tmp_path):
     job = DictationTask("test", RecordingMode.POLISH)
     job.saved_audio_path = original
     store = Mock()
-    monkeypatch.setattr(send_audio, "write_recording_archive", store)
+    monkeypatch.setattr(recording_archive, "write_recording_archive", store)
     asyncio.run(
-        send_audio._persist_trimmed_recording(
-            send_audio.EncodedAudio(b"short", "audio/mpeg", 1.0, 16000, 1), job, 1.0
+        recording_archive.persist_trimmed_recording(
+            audio_upload.EncodedAudio(b"short", "audio/mpeg", 1.0, 16000, 1), job, 1.0
         )
     )
     store.assert_called_once_with(
@@ -109,9 +110,11 @@ def test_trimmed_archive_failure_does_not_prevent_optional_copy(monkeypatch, tmp
     original = tmp_path / "saved.wav"
     original.write_bytes(b"full")
     monkeypatch.setattr(
-        send_audio, "write_recording_archive", Mock(side_effect=OSError("disk full"))
+        recording_archive,
+        "write_recording_archive",
+        Mock(side_effect=OSError("disk full")),
     )
-    send_audio._store_trimmed_recording(
+    recording_archive._store_trimmed_recording(
         b"short",
         "audio/mpeg",
         task_id="test",

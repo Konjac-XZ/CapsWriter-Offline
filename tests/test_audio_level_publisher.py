@@ -5,6 +5,8 @@ import pytest
 
 from src.audio import level_publisher
 from src.infra.cosmic import Cosmic
+from src.pipeline.dictation import DictationTask
+from src.transcribe.events import RecordingMode
 
 
 @pytest.fixture
@@ -26,7 +28,11 @@ def push_level(value: float, owner: str) -> None:
 def test_audio_level_publishes_latest_rms_with_highest_pending_peak(levels) -> None:
     async def run() -> None:
         capture = Cosmic.capture
-        capture.begin("mic", 1.0, loop=asyncio.get_running_loop())
+        capture.begin(
+            DictationTask("mic", RecordingMode.POLISH),
+            1.0,
+            loop=asyncio.get_running_loop(),
+        )
         publisher = asyncio.create_task(level_publisher.publish_overlay_levels())
         await asyncio.sleep(0)
         push_level(0.9, "mic")
@@ -56,10 +62,10 @@ def test_unpublished_peak_cannot_bleed_into_next_recording(levels, new_data):
     async def run():
         loop = asyncio.get_running_loop()
         capture = Cosmic.capture
-        capture.begin("old", 1.0, loop=loop)
+        capture.begin(DictationTask("old", RecordingMode.POLISH), 1.0, loop=loop)
         push_level(1.0, "old")
         capture.finish("old", 2.0)
-        capture.begin("new", 3.0, loop=loop)
+        capture.begin(DictationTask("new", RecordingMode.POLISH), 3.0, loop=loop)
         if new_data:
             push_level(0.1, "new")
         publisher = asyncio.create_task(level_publisher.publish_overlay_levels())

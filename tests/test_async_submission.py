@@ -52,22 +52,32 @@ def test_required_work_propagates_result_and_child_cancellation():
     asyncio.run(run())
 
 
-def test_submission_runs_on_foreign_loop_and_result_is_available():
+@pytest.fixture
+def running_loop():
     loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    loop.call_soon(ready.set)
     thread = threading.Thread(target=loop.run_forever)
     thread.start()
     try:
-
-        async def answer():
-            return 42
-
-        future = submit_coroutine_threadsafe(answer(), loop, operation="test.answer")
-        assert future is not None
-        assert future.result(timeout=1.0) == 42
+        assert ready.wait(2)
+        yield loop
     finally:
         loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=1.0)
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
         loop.close()
+
+
+def test_submission_runs_on_foreign_loop_and_result_is_available(running_loop):
+    async def answer():
+        return 42
+
+    future = submit_coroutine_threadsafe(
+        answer(), running_loop, operation="test.answer"
+    )
+    assert future is not None
+    assert future.result(timeout=2.0) == 42
 
 
 def test_rejected_submission_closes_coroutine(caplog):
@@ -85,27 +95,19 @@ def test_rejected_submission_closes_coroutine(caplog):
     loop.close()
 
 
-def test_detached_failure_is_consumed_and_logged(caplog):
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever)
-    thread.start()
-    try:
+def test_detached_failure_is_consumed_and_logged(caplog, running_loop):
+    async def fail():
+        raise RuntimeError("detached failure")
 
-        async def fail():
-            raise RuntimeError("detached failure")
-
-        future = submit_coroutine_threadsafe(fail(), loop, operation="test.detached")
-        assert future is not None
-        try:
-            future.result(timeout=1.0)
-        except RuntimeError:
-            pass
-        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=1.0)
-        assert "异步任务执行失败 operation=test.detached" in caplog.text
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=1.0)
-        loop.close()
+    future = submit_coroutine_threadsafe(
+        fail(), running_loop, operation="test.detached"
+    )
+    assert future is not None
+    with pytest.raises(RuntimeError, match="detached failure"):
+        future.result(timeout=2.0)
+    # A barrier after completion also covers the Future's logging callback.
+    asyncio.run_coroutine_threadsafe(asyncio.sleep(0), running_loop).result(timeout=2.0)
+    assert "异步任务执行失败 operation=test.detached" in caplog.text
 
 
 def test_warmup_cleanup_only_receives_one_cancel():
@@ -130,9 +132,13 @@ def test_warmup_cleanup_only_receives_one_cancel():
             await cancel_warmup_before_request(worker, stage="first")
             await cancel_warmup_before_request(worker, stage="finally")
             assert worker.cancelling() == 1
+            drain = asyncio.create_task(async_submission.drain_background())
+            await asyncio.sleep(0)
+            assert not drain.done()
         finally:
             release.set()
             await asyncio.gather(worker, return_exceptions=True)
+        await asyncio.wait_for(drain, 1)
         assert closed.is_set()
 
     asyncio.run(run())

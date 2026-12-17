@@ -6,8 +6,8 @@ from typing import cast
 
 import pytest
 
-from src.polish.providers import PolishProviderConfig
 from src.polish.llm_polish import PolishRequestContext
+from src.polish.providers import PolishProviderConfig
 
 
 class _FakeProvider:
@@ -148,8 +148,8 @@ def test_concurrent_gets_create_one_provider_per_key(_reset_provider_pool) -> No
 
 
 def test_polish_warmup_closes_nonreused_provider(monkeypatch) -> None:
-    from src.audio import send_audio
     from src.infra.transport_warmup import TransportWarmupResult
+    from src.transcribe import live
 
     class TemporaryProvider:
         def __init__(self) -> None:
@@ -166,7 +166,7 @@ def test_polish_warmup_closes_nonreused_provider(monkeypatch) -> None:
     async def get_provider(_config):
         return provider
 
-    monkeypatch.setattr(send_audio, "get_polish_provider", get_provider)
+    monkeypatch.setattr(live, "get_polish_provider", get_provider)
     context = PolishRequestContext(
         cfg={},
         provider_name="openai_compatible",
@@ -196,7 +196,7 @@ def test_polish_warmup_closes_nonreused_provider(monkeypatch) -> None:
             return context
 
         context_task = asyncio.create_task(provide_context())
-        return await send_audio._warm_polish_transport(context_task)
+        return await live._warm_polish_transport(context_task)
 
     result = asyncio.run(exercise())
 

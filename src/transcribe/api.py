@@ -3,6 +3,8 @@ import inspect
 from typing import Any
 
 from src.provider.domain import (
+    InputMode,
+    ModelRef,
     ResolvedModel,
     RevisionSink,
     TranscriptionRequest,
@@ -46,12 +48,13 @@ def initialize_providers() -> None:
         provider_manager.load_providers()
 
 
-_PREPARED_RUNTIME_KEY: tuple[str, str, str] | None = None
+_PREPARED_RUNTIME_KEY: tuple[ModelRef, str, InputMode] | None = None
 _PREPARED_PROVIDER: TranscriptionProvider | None = None
 
 
-def _runtime_key(model: ResolvedModel) -> tuple[str, str, str]:
-    return (model.ref.provider_id, model.ref.model_id, model.input_mode.value)
+def _runtime_key(model: ResolvedModel) -> tuple[ModelRef, str, InputMode]:
+    # A catalog reload can keep the public model name but change its adapter.
+    return model.ref, model.adapter_type, model.input_mode
 
 
 def prepare_provider_runtime(

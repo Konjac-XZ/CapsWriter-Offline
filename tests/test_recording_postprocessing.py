@@ -9,12 +9,14 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from src.transcribe.events import RecordingMode
-from src.pipeline.dictation import DictationTask
-from src.audio import send_audio, silence
+from src.audio import silence
+from src.audio import upload as audio_upload
+from src.audio.events import RecordingOptions
 from src.audio.recording_decode import payload_duration_seconds
 from src.gui_api import service
 from src.infra.cosmic import Cosmic
+from src.pipeline.dictation import DictationTask
+from src.transcribe.events import RecordingMode
 
 client_config = importlib.import_module("src.infra.config")
 
@@ -160,9 +162,9 @@ def test_real_acceleration_preserves_pitch_and_uses_final_payload_duration(monke
     monkeypatch.setattr(
         silence, "speech_ranges", lambda *_: [(0, 16000), (64000, 96000)]
     )
-    monkeypatch.setattr(send_audio, "preprocess_audio", lambda data: (data, 48000))
+    monkeypatch.setattr(audio_upload, "preprocess_audio", lambda data: (data, 48000))
     logs = Mock()
-    monkeypatch.setattr(send_audio, "log_event", logs)
+    monkeypatch.setattr(audio_upload, "log_event", logs)
 
     async def encode(data, rate):
         buffer = io.BytesIO()
@@ -173,13 +175,13 @@ def test_real_acceleration_preserves_pitch_and_uses_final_payload_duration(monke
             output.writeframes((data * 32767).astype("<i2").tobytes())
         return buffer, "audio/wav", 0.0, rate, 1
 
-    monkeypatch.setattr(send_audio, "make_audio_payload", encode)
+    monkeypatch.setattr(audio_upload, "make_audio_payload", encode)
     payload, result = asyncio.run(
-        send_audio._prepare_file_upload(
+        audio_upload.prepare_file_upload(
             audio,
-            send_audio.EncodedAudio(b"original", "audio/wav", 0.0, 48000, 1),
+            audio_upload.EncodedAudio(b"original", "audio/wav", 0.0, 48000, 1),
             job=DictationTask("speed", RecordingMode.POLISH),
-            options=send_audio.RecordingOptions(True, auto_speed=1.5),
+            options=RecordingOptions(True, auto_speed=1.5),
         )
     )
     with wave.open(io.BytesIO(payload.data), "rb") as output:
@@ -219,7 +221,7 @@ def test_real_mp3_upload_duration_includes_encoded_padding(monkeypatch, speed):
     monkeypatch.setattr(
         silence, "speech_ranges", lambda *_: [(0, 16000), (64000, 96000)]
     )
-    monkeypatch.setattr(send_audio, "preprocess_audio", lambda data: (data, 48000))
+    monkeypatch.setattr(audio_upload, "preprocess_audio", lambda data: (data, 48000))
 
     async def encode(data, rate):
         result = subprocess.run(
@@ -251,13 +253,13 @@ def test_real_mp3_upload_duration_includes_encoded_padding(monkeypatch, speed):
         )
         return io.BytesIO(result.stdout), "audio/mpeg", 0.0, 16000, 1
 
-    monkeypatch.setattr(send_audio, "make_audio_payload", encode)
+    monkeypatch.setattr(audio_upload, "make_audio_payload", encode)
     payload, analysis = asyncio.run(
-        send_audio._prepare_file_upload(
+        audio_upload.prepare_file_upload(
             audio,
-            send_audio.EncodedAudio(b"original", "audio/mpeg", 0.0, 16000, 1),
+            audio_upload.EncodedAudio(b"original", "audio/mpeg", 0.0, 16000, 1),
             job=DictationTask("mp3-duration", RecordingMode.POLISH),
-            options=send_audio.RecordingOptions(True, auto_speed=speed),
+            options=RecordingOptions(True, auto_speed=speed),
         )
     )
     assert payload.mime == "audio/mpeg"
@@ -271,14 +273,15 @@ def test_recording_begin_snapshots_all_postprocessing_settings(monkeypatch):
     async def scenario():
         monkeypatch.setattr(client_config.config, "auto_speed", 1.35)
         monkeypatch.setattr(client_config.config, "long_pause_ms", 1700)
-        Cosmic.capture.begin("snapshot", 1.0, loop=asyncio.get_running_loop())
+        job = DictationTask("snapshot", RecordingMode.POLISH)
+        Cosmic.capture.begin(job, 1.0, loop=asyncio.get_running_loop())
         monkeypatch.setattr(client_config.config, "auto_speed", 1.5)
         monkeypatch.setattr(client_config.config, "long_pause_ms", 2200)
         Cosmic.capture.finish("snapshot", 2.0)
         await asyncio.sleep(0)
         from src.audio.events import RecordingStarted
 
-        begin = Cosmic.capture.events.get_nowait()
+        begin = job.audio_events.get_nowait()
         assert isinstance(begin, RecordingStarted)
         assert begin.options.auto_speed == 1.35
         assert begin.options.long_pause_ms == 1700

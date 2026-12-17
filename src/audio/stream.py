@@ -14,8 +14,8 @@ from src.audio.default_input import (
     get_default_input,
     list_input_devices,
 )
-from src.audio.level_publisher import notify_level_available, update_latest_level
 from src.audio.input_volume import maximize_input_volumes
+from src.audio.level_publisher import notify_level_available, update_latest_level
 from src.infra.async_submission import wait_for_completion
 from src.infra.config import config as Config
 from src.infra.cosmic import Cosmic

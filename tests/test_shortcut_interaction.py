@@ -93,3 +93,30 @@ def test_escape_latches_consumed_press_until_release_across_replacement(
     abandon.assert_called_once()
     assert not hooks.escape_abort_handler(down)
     assert abandon.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("mode", "name"), [(RecordingMode.POLISH, "f15"), (RecordingMode.TRANSLATE, "f16")]
+)
+def test_abandon_does_not_release_a_physically_held_key(
+    recording_keys, monkeypatch, mode, name
+):
+    down = hooks.keyboard.KeyboardEvent("down", 1, name)
+    up = hooks.keyboard.KeyboardEvent("up", 1, name)
+    job = Cosmic.dictation.claim(mode)
+    assert job is not None
+    monkeypatch.setattr(hooks.controller, "signal_abandon", lambda: job.task_id)
+    monkeypatch.setattr(hooks, "queue_recording_action", lambda callback: callback())
+
+    def stop(_owner):
+        hooks.finish_task()
+        Cosmic.dictation.abort_start(job)
+
+    monkeypatch.setattr(hooks.controller, "restore_abandoned", stop)
+    hooks.record_shortcut_handler(down, mode)
+    hooks.request_abandon_current_task()
+    hooks.record_shortcut_handler(down, mode)
+    assert recording_keys == [mode, "finish"]
+    hooks.record_shortcut_handler(up, mode)
+    hooks.record_shortcut_handler(down, mode)
+    assert recording_keys == [mode, "finish", mode]

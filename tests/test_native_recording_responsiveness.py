@@ -202,7 +202,7 @@ def test_native_feedback_waits_for_first_audio_even_after_stream_start(
         frames.append((kind, payload))
 
     async def consume(*, job):
-        while not isinstance(await service.Cosmic.capture.events.get(), AudioChunk):
+        while not isinstance(await job.audio_events.get(), AudioChunk):
             pass
         service.Cosmic.capture.finish(job.task_id, 2.0)
 
@@ -277,7 +277,7 @@ def test_immediate_start_failure_cannot_reshow_listening(
     )
 
     async def fail_immediately(*, job):
-        await shortcut_handler.Cosmic.capture.events.get()
+        await job.audio_events.get()
         terminal.set()
 
     # Allow an already-submitted consumer to complete before stream_start
@@ -361,7 +361,7 @@ def test_fast_finish_terminal_stays_after_transcribing(monkeypatch, isolated_rec
 
     async def short_recording(*, job):
         while True:
-            item = await shortcut_handler.Cosmic.capture.events.get()
+            item = await job.audio_events.get()
             if isinstance(item, RecordingFinished):
                 events.append(("hide", None))
                 terminal.set()
@@ -402,7 +402,7 @@ def test_pending_first_audio_cannot_reshow_overlay_after_rapid_stop(
 
     async def consume(*, job):
         while not isinstance(
-            await shortcut_handler.Cosmic.capture.events.get(),
+            await job.audio_events.get(),
             (RecordingFinished, RecordingCancelled),
         ):
             pass
@@ -432,8 +432,9 @@ def test_stream_start_failure_still_drains_cancel_boundary(
         raise OSError("input disconnected")
 
     async def consume_cancel(*, job):
+        assert job.cancelled
         for _ in range(2):
-            received.append(type(await shortcut_handler.Cosmic.capture.events.get()))
+            received.append(type(await job.audio_events.get()))
 
     monkeypatch.setattr(recording_controller, "stream_start", fail_stream)
     monkeypatch.setattr(recording_controller, "send_audio", consume_cancel)
@@ -488,9 +489,7 @@ def test_escape_during_media_scan_restores_audio_on_same_worker(
         return "music.exe"
 
     async def consume_cancel(*, job):
-        while not isinstance(
-            await shortcut_handler.Cosmic.capture.events.get(), RecordingCancelled
-        ):
+        while not isinstance(await job.audio_events.get(), RecordingCancelled):
             pass
 
     monkeypatch.setattr(recording_media, "audio_playering_app_name", scan)
@@ -550,7 +549,7 @@ def test_capture_claim_precedes_stream_start_and_survives_fast_finish(
         assert job is captured[0] and job.mode is RecordingMode.TRANSLATE
         assert service.Cosmic.capture.recording_id is None
         for kind in (RecordingStarted, RecordingFinished):
-            item = await service.Cosmic.capture.events.get()
+            item = await job.audio_events.get()
             assert isinstance(item, kind)
             assert item.recording_id == job.task_id
 
@@ -771,13 +770,13 @@ def test_escape_signals_cancellation_while_finish_audio_cleanup_is_blocked(
 
     async def scenario():
         deliver = asyncio.Event()
+        waiting_for_result = asyncio.Event()
 
         async def consumer(*, job):
             job.sender = asyncio.current_task()
-            while not isinstance(
-                await shortcut_handler.Cosmic.capture.events.get(), RecordingFinished
-            ):
+            while not isinstance(await job.audio_events.get(), RecordingFinished):
                 pass
+            waiting_for_result.set()
             await deliver.wait()
             if not job.cancelled:
                 delivered.append("should not reach foreground")
@@ -790,6 +789,7 @@ def test_escape_signals_cancellation_while_finish_audio_cleanup_is_blocked(
         )
         try:
             async with asyncio.timeout(2):
+                await waiting_for_result.wait()
                 while not entered.is_set():
                     await asyncio.sleep(0.001)
             key = shortcut_handler.keyboard.KeyboardEvent("down", 1, "esc")
@@ -855,7 +855,7 @@ def test_queued_abandon_cleanup_does_not_cancel_replacement(
 def test_sender_error_during_capture_restores_audio_without_escape(
     monkeypatch, isolated_recording, media
 ):
-    from src.audio import send_audio
+    from src.audio import collection
     from src.transcribe.events import TranscriptionFailureEvent
 
     effects = []
@@ -867,7 +867,7 @@ def test_sender_error_during_capture_restores_audio_without_escape(
     async def fail_open(*_args, **_kwargs):
         raise OSError("session unavailable")
 
-    monkeypatch.setattr(send_audio, "_open_recording_session", fail_open)
+    monkeypatch.setattr(collection, "open_recording_session", fail_open)
     monkeypatch.setattr(shortcut_handler.Config, "mute_other_audio", True)
     monkeypatch.setattr(
         shortcut_handler.Config,
@@ -910,6 +910,12 @@ def test_early_sender_cleanup_does_not_stop_new_capture(
 
     session = service.Cosmic.dictation
     deferred = []
+    events = []
+    monkeypatch.setattr(
+        recording_controller,
+        "emit_status_overlay",
+        lambda action, state=None: events.append((action, state)),
+    )
 
     async def fail_early(*, job):
         session.finish_sender(job)
@@ -925,11 +931,11 @@ def test_early_sender_cleanup_does_not_stop_new_capture(
         await asyncio.wrap_future(isolated_recording[0])
         assert len(deferred) == 1
         shortcut_handler.finish_task()
+        assert events[-1] == ("hide", None)
+        assert ("show", "transcribing") not in events
         replacement = session.claim(RecordingMode.TRANSLATE)
         assert replacement is not None
-        service.Cosmic.capture.begin(
-            replacement.task_id, 2.0, loop=asyncio.get_running_loop()
-        )
+        service.Cosmic.capture.begin(replacement, 2.0, loop=asyncio.get_running_loop())
         deferred[0]()
         assert service.Cosmic.capture.recording_id == replacement.task_id
         assert service.Cosmic.capture.started_at == 2.0
@@ -950,7 +956,7 @@ def test_sender_error_during_capture_still_allows_escape_cleanup(
 
     async def scenario():
         service.Cosmic.loop = asyncio.get_running_loop()
-        service.Cosmic.capture.begin(job.task_id, 1.0, loop=asyncio.get_running_loop())
+        service.Cosmic.capture.begin(job, 1.0, loop=asyncio.get_running_loop())
         shortcut_handler.controller.media = media
         session.finish_sender(job)
         session.finish_result(job)
@@ -964,11 +970,16 @@ def test_sender_error_during_capture_still_allows_escape_cleanup(
 
 
 def test_escape_before_consumer_submit_cancels_same_recording(
-    monkeypatch, isolated_recording
+    monkeypatch, isolated_recording, media
 ):
     entered = threading.Event()
     release = threading.Event()
     received = []
+    media_calls = []
+    monkeypatch.setattr(shortcut_handler.Config, "mute_other_audio", True)
+    monkeypatch.setattr(shortcut_handler.Config, "pause_other_audio", True)
+    monkeypatch.setattr(media, "mute", lambda: media_calls.append("mute"))
+    monkeypatch.setattr(media, "pause", lambda: media_calls.append("pause"))
     monkeypatch.setattr(
         recording_controller, "emit_status_overlay", lambda *_args: None
     )
@@ -980,7 +991,7 @@ def test_escape_before_consumer_submit_cancels_same_recording(
 
     async def consumer(*, job):
         while True:
-            event = await shortcut_handler.Cosmic.capture.events.get()
+            event = await job.audio_events.get()
             received.append(type(event))
             if isinstance(event, RecordingCancelled):
                 return
@@ -1010,6 +1021,7 @@ def test_escape_before_consumer_submit_cancels_same_recording(
     asyncio.run(scenario())
     assert received == [RecordingStarted, RecordingCancelled]
     assert not shortcut_handler.Cosmic.capture.active
+    assert not media_calls
 
 
 def test_stdin_abandon_is_read_during_slow_finish_cleanup(
@@ -1063,7 +1075,7 @@ def test_stdin_abandon_is_read_during_slow_finish_cleanup(
 
     async def scenario():
         shortcut_handler.Cosmic.loop = asyncio.get_running_loop()
-        service.Cosmic.capture.begin(job.task_id, 1.0, loop=asyncio.get_running_loop())
+        service.Cosmic.capture.begin(job, 1.0, loop=asyncio.get_running_loop())
         shortcut_handler.controller.media = media
         owner = asyncio.create_task(service.run_gui_command_loop())
         try:
@@ -1090,3 +1102,133 @@ def test_stdin_abandon_is_read_during_slow_finish_cleanup(
         await shortcut_handler.run_recording_action(lambda: None)
 
     asyncio.run(scenario())
+
+
+def test_shutdown_restores_media_on_original_worker_during_capture(
+    monkeypatch, isolated_recording, media
+):
+    from src.pipeline.shutdown import shutdown_dictation
+    from tests.support.dictation import DictationHarness
+
+    effects = []
+    monkeypatch.setattr(shortcut_handler.Config, "mute_other_audio", True)
+    monkeypatch.setattr(
+        shortcut_handler.Config,
+        "only_enable_microphones_when_pressed_record_shortcut",
+        True,
+    )
+
+    def record(effect):
+        return lambda: effects.append((effect, threading.get_ident()))
+
+    monkeypatch.setattr(media, "mute", record("mute"))
+    monkeypatch.setattr(media, "unmute", record("restore"))
+    monkeypatch.setattr(recording_controller, "stream_stop", record("stop"))
+
+    async def run():
+        async with DictationHarness(monkeypatch) as h:
+            service.Cosmic.loop = asyncio.get_running_loop()
+            await shortcut_handler.run_recording_action(shortcut_handler.launch_task)
+            job = h.session.current
+            assert job is not None and service.Cosmic.capture.active
+            await asyncio.wait_for(shutdown_dictation(h.consumer), 2)
+            assert not service.Cosmic.capture.active and not h.session.busy
+            assert job.result_done and job.cancelled
+            await shortcut_handler.run_recording_action(shortcut_handler.launch_task)
+            assert not service.Cosmic.capture.active
+            assert len(isolated_recording) == 1
+            assert [name for name, _ in effects] == ["mute", "restore", "stop"]
+            assert len({worker for _, worker in effects}) == 1
+            assert effects[0][1] != threading.get_ident()
+
+    asyncio.run(run())
+
+
+def test_shutdown_timeout_leaves_worker_running_and_observes_late_error(monkeypatch):
+    import gc
+
+    pending = [Future()]
+    entered = asyncio.Event()
+
+    def enqueue(_action):
+        entered.set()
+        return pending[0]
+
+    monkeypatch.setattr(
+        shortcut_handler,
+        "_record_shortcut_worker",
+        SimpleNamespace(is_alive=lambda: True),
+    )
+    monkeypatch.setattr(shortcut_handler, "queue_recording_action", enqueue)
+
+    async def run():
+        errors = []
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, context: errors.append(context))
+        closing = asyncio.create_task(shortcut_handler.stop_recording())
+        await asyncio.wait_for(entered.wait(), 1)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert not pending[0].cancelled()
+        pending.pop().set_exception(OSError("late device failure"))
+        del closing
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        gc.collect()
+        assert not errors
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("start", "stop", "mode", "expected"),
+    [
+        ("f15", "f16", RecordingMode.POLISH, "polished"),
+        ("f16", "f15", RecordingMode.TRANSLATE, "translated"),
+    ],
+)
+def test_native_toggle_through_capture_to_delivery_preserves_original_mode(
+    monkeypatch, isolated_recording, start, stop, mode, expected
+):
+    from src.pipeline.dictation import Phase
+    from tests.support.dictation import DictationHarness
+
+    monkeypatch.setenv("CAPSWRITER_GUI_PROTOCOL", "2")
+    monkeypatch.setenv("CAPSWRITER_NATIVE_HOTKEY", "f15,f16")
+    monkeypatch.setattr(shortcut_handler.Config, "speech_recognition_shortcut", "f15")
+    monkeypatch.setattr(shortcut_handler.Config, "translation_shortcut_enabled", True)
+
+    async def toggle(key):
+        response = await service._dispatch_command(
+            "toggle_recording", {"shortcut": key}
+        )
+        assert response == {"accepted": True, "queued": True}
+        await shortcut_handler.run_recording_action(lambda: None)
+
+    async def run():
+        async with DictationHarness(monkeypatch) as h, asyncio.timeout(3):
+            service.Cosmic.loop = asyncio.get_running_loop()
+            monkeypatch.setattr(shortcut_handler.Config, "threshold", 0.0)
+            await toggle(start)
+            job = h.session.current
+            assert job is not None and job.mode is mode
+            audio = np.tile(np.array([0.125, 0.375], dtype=np.float32), (800, 1))
+            await asyncio.to_thread(
+                record_callback, audio, len(audio), None, CallbackFlags()
+            )
+            audio.fill(0)  # PortAudio can reuse its buffer immediately.
+            await toggle(stop)
+            assert len(isolated_recording) == 1
+            await asyncio.wrap_future(isolated_recording[0])
+            await h.queue.join()
+            assert job.phase is Phase.DELIVERED and job.audio_events.empty()
+            assert h.delivery.commits == [(job.task_id, expected)]
+            assert h.stats == [expected] and h.archived == [job.task_id]
+            h.stream.send_audio.assert_awaited_once()
+            np.testing.assert_array_equal(
+                h.stream.send_audio.await_args.args[0],
+                np.full((800, 1), 0.25, dtype=np.float32),
+            )
+
+    asyncio.run(run())

@@ -5,13 +5,13 @@ from typing import cast
 
 import pytest
 
-from src.transcribe.events import RecordingMode
-from src.pipeline.dictation import DictationTask
 from src.audio import send_audio
-from src.polish import llm_polish
-from src.polish import context_providers
-from src.polish.textbox_context import TextBoxContext
+from src.audio import upload as audio_upload
+from src.infra.cosmic import Cosmic
+from src.pipeline.dictation import DictationTask
 from src.pipeline.transcription_state import TranscriptionTaskMachine
+from src.polish import context_providers, llm_polish
+from src.polish.textbox_context import TextBoxContext
 from src.provider.domain import (
     InputMode,
     ModelRef,
@@ -19,10 +19,11 @@ from src.provider.domain import (
     TranscriptionResult,
     TranscriptionTiming,
 )
-from src.transcribe.events import TranscriptionFinalEvent
+from src.transcribe import file_submission
 from src.transcribe.contracts import RecognitionContext, TextContextKind
-from src.transcribe.qwen_audio import qwen_audio_transcribe_http as qwen_audio
+from src.transcribe.events import RecordingMode, TranscriptionFinalEvent
 from src.transcribe.providers import context_capture_policy_for_model
+from src.transcribe.qwen_audio import qwen_audio_transcribe_http as qwen_audio
 
 
 def _enable_context(monkeypatch):
@@ -358,7 +359,7 @@ def test_asr_context_timeout_does_not_cancel_shared_capture(monkeypatch):
             return "context"
 
         task = asyncio.create_task(slow_capture())
-        context, timed_out = await send_audio._await_asr_context(
+        context, timed_out = await file_submission._await_asr_context(
             task,
             cast(
                 ResolvedModel,
@@ -392,7 +393,7 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
     received = {}
 
     monkeypatch.setattr(
-        send_audio,
+        file_submission,
         "_await_asr_context",
         lambda task, _model: _resolved_context(task, marker),
     )
@@ -407,20 +408,20 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
             transport={"http2": True},
         )
 
-    monkeypatch.setattr(send_audio, "transcribe_audio", fake_transcribe_audio)
+    monkeypatch.setattr(file_submission, "transcribe_audio", fake_transcribe_audio)
 
     async def run_case():
-        send_audio.Cosmic.queue_out = asyncio.Queue()
+        Cosmic.queue_out = asyncio.Queue()
         machine = TranscriptionTaskMachine(
             DictationTask("context-test", RecordingMode.POLISH),
-            send_audio.Cosmic.queue_out,
+            Cosmic.queue_out,
         )
         await machine.begin()
         context_task = asyncio.create_task(asyncio.sleep(0, result=marker))
         machine.job.context_prefetch = context_task
         submitted = await send_audio._submit_payload(
-            upload=send_audio.FileUpload(
-                audio=send_audio.EncodedAudio(b"wav", "audio/wav", 0.0, 16000, 1),
+            upload=audio_upload.FileUpload(
+                audio=audio_upload.EncodedAudio(b"wav", "audio/wav", 0.0, 16000, 1),
                 started_at=time.time() - 1,
                 stopped_at=time.time(),
                 finish_received_at=time.time(),
@@ -439,7 +440,7 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
             ),
             machine=machine,
         )
-        message = await send_audio.Cosmic.queue_out.get()
+        message = await Cosmic.queue_out.get()
         return submitted, message
 
     submitted, message = asyncio.run(run_case())
@@ -459,3 +460,23 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
 async def _resolved_context(task, expected):
     assert await task is expected
     return expected, False
+
+
+def test_prefetch_cancellation_does_not_look_like_abandoned_dictation(monkeypatch):
+    monkeypatch.setattr(
+        file_submission,
+        "context_capture_policy_for_model",
+        lambda model: SimpleNamespace(timeout_seconds=1),
+    )
+
+    async def run():
+        async def abort_capture():
+            raise asyncio.CancelledError
+
+        task = asyncio.create_task(abort_capture())
+        assert await file_submission._await_asr_context(
+            task, cast(ResolvedModel, object())
+        ) == (None, False)
+        assert task.cancelled()
+
+    asyncio.run(run())

@@ -152,7 +152,7 @@ class RecordingController:
         with self._feedback_lock:
             with timed_step("launch:queue_begin"):
                 Cosmic.capture.begin(
-                    job.task_id, started_at, loop=loop, on_input_ready=show_listening
+                    job, started_at, loop=loop, on_input_ready=show_listening
                 )
             emit_status_overlay("show", "starting", **feedback)
         return started_at
@@ -198,6 +198,7 @@ class RecordingController:
                 key_to_stream_started_ms=max(0.0, (time.time() - started_at) * 1000.0),
             )
         except Exception as exc:
+            job.request_cancel()
             self.cancel(job.task_id)
             _LOGGER.error(
                 "无法启动麦克风录音流 error_type=%s",
@@ -210,13 +211,13 @@ class RecordingController:
             with timed_step("launch:create_send_audio_task"):
                 submitted = self._submit_sender(job, loop)
 
-        if not submitted:
+        if not submitted or job.cancelled or job.result_done:
             return
         self.media = RecordingMedia()
         if Config.mute_other_audio:
             with timed_step("launch:mute_all_sessions"):
                 self.media.mute()
-        if Config.pause_other_audio:
+        if Config.pause_other_audio and not job.cancelled:
             self.media.pause()
         total_ms = (time.perf_counter() - action_start) * 1000.0
         debug_log(f"launch end total={total_ms:.1f}ms", force=total_ms >= SLOW_MS)
@@ -231,11 +232,14 @@ class RecordingController:
 
     def _stop(self, owner: str, *, cancelled: bool) -> None:
         action_start = time.perf_counter()
-        label = "cancel" if cancelled else "finish"
         stopped_at = time.time()
         with self._feedback_lock:
             if Cosmic.capture.recording_id != owner:
                 return
+            # A failed sender can release the job before the queued key-up runs.
+            job = Cosmic.dictation.current
+            if job is None or job.task_id != owner or job.result_done or job.cancelled:
+                cancelled = True
             if cancelled:
                 Cosmic.capture.cancel(owner, stopped_at)
             else:
@@ -245,6 +249,7 @@ class RecordingController:
                     with timed_step("finish:overlay_show_transcribing"):
                         emit_status_overlay("show", "transcribing")
                 Cosmic.capture.finish(owner, stopped_at)
+        label = "cancel" if cancelled else "finish"
         try:
             with timed_step(f"{label}:status_stop"):
                 self.status.stop()

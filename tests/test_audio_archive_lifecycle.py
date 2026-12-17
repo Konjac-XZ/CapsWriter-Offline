@@ -2,17 +2,22 @@ import asyncio
 import io
 import threading
 import time
+from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
 
-from src.transcribe.events import RecordingMode
-from src.pipeline.dictation import DictationTask
-from src.audio import send_audio
+from src.audio import collection, recording_archive, send_audio
+from src.audio import upload as audio_upload
+from src.audio.events import RecordingOptions
 from src.infra.cosmic import Cosmic
+from src.pipeline.dictation import DictationTask
+from src.pipeline.transcription_state import TranscriptionTaskMachine
 from src.provider.domain import InputMode, ModelRef, ResolvedModel
 from src.provider.provider_settings import get_resolved_model
+from src.transcribe import live
+from src.transcribe.events import RecordingMode
 
 
 def recording_model():
@@ -70,24 +75,24 @@ def test_cancelled_transcription_preserves_archive_and_bound_model(
         monkeypatch.setattr(send_audio, "get_tsf_speech_tip_bridge", lambda: Mock())
         monkeypatch.setattr(
             send_audio,
-            "_gather_audio_once",
+            "gather_audio_once",
             AsyncMock(
-                return_value=send_audio.CapturedRecording(
+                return_value=collection.CapturedRecording(
                     audio=np.zeros((48000, 1), dtype=np.float32),
                     duration=1.0,
                     started_at=now - 1,
                     stopped_at=now,
                     finish_received_at=now,
                     model=bound,
-                    options=send_audio.RecordingOptions(False),
+                    options=RecordingOptions(False),
                 )
             ),
         )
         monkeypatch.setattr(
-            send_audio, "preprocess_audio", lambda audio: (audio, 48000)
+            audio_upload, "preprocess_audio", lambda audio: (audio, 48000)
         )
-        monkeypatch.setattr(send_audio, "make_audio_payload", payload)
-        monkeypatch.setattr(send_audio, "write_recording_archive", store)
+        monkeypatch.setattr(audio_upload, "make_audio_payload", payload)
+        monkeypatch.setattr(recording_archive, "write_recording_archive", store)
         submit = AsyncMock(return_value=True)
         monkeypatch.setattr(send_audio, "_submit_payload", submit)
         job = Cosmic.dictation.claim(RecordingMode.POLISH)
@@ -123,14 +128,16 @@ def test_streaming_start_failure_keeps_file_fallback_even_if_cleanup_fails(
 ):
     from src.provider.provider_config import provider_manager
 
-    bound = recording_model()
-    monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
-    monkeypatch.setattr(
-        send_audio, "prefetch_request_context", AsyncMock(return_value=None)
+    bound = replace(
+        recording_model(),
+        input_mode=InputMode.LIVE_AUDIO,
+        input_modes=frozenset({InputMode.FILE_UPLOAD, InputMode.LIVE_AUDIO}),
     )
+    monkeypatch.setattr(provider_manager, "resolve_model", lambda: bound)
+    monkeypatch.setattr(live, "prefetch_request_context", AsyncMock(return_value=None))
     provider = Mock()
     provider.warm_transport = AsyncMock(return_value=None)
-    monkeypatch.setattr(send_audio, "prepare_provider_runtime", lambda _: provider)
+    monkeypatch.setattr(live, "prepare_provider_runtime", lambda _: provider)
     session = Mock()
     failure = (
         asyncio.CancelledError()
@@ -144,9 +151,9 @@ def test_streaming_start_failure_keeps_file_fallback_even_if_cleanup_fails(
         if failure_stage == "construction"
         else Mock(return_value=session)
     )
-    monkeypatch.setattr(send_audio, "_create_streaming_session", factory)
-    monkeypatch.setattr(send_audio, "log_exception", Mock())
-    machine = send_audio.TranscriptionTaskMachine(
+    provider.create_bound_streaming_session = factory
+    monkeypatch.setattr(live, "log_exception", Mock())
+    machine = TranscriptionTaskMachine(
         DictationTask("task", RecordingMode.POLISH), asyncio.Queue()
     )
 
@@ -154,13 +161,15 @@ def test_streaming_start_failure_keeps_file_fallback_even_if_cleanup_fails(
         try:
             if failure_stage == "cancellation":
                 with pytest.raises(asyncio.CancelledError):
-                    await send_audio._open_recording_session(1.0, machine)
+                    await live.open_recording_session(1.0, machine)
             else:
-                model, streaming = await send_audio._open_recording_session(
-                    1.0, machine
-                )
+                model, streaming = await live.open_recording_session(1.0, machine)
                 assert model is bound
                 assert streaming is None
+            factory.assert_called_once_with(
+                bound, machine.task_id, 1.0, revision_sink=machine.emit_live_revision
+            )
+            provider.warm_transport.assert_not_awaited()
             if failure_stage != "construction":
                 session.cancel.assert_awaited_once()
         finally:
@@ -177,3 +186,23 @@ def test_streaming_start_failure_keeps_file_fallback_even_if_cleanup_fails(
             )
 
     asyncio.run(scenario())
+
+
+def test_preparation_reuses_model_only_while_adapter_and_mode_match(monkeypatch):
+    from src.transcribe import api
+
+    make_provider = Mock(side_effect=lambda _kind: Mock())
+    monkeypatch.setattr(api, "make_provider", make_provider)
+    monkeypatch.setattr(api, "_PREPARED_PROVIDER", None)
+    monkeypatch.setattr(api, "_PREPARED_RUNTIME_KEY", None)
+    original = recording_model()
+    first = api.prepare_provider_runtime(original)
+    assert api.prepare_provider_runtime(original) is first
+    swapped = replace(original, adapter_type="qwen-audio")
+    second = api.prepare_provider_runtime(swapped)
+    assert second is not first
+    realtime = replace(
+        swapped, input_mode=InputMode.LIVE_AUDIO, input_modes=frozenset(InputMode)
+    )
+    third = api.prepare_provider_runtime(realtime)
+    assert third is not second and make_provider.call_count == 3

@@ -1,22 +1,21 @@
+import asyncio
+import io
+import os
 import tempfile
 import threading
 import unittest
-import io
-import os
 import wave
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
-import asyncio
 
 import numpy as np
 
-from src.audio import send_audio
+from src.audio import control_requests, recording_archive, retry_cache
+from src.audio import upload as audio_upload
 from src.pipeline.dictation import DictationTask
-from src.audio import retry_cache
-from src.audio import control_requests
-from src.transcribe.openai import openai_transcribe_audio
 from src.transcribe.events import RecordingMode
+from src.transcribe.openai import openai_transcribe_audio
 
 
 class RetryCacheTest(unittest.TestCase):
@@ -300,12 +299,12 @@ class RetryCacheTest(unittest.TestCase):
             return io.BytesIO(b"wav"), "audio/wav", 0.0, 48000, 1
 
         with (
-            mock.patch.object(send_audio, "make_audio_payload", fake_payload),
-            mock.patch.object(send_audio, "write_recording_archive") as write,
-            mock.patch.object(send_audio, "log_event") as log,
+            mock.patch.object(audio_upload, "make_audio_payload", fake_payload),
+            mock.patch.object(recording_archive, "write_recording_archive") as write,
+            mock.patch.object(recording_archive, "log_event") as log,
         ):
             result = asyncio.run(
-                send_audio._prepare_and_archive_recording(
+                recording_archive.prepare_and_archive_recording(
                     audio_concat=np.ones((1, 1), dtype=np.float32),
                     job=DictationTask("fallback", RecordingMode.POLISH),
                     time_start=1.0,
@@ -328,7 +327,7 @@ class RetryCacheTest(unittest.TestCase):
 
         async def run_case() -> None:
             task = asyncio.create_task(
-                send_audio._prepare_and_archive_recording(
+                recording_archive.prepare_and_archive_recording(
                     audio_concat=np.zeros((1, 1), dtype=np.float32),
                     job=DictationTask("worker", RecordingMode.POLISH),
                     time_start=0.0,
@@ -349,9 +348,9 @@ class RetryCacheTest(unittest.TestCase):
             return io.BytesIO(b"mp3"), "audio/mpeg", 0.0, 16000, 1
 
         with (
-            mock.patch.object(send_audio, "make_audio_payload", fake_payload),
+            mock.patch.object(audio_upload, "make_audio_payload", fake_payload),
             mock.patch.object(
-                send_audio, "write_recording_archive", side_effect=slow_archive
+                recording_archive, "write_recording_archive", side_effect=slow_archive
             ),
         ):
             asyncio.run(run_case())

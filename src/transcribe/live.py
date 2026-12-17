@@ -1,0 +1,155 @@
+"""Bind the recognition model once and supervise the live transport."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextlib import contextmanager
+
+from src.infra.async_submission import wait_for_completion
+from src.infra.runtime_logging import log_exception
+from src.infra.transport_warmup import TransportWarmupResult
+from src.pipeline.transcription_state import TranscriptionTaskMachine
+from src.polish.llm_polish import PolishRequestContext, prefetch_request_context
+from src.polish.providers import PolishProviderConfig, get_polish_provider
+from src.provider.domain import InputMode, ResolvedModel, TranscriptionResult
+from src.provider.provider_settings import use_resolved_model
+from src.transcribe.api import prepare_provider_runtime
+from src.transcribe.streaming import StreamingTranscriptionSession
+
+logger = logging.getLogger("capswriter.transcribe.live")
+
+
+async def _warm_polish_transport(
+    context_task: asyncio.Task[PolishRequestContext | None],
+) -> TransportWarmupResult:
+    context = await asyncio.shield(context_task)
+    if context is None or not context.api_key or not context.base_url:
+        return TransportWarmupResult.unsupported()
+    provider = await get_polish_provider(
+        PolishProviderConfig(
+            name=context.provider_name,
+            api_key=context.api_key,
+            base_url=context.base_url,
+            timeout_s=context.timeout_s,
+            options=context.provider_options,
+        )
+    )
+    try:
+        return await provider.warm_transport()
+    finally:
+        if not bool(context.provider_options.get("reuse_client", True)):
+            await provider.close()
+
+
+def realtime_debug_enabled() -> bool:
+    try:
+        from src.transcribe.qwen_audio_legacy.settings import (
+            should_show_realtime_logs,
+        )
+
+        return should_show_realtime_logs()
+    except Exception:
+        return False
+
+
+@contextmanager
+def timed_realtime_step(name: str):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        if realtime_debug_enabled():
+            logger.debug(
+                "[timing][realtime-send] %s %.1fms",
+                name,
+                (time.perf_counter() - start) * 1000.0,
+            )
+
+
+async def cancel_stream(session: StreamingTranscriptionSession) -> None:
+    """Best-effort release. A provider cleanup error cannot change task intent."""
+    try:
+        await wait_for_completion(asyncio.create_task(session.cancel()))
+    except asyncio.CancelledError:
+        owner = asyncio.current_task()
+        if owner is not None and owner.cancelling():
+            raise
+    except Exception:
+        logger.debug("关闭实时音频流失败", exc_info=True)
+
+
+async def open_recording_session(
+    time_start: float, machine: TranscriptionTaskMachine
+) -> tuple[ResolvedModel, StreamingTranscriptionSession | None]:
+    from src.provider.provider_config import provider_manager
+
+    task_id = machine.task_id
+    resolved_model = provider_manager.resolve_model()
+    context_task = asyncio.create_task(
+        prefetch_request_context(resolved_model), name=f"request_context:{task_id}"
+    )
+    machine.job.context_prefetch = context_task
+    machine.job.polish_warmup = asyncio.create_task(
+        _warm_polish_transport(context_task), name=f"polish_transport_warmup:{task_id}"
+    )
+    with use_resolved_model(resolved_model):
+        provider = prepare_provider_runtime(resolved_model)
+        if resolved_model.input_mode is InputMode.FILE_UPLOAD:
+            machine.job.asr_warmup = asyncio.create_task(
+                provider.warm_transport(resolved_model),
+                name=f"asr_transport_warmup:{task_id}",
+            )
+            return resolved_model, None
+
+        streaming_session = None
+        try:
+            if realtime_debug_enabled():
+                logger.debug(
+                    "启用实时转写链路 provider=%s task_id=%s", provider.name(), task_id
+                )
+            streaming_session = provider.create_bound_streaming_session(
+                resolved_model,
+                task_id,
+                time_start,
+                revision_sink=machine.emit_live_revision,
+            )
+            await streaming_session.start()
+        except BaseException as exc:
+            if streaming_session is not None:
+                await cancel_stream(streaming_session)
+            streaming_session = None
+            if not isinstance(exc, Exception):
+                raise
+            log_exception(
+                logger,
+                "WARNING",
+                "transcription.streaming_start_failed",
+                "实时转写启动失败，回退到录完上传",
+                exc,
+                task_id=task_id,
+            )
+    return resolved_model, streaming_session
+
+
+async def finish_stream(
+    session: StreamingTranscriptionSession, task_id: str
+) -> TranscriptionResult | None:
+    """Transfer ownership to finish or close the transport on every exceptional exit."""
+    try:
+        with timed_realtime_step("streaming_session.finish"):
+            return await session.finish()
+    except BaseException as exc:
+        await cancel_stream(session)
+        if not isinstance(exc, Exception):
+            raise
+        log_exception(
+            logger,
+            "WARNING",
+            "transcription.streaming_finish_failed",
+            "流式转录失败，正在尝试回退到文件转录",
+            exc,
+            task_id=task_id,
+        )
+        return None

@@ -7,7 +7,7 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -21,6 +21,9 @@ from src.audio.events import (
 )
 from src.infra.config import postprocessing_snapshot
 
+if TYPE_CHECKING:
+    from src.pipeline.dictation import DictationTask
+
 
 _LOGGER = logging.getLogger("capswriter.audio.recording")
 InputReady = Callable[[str, float], None]
@@ -28,11 +31,16 @@ InputReady = Callable[[str, float], None]
 
 @dataclass(slots=True)
 class _Capture:
-    recording_id: str
+    job: DictationTask
     started_at: float
     loop: asyncio.AbstractEventLoop
     on_input_ready: InputReady | None
     first_audio_seen: bool = False
+
+
+def snapshot_recording_options() -> RecordingOptions:
+    # Capture the five controls under the configuration writer's lock.
+    return RecordingOptions(**cast(dict[str, Any], postprocessing_snapshot()))
 
 
 class AudioCapture:
@@ -45,7 +53,6 @@ class AudioCapture:
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.events: asyncio.Queue[AudioEvent] = asyncio.Queue()
         self._current: _Capture | None = None
 
     @property
@@ -55,7 +62,7 @@ class AudioCapture:
     @property
     def recording_id(self) -> str | None:
         current = self._current
-        return current.recording_id if current else None
+        return current.job.task_id if current else None
 
     @property
     def started_at(self) -> float | None:
@@ -74,20 +81,23 @@ class AudioCapture:
 
     def begin(
         self,
-        task_id: str,
+        job: DictationTask,
         started_at: float,
         *,
         loop: asyncio.AbstractEventLoop,
         on_input_ready: InputReady | None = None,
     ) -> None:
-        options = RecordingOptions(**cast(dict[str, Any], postprocessing_snapshot()))
+        options = snapshot_recording_options()
         with self.lock:
             if self._current is not None:
                 raise RuntimeError("A recording is already active")
+            if job.retry:
+                raise ValueError("Cannot start microphone capture for a retry")
             loop.call_soon_threadsafe(
-                self.events.put_nowait, RecordingStarted(task_id, started_at, options)
+                job.audio_events.put_nowait,
+                RecordingStarted(job.task_id, started_at, options),
             )
-            self._current = _Capture(task_id, started_at, loop, on_input_ready)
+            self._current = _Capture(job, started_at, loop, on_input_ready)
 
     def push(
         self,
@@ -98,30 +108,37 @@ class AudioCapture:
     ) -> None:
         with self.lock:
             current = self._current
-            if current is None:
+            if current is None or current.job.cancelled or not len(data):
                 return
-            chunk = AudioChunk(current.recording_id, captured_at, data)
+            chunk = AudioChunk(current.job.task_id, captured_at, data)
             try:
-                current.loop.call_soon_threadsafe(self._enqueue, chunk, on_queued)
-                if not current.first_audio_seen and len(data):
+                current.loop.call_soon_threadsafe(
+                    self._enqueue, current.job.audio_events, chunk, on_queued
+                )
+                if not current.first_audio_seen:
                     current.first_audio_seen = True
                     current.loop.call_soon_threadsafe(
-                        self.publish_input_ready, current.recording_id, captured_at
+                        self.publish_input_ready, current.job.task_id, captured_at
                     )
             except RuntimeError:
                 # A device callback may race process shutdown.
                 if not current.loop.is_closed():
                     raise
 
-    def _enqueue(self, chunk: AudioChunk, on_queued: Callable[[], None] | None) -> None:
-        self.events.put_nowait(chunk)
+    @staticmethod
+    def _enqueue(
+        events: asyncio.Queue[AudioEvent],
+        chunk: AudioChunk,
+        on_queued: Callable[[], None] | None,
+    ) -> None:
+        events.put_nowait(chunk)
         if on_queued is not None:
             on_queued()
 
     def publish_input_ready(self, expected_id: str, captured_at: float) -> None:
         with self.lock:
             current = self._current
-            if current is None or current.recording_id != expected_id:
+            if current is None or current.job.task_id != expected_id:
                 return
             callback = current.on_input_ready
             current.on_input_ready = None
@@ -134,7 +151,7 @@ class AudioCapture:
 
     def discard_input_ready(self, expected_id: str) -> None:
         with self.lock:
-            if self._current is not None and self._current.recording_id == expected_id:
+            if self._current is not None and self._current.job.task_id == expected_id:
                 self._current.on_input_ready = None
 
     def finish(self, task_id: str, stopped_at: float) -> bool:
@@ -146,9 +163,14 @@ class AudioCapture:
     def _end(self, event: RecordingFinished | RecordingCancelled) -> bool:
         with self.lock:
             current = self._current
-            if current is None or current.recording_id != event.recording_id:
+            if current is None or current.job.task_id != event.recording_id:
                 return False
             self._current = None
-            if not current.loop.is_closed():
-                current.loop.call_soon_threadsafe(self.events.put_nowait, event)
+            try:
+                current.loop.call_soon_threadsafe(
+                    current.job.audio_events.put_nowait, event
+                )
+            except RuntimeError:
+                if not current.loop.is_closed():
+                    raise
             return True

@@ -17,6 +17,8 @@ from src.audio.default_input import (
 from src.audio.events import AudioChunk, RecordingFinished, RecordingStarted
 from src.audio.recording import AudioCapture
 from src.infra.cosmic import Cosmic
+from src.pipeline.dictation import DictationTask
+from src.transcribe.events import RecordingMode
 
 
 def begin_capture(started_at: float = 1.0, *, loop=None):
@@ -25,10 +27,11 @@ def begin_capture(started_at: float = 1.0, *, loop=None):
         loop.is_closed.return_value = False
         loop.call_soon_threadsafe.side_effect = lambda callback, *args: callback(*args)
     capture = Cosmic.capture
-    capture.begin("capture", started_at, loop=loop)
-    if not capture.events.empty():
-        assert isinstance(capture.events.get_nowait(), RecordingStarted)
-    return capture.events
+    job = DictationTask("capture", RecordingMode.POLISH)
+    capture.begin(job, started_at, loop=loop)
+    if not job.audio_events.empty():
+        assert isinstance(job.audio_events.get_nowait(), RecordingStarted)
+    return job.audio_events
 
 
 class FakeStream:
@@ -194,7 +197,7 @@ def test_capture_state_and_prepared_stream_reuse(
     prepared = cast(Any, input_device.stream)
     assert prepared.active is (not pressed_only)
     audio.record_callback(np.ones((1, 1), dtype=np.float32), 1, None, Mock())
-    assert Cosmic.capture.events.empty() and not Cosmic.capture.first_audio_seen
+    assert not Cosmic.capture.active and not Cosmic.capture.first_audio_seen
     begin_capture()
     assert audio.stream_start()
     assert prepared.start_calls == 1
@@ -451,13 +454,14 @@ def test_inflight_callback_waiting_for_capture_lock_cannot_cross_recordings(
         worker.start()
         assert entering.wait(2)
         assert capture.finish("capture", 2.0)
-        capture.begin("new", 3.0, loop=loop)
+        replacement = DictationTask("new", RecordingMode.POLISH)
+        capture.begin(replacement, 3.0, loop=loop)
 
     worker.join(2)
     assert not worker.is_alive()
     assert isinstance(queue.get_nowait(), RecordingFinished)
-    assert isinstance(queue.get_nowait(), RecordingStarted)
-    assert queue.empty()
+    assert isinstance(replacement.audio_events.get_nowait(), RecordingStarted)
+    assert queue.empty() and replacement.audio_events.empty()
     assert not capture.first_audio_seen
 
 

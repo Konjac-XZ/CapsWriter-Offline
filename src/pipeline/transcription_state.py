@@ -97,9 +97,19 @@ class TranscriptionTaskMachine:
             self._state = TranscriptionTaskState.FALLBACK_ACTIVE
             self._first_revision_at = None
 
-    async def emit_revision(self, revision: TranscriptionRevision) -> None:
+    async def emit_live_revision(self, revision: TranscriptionRevision) -> None:
+        """A retired live provider can still have callbacks queued on the loop."""
+        await self.emit_revision(revision, live=True)
+
+    async def emit_revision(
+        self, revision: TranscriptionRevision, *, live: bool = False
+    ) -> None:
         async with self._lock:
-            if self.terminal:
+            if (
+                self.terminal
+                or self.job.cancelled
+                or (live and self._state is TranscriptionTaskState.FALLBACK_ACTIVE)
+            ):
                 logger.debug(
                     "Rejected late transcript revision",
                     extra={

@@ -52,6 +52,7 @@ if _bootstrap_error is not None:
 from src.infra.cosmic import Cosmic
 
 from src.pipeline.recv_result import recv_result
+from src.pipeline.shutdown import shutdown_dictation
 from src.keyboard.shortcut_handler import (
     bond_shortcut,
     request_abandon_current_task,
@@ -391,7 +392,7 @@ async def main_mic():
         finally:
             tsf_bridge.stop()
 
-    supervisor.start_critical("recv_result", recv_result())
+    result_consumer = supervisor.start_critical("recv_result", recv_result())
     supervisor.start_restartable(
         "control_request_watcher", lambda: watch_control_requests(supervisor)
     )
@@ -441,6 +442,18 @@ async def main_mic():
             if not waiter.done():
                 waiter.cancel()
         await asyncio.gather(fatal_wait, graceful_wait, return_exceptions=True)
+        # PythonServiceClient allows three seconds for the entire GUI shutdown.
+        # Leave time for the device monitor and network clients to close.
+        dictation_timeout = 2.0 if gui_protocol_enabled() else 5.0
+        try:
+            async with asyncio.timeout(dictation_timeout):
+                await shutdown_dictation(result_consumer)
+        except TimeoutError:
+            _LOGGER.warning(
+                "等待语音任务结束超过 %.0f 秒，继续关闭服务", dictation_timeout
+            )
+        except Exception:
+            _LOGGER.exception("关闭语音任务失败，继续关闭服务")
         try:
             async with asyncio.timeout(10.0):
                 await supervisor.shutdown()

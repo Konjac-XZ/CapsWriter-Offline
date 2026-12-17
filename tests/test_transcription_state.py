@@ -112,3 +112,32 @@ def test_translation_mode_survives_transcription_event():
         assert event.recording_mode is RecordingMode.TRANSLATE
 
     asyncio.run(scenario())
+
+
+def test_late_live_revision_cannot_change_file_fallback_preview_or_timing():
+    async def run():
+        queue = asyncio.Queue()
+        machine = TranscriptionTaskMachine(
+            DictationTask("job", RecordingMode.POLISH), queue
+        )
+        await machine.begin()
+        await machine.emit_live_revision(
+            TranscriptionRevision("live", RevisionStability.REVISABLE, 1)
+        )
+        await machine.begin_fallback()
+        await machine.emit_live_revision(
+            TranscriptionRevision("late", RevisionStability.REVISABLE, 2)
+        )
+        await machine.emit_revision(
+            TranscriptionRevision("file", RevisionStability.APPEND_ONLY, 4)
+        )
+        await machine.emit_result(
+            TranscriptionResult.success("file final", TranscriptionTiming(0, 3, 5))
+        )
+        first, second, final = [queue.get_nowait() for _ in range(3)]
+        assert [first.revision.text, second.revision.text] == ["live", "file"]
+        # The UI has seen the live prefix, so a different prefix must replace it.
+        assert second.revision.stability is RevisionStability.REVISABLE
+        assert final.first_text_at == 4 and queue.empty()
+
+    asyncio.run(run())

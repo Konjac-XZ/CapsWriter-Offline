@@ -3,11 +3,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
-from collections.abc import Coroutine
-from typing import Any, TypeVar
-
+from collections.abc import Callable, Coroutine
+from typing import Any, ParamSpec, TypeVar
 
 _T = TypeVar("_T")
+_P = ParamSpec("_P")
 _LOGGER = logging.getLogger("capswriter.async_submission")
 _closing: set[asyncio.Task[Any]] = set()
 
@@ -31,6 +31,14 @@ async def wait_for_completion(task: asyncio.Task[_T]) -> _T:
     return result
 
 
+async def run_to_completion(
+    operation: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+) -> _T:
+    """Finish a blocking operation before its caller can dispose of its resources."""
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    return await wait_for_completion(worker)
+
+
 def consume_detached_task(task: asyncio.Task[Any]) -> None:
     _closing.discard(task)
     try:
@@ -52,6 +60,14 @@ def cancel_background(task: asyncio.Task[Any] | None) -> None:
     task.add_done_callback(consume_detached_task)
     if not task.cancelling():
         task.cancel()
+
+
+async def drain_background() -> None:
+    """Allow retired requests to close before their HTTP clients are disposed."""
+    loop = asyncio.get_running_loop()
+    pending = [task for task in _closing if task.get_loop() is loop and not task.done()]
+    if pending:
+        await asyncio.wait(pending)
 
 
 def submit_coroutine_threadsafe(

@@ -8,6 +8,8 @@ import pytest
 from src.infra.cosmic import Cosmic
 from src.keyboard import recording_controller, recording_media, shortcut_handler
 from src.keyboard.recording_media import RecordingMedia
+from src.pipeline.dictation import DictationTask
+from src.transcribe.events import RecordingMode
 
 
 @dataclass
@@ -86,6 +88,22 @@ def test_restore_only_recording_changes_once_even_after_config_change(
     assert muted.SimpleAudioVolume.mute_values == []
 
 
+def test_unreadable_process_name_does_not_disable_volume_control(monkeypatch) -> None:
+    session = FakeSession("unknown.exe")
+
+    def denied():
+        raise PermissionError("process name unavailable")
+
+    monkeypatch.setattr(session.Process, "name", denied)
+    monkeypatch.setattr(
+        recording_media.AudioUtilities, "GetAllSessions", lambda: [session]
+    )
+    media = RecordingMedia()
+    media.mute()
+    media.unmute()
+    assert session.SimpleAudioVolume.mute_values == [1, 0]
+
+
 def test_failed_audio_sessions_do_not_affect_other_sessions(monkeypatch) -> None:
     media = RecordingMedia()
     unreadable, unwritable, expired, healthy = [
@@ -146,7 +164,9 @@ def _stop_capture(monkeypatch, media, stop):
 
     async def run():
         Cosmic.loop = asyncio.get_running_loop()
-        Cosmic.capture.begin("current", 1.0, loop=Cosmic.loop)
+        Cosmic.capture.begin(
+            DictationTask("current", RecordingMode.POLISH), 1.0, loop=Cosmic.loop
+        )
         getattr(shortcut_handler, stop)()
         assert controller.media is None
 

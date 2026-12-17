@@ -43,9 +43,6 @@ class ShortcutInteraction:
         self._held.add(mode)
         return self.toggle(capturing=capturing)
 
-    def reset_recording_keys(self) -> None:
-        self._held.clear()
-
     def escape(self, event: str, *, busy: bool) -> EscapeAction:
         if event == "up" and self._escape_consumed:
             self._escape_consumed = False

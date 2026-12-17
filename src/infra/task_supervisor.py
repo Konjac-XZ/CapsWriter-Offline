@@ -98,6 +98,10 @@ class TaskSupervisor:
         def finish(completed: asyncio.Task[Any]) -> None:
             if not started:
                 coroutine.close()
+            if completed.cancelled() and not self._stopping:
+                self._record_critical_failure(
+                    name, RuntimeError(f"critical task {name!r} cancelled unexpectedly")
+                )
             self._discard(name, completed)
 
         task.add_done_callback(finish)

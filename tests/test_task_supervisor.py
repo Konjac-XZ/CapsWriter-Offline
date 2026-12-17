@@ -186,3 +186,33 @@ def test_restartable_captures_synchronous_factory_failure():
         await supervisor.shutdown()
 
     asyncio.run(exercise())
+
+
+def test_critical_unexpected_cancel_is_visible_even_before_first_turn():
+    async def run(before_start):
+        supervisor = TaskSupervisor()
+
+        async def cancel_self():
+            raise asyncio.CancelledError
+
+        consumer = supervisor.start_critical("consumer", cancel_self())
+        if before_start:
+            consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        assert supervisor.primary_failure is not None
+        assert supervisor.primary_failure.task == "consumer"
+        assert not supervisor.accepting
+        await supervisor.shutdown()
+
+    asyncio.run(run(True))
+    asyncio.run(run(False))
+
+
+def test_normal_shutdown_does_not_report_cancelled_consumer_as_fatal():
+    async def run():
+        supervisor = TaskSupervisor()
+        supervisor.start_critical("consumer", asyncio.Event().wait())
+        await supervisor.shutdown()
+        assert supervisor.primary_failure is None
+
+    asyncio.run(run())
