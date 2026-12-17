@@ -10,8 +10,35 @@ from src.polish.providers.base import PolishCompletionResult
 from src.polish.vision_context import (
     ActiveWindowCapture,
     _bitmap_to_png,
-    _request_vision_summary,
+    VisionContextService,
 )
+
+
+def test_vision_service_owns_summary_and_only_stops_its_current_task(monkeypatch):
+    from src.polish import vision_context
+
+    first = vision_context.VisionContextService()
+    second = vision_context.VisionContextService()
+    first.payload = {"summary": "first"}
+    monkeypatch.setattr(vision_context, "is_vision_context_enabled", lambda: True)
+    assert first.recent_summary() == "first"
+    assert second.recent_summary() is None
+
+    async def exercise():
+        monkeypatch.setattr(vision_context.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(first, "run", asyncio.Event().wait)
+        old_task = first.start()
+        assert old_task is not None and first.start() is old_task
+        await first.stop(old_task)
+        new_task = first.start()
+        assert new_task is not None
+        await first.stop(old_task)
+        assert first.task is new_task
+        assert second.task is None
+        await first.stop(new_task)
+        assert first.task is None
+
+    asyncio.run(exercise())
 
 
 def _png_payload(png: bytes) -> tuple[tuple[int, int], bytes]:
@@ -144,8 +171,9 @@ def test_vision_summary_uses_shared_litellm_provider(
         image_bytes=b"png-data",
     )
 
+    service = VisionContextService()
     result = asyncio.run(
-        _request_vision_summary(
+        service.request_summary(
             capture,
             "https://example.test/v1",
             "test-key",
@@ -197,8 +225,9 @@ def test_vision_summary_records_only_safe_error_type(
         image_bytes=b"png",
     )
 
+    service = VisionContextService()
     result = asyncio.run(
-        _request_vision_summary(
+        service.request_summary(
             capture,
             None,
             None,
@@ -208,4 +237,4 @@ def test_vision_summary_records_only_safe_error_type(
     )
 
     assert result is None
-    assert vision_context.Cosmic.vision_context_last_error == "RuntimeError"
+    assert service.last_error == "RuntimeError"

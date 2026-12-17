@@ -13,7 +13,6 @@ import pytest
 from src.audio import collection, recording_archive
 from src.audio import upload as audio_upload
 from src.audio.events import RecordingOptions
-from src.infra.cosmic import Cosmic
 from src.provider.domain import (
     FailureCode,
     TranscriptionOutcome,
@@ -382,7 +381,7 @@ def test_start_factory_failure_consumes_callback_pump(monkeypatch):
     asyncio.run(run_case())
 
 
-def test_pcm_is_coalesced_to_100ms_and_tail_is_flushed(monkeypatch):
+def test_pcm_is_coalesced_to_100ms_and_tail_is_flushed(channels, monkeypatch):
     _configure_streaming(monkeypatch)
 
     async def fake_capture(self):
@@ -395,7 +394,7 @@ def test_pcm_is_coalesced_to_100ms_and_tail_is_flushed(monkeypatch):
     )
 
     async def run_case():
-        Cosmic.queue_out = asyncio.Queue()
+        channels.queue_out = asyncio.Queue()
         session = streaming.QwenAudioStreamingSession(
             "task",
             1.0,
@@ -574,7 +573,7 @@ def test_debug_config_keeps_context_and_hotwords_but_omits_secrets_and_audio(
     assert "pcm" in payload_text
 
 
-def test_sdk_stop_runs_without_blocking_event_loop(monkeypatch):
+def test_sdk_stop_runs_without_blocking_event_loop(channels, monkeypatch):
     _configure_streaming(monkeypatch)
 
     async def fake_capture(self):
@@ -587,7 +586,7 @@ def test_sdk_stop_runs_without_blocking_event_loop(monkeypatch):
     )
 
     async def run_case():
-        Cosmic.queue_out = asyncio.Queue()
+        channels.queue_out = asyncio.Queue()
         session = streaming.QwenAudioStreamingSession(
             "task",
             1.0,
@@ -693,7 +692,9 @@ def test_sdk_stop_timeout_returns_empty_result_for_http_fallback(monkeypatch):
     assert result.failure.code is FailureCode.TIMED_OUT
 
 
-def test_empty_streaming_result_continues_to_http_upload(monkeypatch, tmp_path):
+def test_empty_streaming_result_continues_to_http_upload(
+    channels, monkeypatch, tmp_path
+):
     monkeypatch.setattr("src.audio.retry_cache.RECORDINGS_DIR", tmp_path)
     from unittest.mock import Mock
 
@@ -765,11 +766,11 @@ def test_empty_streaming_result_continues_to_http_upload(monkeypatch, tmp_path):
         "log_exception",
         lambda _logger, _level, _event, _message, exc, **_fields: errors.append(exc),
     )
-    Cosmic.queue_out = asyncio.Queue()
+    channels.queue_out = asyncio.Queue()
 
-    job = Cosmic.dictation.claim(RecordingMode.POLISH)
+    job = channels.dictation.claim(RecordingMode.POLISH)
     assert job
-    asyncio.run(send_audio_module.send_audio(job=job))
+    asyncio.run(send_audio_module.send_audio(channels=channels, job=job))
 
     assert errors == []
     assert len(uploaded) == 1

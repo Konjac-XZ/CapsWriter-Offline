@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, cast
 
 from src.infra.config import config as Config
-from src.infra.cosmic import Cosmic
+from src.pipeline.channels import DictationChannels
 from src.audio.stream import (
     get_active_input_device_name,
     get_input_device_snapshot,
@@ -111,9 +111,9 @@ def gui_protocol_enabled() -> bool:
     return os.getenv(GUI_PROTOCOL_ENV, "").strip() == str(GUI_PROTOCOL_VERSION)
 
 
-def get_last_request_result() -> str:
+def get_last_request_result(channels: DictationChannels) -> str:
     """Return the latest available final text without exposing it in snapshots."""
-    live_result = Cosmic.dictation.latest.text
+    live_result = channels.dictation.latest.text
     if live_result.strip():
         return live_result
     items = load_finalized_history()
@@ -155,11 +155,11 @@ def _model_snapshot() -> tuple[dict[str, object] | None, list[dict[str, object]]
     return active_snapshot, models
 
 
-def build_service_snapshot() -> dict[str, object]:
+def build_service_snapshot(channels: DictationChannels) -> dict[str, object]:
     active_model, models = _model_snapshot()
     bridge = get_tsf_speech_tip_bridge()
     audio_levels = get_latest_audio_levels()
-    job = Cosmic.dictation.current
+    job = channels.dictation.current
     daily_stats = get_today_input_usage()
     daily_input_count = daily_stats[0] if daily_stats is not None else 0
     daily_audio_duration = daily_stats[1] if daily_stats is not None else None
@@ -167,7 +167,7 @@ def build_service_snapshot() -> dict[str, object]:
         "protocol_version": GUI_PROTOCOL_VERSION,
         "service": {
             "process_id": os.getpid(),
-            "recording": Cosmic.capture.active,
+            "recording": channels.capture.active,
             "transcribing": job is not None,
             "active_task_id": job.task_id if job else None,
         },
@@ -189,20 +189,22 @@ def build_service_snapshot() -> dict[str, object]:
             "average_dbfs": audio_levels[0] if audio_levels is not None else None,
             "peak_dbfs": audio_levels[1] if audio_levels is not None else None,
         },
-        "latest_request_metrics": dict(Cosmic.dictation.latest.metrics),
+        "latest_request_metrics": dict(channels.dictation.latest.metrics),
         "session_constraint": read_session_constraint(),
         "reflection": get_reflection_status_snapshot(),
         "tsf": bridge.get_status_snapshot(),
     }
 
 
-async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
+async def _dispatch_command(
+    channels: DictationChannels, command: str, payload: dict[str, Any]
+) -> object:
     if command == "shutdown":
         return {"accepted": True}
     if command == "get_snapshot":
-        return await asyncio.to_thread(build_service_snapshot)
+        return await asyncio.to_thread(build_service_snapshot, channels)
     if command == "get_last_request_result":
-        return {"text": await asyncio.to_thread(get_last_request_result)}
+        return {"text": await asyncio.to_thread(get_last_request_result, channels)}
     if command == "get_log_level":
         return {"level": get_runtime_log_level()}
     if command == "set_log_level":
@@ -387,11 +389,12 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         )
         if name == "vision":
             from src.polish.vision_context import (
+                get_vision_context_task,
                 start_vision_context_service,
                 stop_vision_context_service,
             )
 
-            vision_task = getattr(Cosmic, "vision_context_task", None)
+            vision_task = get_vision_context_task()
             if enabled and (vision_task is None or vision_task.done()):
                 start_vision_context_service()
             elif not enabled:
@@ -427,7 +430,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
             raise ValueError(f"cannot set {ref.key} to {mode.value}")
         return {"model": ref.key, "mode": mode.value, "apply_mode": "next_recording"}
     if command == "reload_providers":
-        if Cosmic.capture.active or Cosmic.dictation.busy:
+        if channels.capture.active or channels.dictation.busy:
             raise RuntimeError("当前正在录音或识别，不能重载转录配置")
         await asyncio.to_thread(provider_manager.load_providers)
         active, models = await asyncio.to_thread(_model_snapshot)
@@ -435,7 +438,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
     if command == "retry_latest":
         from src.audio.retry_request import start_retry
 
-        start_retry("native_gui_retry_latest")
+        start_retry("native_gui_retry_latest", channels=channels)
         return {"accepted": True}
     if command in {"get_latest_audio", "get_latest_wav"}:
         from src.audio.retry_cache import get_latest_playback_path
@@ -459,7 +462,7 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
         if (is_translation and not Config.translation_shortcut_enabled) or (
             not native_record_shortcut_matches(shortcut)
         ):
-            return {"accepted": False, "recording": Cosmic.capture.active}
+            return {"accepted": False, "recording": channels.capture.active}
 
         feedback_id = payload.get("feedback_id")
         from src.transcribe.events import RecordingMode
@@ -488,7 +491,9 @@ async def _dispatch_command(command: str, payload: dict[str, Any]) -> object:
     raise ValueError(f"unknown GUI command: {command}")
 
 
-async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> None:
+async def run_gui_command_loop(
+    channels: DictationChannels, shutdown_event: asyncio.Event | None = None
+) -> None:
     if not gui_protocol_enabled():
         return
     gui_event(
@@ -555,7 +560,7 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
                 queued_commands=lines.qsize(),
             )
             dispatch_started = time.perf_counter()
-            result = await _dispatch_command(command, payload)
+            result = await _dispatch_command(channels, command, payload)
             dispatch_finished = time.perf_counter()
             dispatch_ms = (dispatch_finished - dispatch_started) * 1000
             start_log_ms = (dispatch_started - command_started) * 1000
@@ -620,7 +625,10 @@ async def run_gui_command_loop(shutdown_event: asyncio.Event | None = None) -> N
 
 
 async def publish_gui_snapshots(
-    interval_seconds: float = 1.0, *, logging_session: LoggingSession | None = None
+    channels: DictationChannels,
+    interval_seconds: float = 1.0,
+    *,
+    logging_session: LoggingSession | None = None,
 ) -> None:
     if not gui_protocol_enabled():
         return
@@ -635,7 +643,7 @@ async def publish_gui_snapshots(
                 gui_event("logging_health", channels=health)
                 previous_health = health
         try:
-            snapshot = await asyncio.to_thread(build_service_snapshot)
+            snapshot = await asyncio.to_thread(build_service_snapshot, channels)
             if snapshot != previous:
                 gui_event("service_snapshot", snapshot=snapshot)
                 previous = snapshot

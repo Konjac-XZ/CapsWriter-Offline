@@ -10,13 +10,12 @@ import numpy as np
 import pytest
 
 import src.audio.send_audio as send_audio_module
-from src.infra.cosmic import Cosmic
 from src.keyboard import recording_controller, recording_media, shortcut_handler
 from src.transcribe.events import RecordingMode, TranscriptionCancelledEvent
 
 
 @pytest.fixture(autouse=True)
-def keyboard_state(monkeypatch):
+def keyboard_state(channels, monkeypatch):
     monkeypatch.setattr(
         shortcut_handler, "keys", shortcut_handler.ShortcutInteraction()
     )
@@ -24,7 +23,8 @@ def keyboard_state(monkeypatch):
         shortcut_handler,
         "controller",
         recording_controller.RecordingController(
-            lambda callback: shortcut_handler.queue_recording_action(callback)
+            lambda callback: shortcut_handler.queue_recording_action(callback),
+            channels=channels,
         ),
     )
     monkeypatch.setattr(
@@ -32,7 +32,7 @@ def keyboard_state(monkeypatch):
     )
 
 
-def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
+def test_launch_reports_listening_as_user_visible_info(channels, monkeypatch) -> None:
     events: list[tuple[str, str, str]] = []
 
     def submit(coroutine, _loop, **_kwargs):
@@ -62,11 +62,11 @@ def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
     )
 
     async def run():
-        Cosmic.loop = asyncio.get_running_loop()
+        channels.loop = asyncio.get_running_loop()
         shortcut_handler.launch_task()
         assert not [event for event in events if event[0] == "INFO"]
-        assert Cosmic.capture.recording_id is not None
-        Cosmic.capture.push(np.zeros((40, 1), dtype=np.float32), 1.0)
+        assert channels.capture.recording_id is not None
+        channels.capture.push(np.zeros((40, 1), dtype=np.float32), 1.0)
         await asyncio.sleep(0)
 
     asyncio.run(run())
@@ -75,12 +75,14 @@ def test_launch_reports_listening_as_user_visible_info(monkeypatch) -> None:
     ]
 
 
-def test_starting_feedback_precedes_slow_playback_detection(monkeypatch) -> None:
+def test_starting_feedback_precedes_slow_playback_detection(
+    channels, monkeypatch
+) -> None:
     calls = []
     monkeypatch.setattr(shortcut_handler.Config, "play_start_music", False)
     monkeypatch.setattr(shortcut_handler.Config, "mute_other_audio", False)
     monkeypatch.setattr(shortcut_handler.Config, "pause_other_audio", True)
-    monkeypatch.setattr(Cosmic, "loop", Mock())
+    monkeypatch.setattr(channels, "loop", Mock())
     monkeypatch.setattr(recording_controller, "stream_start", lambda: True)
     monkeypatch.setattr(shortcut_handler.controller.status, "start", lambda: None)
     monkeypatch.setattr(
@@ -112,23 +114,25 @@ def test_starting_feedback_precedes_slow_playback_detection(monkeypatch) -> None
     )
 
 
-def test_launch_does_not_overlap_unfinished_audio_consumer(monkeypatch) -> None:
+def test_launch_does_not_overlap_unfinished_audio_consumer(
+    channels, monkeypatch
+) -> None:
     overlay = Mock()
     launch_sound = Mock()
 
-    job = Cosmic.dictation.claim(RecordingMode.POLISH)
+    job = channels.dictation.claim(RecordingMode.POLISH)
     assert job is not None
     monkeypatch.setattr(recording_controller, "emit_status_overlay", overlay)
     monkeypatch.setattr(shortcut_handler.Config, "play_start_music", True)
     monkeypatch.setattr("src.keyboard.play_music.play_feedback_sound", launch_sound)
 
     shortcut_handler.launch_task()
-    assert Cosmic.dictation.current is job
+    assert channels.dictation.current is job
     overlay.assert_called_once_with("show", "transcribing")
     launch_sound.assert_not_called()
 
 
-def test_abandon_current_task_plays_cancel_feedback(monkeypatch) -> None:
+def test_abandon_current_task_plays_cancel_feedback(channels, monkeypatch) -> None:
     cancel_sound = Mock()
     monkeypatch.setattr(
         "src.keyboard.play_music.play_feedback_sound",
@@ -140,7 +144,7 @@ def test_abandon_current_task_plays_cancel_feedback(monkeypatch) -> None:
         recording_controller, "emit_status_overlay", lambda *_args: None
     )
     monkeypatch.setattr(shortcut_handler.controller.status, "stop", lambda: None)
-    job = Cosmic.dictation.claim(RecordingMode.POLISH)
+    job = channels.dictation.claim(RecordingMode.POLISH)
     assert job is not None
     queued = []
     monkeypatch.setattr(shortcut_handler, "queue_recording_action", queued.append)
@@ -157,7 +161,9 @@ def test_abandon_current_task_plays_cancel_feedback(monkeypatch) -> None:
     )
 
 
-def test_escape_hook_suppresses_only_the_press_that_cancels(monkeypatch) -> None:
+def test_escape_hook_suppresses_only_the_press_that_cancels(
+    channels, monkeypatch
+) -> None:
     hooks = {}
 
     def hook_key(key, callback, *, suppress):
@@ -172,7 +178,7 @@ def test_escape_hook_suppresses_only_the_press_that_cancels(monkeypatch) -> None
     monkeypatch.setattr(shortcut_handler.Config, "toggle_textbox_context_shortcut", "")
     monkeypatch.setattr(shortcut_handler, "request_abandon_current_task", abandon)
     monkeypatch.setattr(shortcut_handler, "gui_event", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(Cosmic, "capture", capture)
+    monkeypatch.setattr(channels, "capture", capture)
 
     shortcut_handler.bond_shortcut()
     handler, suppress = hooks["esc"]
@@ -188,14 +194,16 @@ def test_escape_hook_suppresses_only_the_press_that_cancels(monkeypatch) -> None
 
 
 @pytest.mark.parametrize("stage", ["transcribing", "polishing"])
-def test_escape_cancels_after_recording_stops(monkeypatch, stage: str) -> None:
+def test_escape_cancels_after_recording_stops(
+    channels, monkeypatch, stage: str
+) -> None:
     queued = Mock()
     monkeypatch.setattr(shortcut_handler, "queue_recording_action", queued)
     monkeypatch.setattr(shortcut_handler, "gui_event", lambda *_args, **_kwargs: None)
-    job = Cosmic.dictation.claim(RecordingMode.POLISH)
+    job = channels.dictation.claim(RecordingMode.POLISH)
     assert job is not None
     if stage == "polishing":
-        Cosmic.dictation.finish_sender(job)
+        channels.dictation.finish_sender(job)
     key_down = shortcut_handler.keyboard.KeyboardEvent("down", 1, "esc")
     key_up = shortcut_handler.keyboard.KeyboardEvent("up", 1, "esc")
 
@@ -235,7 +243,7 @@ def test_escape_passes_through_when_idle(monkeypatch) -> None:
     abandon.assert_not_called()
 
 
-def test_aborted_transcription_emits_terminal_cancel(monkeypatch) -> None:
+def test_aborted_transcription_emits_terminal_cancel(channels, monkeypatch) -> None:
     async def scenario() -> None:
         entered = asyncio.Event()
 
@@ -244,15 +252,17 @@ def test_aborted_transcription_emits_terminal_cancel(monkeypatch) -> None:
             await asyncio.Event().wait()
 
         output = asyncio.Queue()
-        monkeypatch.setattr(Cosmic, "queue_out", output, raising=False)
+        monkeypatch.setattr(channels, "queue_out", output, raising=False)
         monkeypatch.setattr(send_audio_module, "gather_audio_once", wait_for_audio)
         monkeypatch.setattr(
             send_audio_module, "get_tsf_speech_tip_bridge", lambda: Mock()
         )
 
-        admitted = Cosmic.dictation.claim(RecordingMode.POLISH)
+        admitted = channels.dictation.claim(RecordingMode.POLISH)
         assert admitted is not None
-        task = asyncio.create_task(send_audio_module.send_audio(job=admitted))
+        task = asyncio.create_task(
+            send_audio_module.send_audio(channels=channels, job=admitted)
+        )
         await entered.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -260,7 +270,7 @@ def test_aborted_transcription_emits_terminal_cancel(monkeypatch) -> None:
 
         event = output.get_nowait()
         assert isinstance(event, TranscriptionCancelledEvent)
-        job = Cosmic.dictation.current
+        job = channels.dictation.current
         assert job is not None and job.task_id == event.task_id
         assert job.sender is None
 
@@ -338,7 +348,7 @@ def test_f16_recording_mode_and_textbox_shortcut_conflict(monkeypatch, enabled) 
     events.put.assert_called_once_with((RecordingMode.TRANSLATE, key_down))
 
 
-def test_other_hotkey_finishes_original_recording_mode(monkeypatch) -> None:
+def test_other_hotkey_finishes_original_recording_mode(channels, monkeypatch) -> None:
     started = []
     finished = []
     monkeypatch.setattr(
@@ -347,7 +357,7 @@ def test_other_hotkey_finishes_original_recording_mode(monkeypatch) -> None:
     monkeypatch.setattr(shortcut_handler, "finish_task", lambda: finished.append(True))
 
     capture = SimpleNamespace(active=False)
-    monkeypatch.setattr(Cosmic, "capture", capture)
+    monkeypatch.setattr(channels, "capture", capture)
     shortcut_handler.record_shortcut_handler(
         shortcut_handler.keyboard.KeyboardEvent("down", 103, "f16"),
         RecordingMode.TRANSLATE,

@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from src.infra.cosmic import Cosmic
 from src.keyboard import recording_controller, recording_media, shortcut_handler
 from src.keyboard.recording_media import RecordingMedia
 from src.pipeline.dictation import DictationTask
@@ -68,7 +67,7 @@ def test_recording_mute_preserves_feedback_audio_sessions(monkeypatch) -> None:
 
 @pytest.mark.parametrize("stop", ["finish_task", "cancel_task"])
 def test_restore_only_recording_changes_once_even_after_config_change(
-    monkeypatch, stop
+    channels, monkeypatch, stop
 ) -> None:
     media = RecordingMedia()
     muted = FakeSession("browser.exe")
@@ -80,7 +79,7 @@ def test_restore_only_recording_changes_once_even_after_config_change(
     media.mute()
     media.mute()
     monkeypatch.setattr(shortcut_handler.Config, "mute_other_audio", False)
-    _stop_capture(monkeypatch, media, stop)
+    _stop_capture(channels, monkeypatch, media, stop)
     assert audible.SimpleAudioVolume.mute_values == [1, 0]
     audible.SimpleAudioVolume.muted = True
     media.unmute()
@@ -136,7 +135,7 @@ def test_failed_audio_sessions_do_not_affect_other_sessions(monkeypatch) -> None
 
 @pytest.mark.parametrize("stop", ["finish_task", "cancel_task"])
 def test_paused_audio_resumes_even_if_user_disables_pause_mid_recording(
-    monkeypatch, stop
+    channels, monkeypatch, stop
 ):
     media = RecordingMedia()
     keys = []
@@ -148,13 +147,13 @@ def test_paused_audio_resumes_even_if_user_disables_pause_mid_recording(
     media.pause()
     assert media.paused
     monkeypatch.setattr(shortcut_handler.Config, "pause_other_audio", False)
-    _stop_capture(monkeypatch, media, stop)
+    _stop_capture(channels, monkeypatch, media, stop)
     media.resume()
     assert keys == ["play/pause", "play/pause"]
     assert not media.paused
 
 
-def _stop_capture(monkeypatch, media, stop):
+def _stop_capture(channels, monkeypatch, media, stop):
     controller = shortcut_handler.controller
     monkeypatch.setattr(controller, "media", media)
     monkeypatch.setattr(controller.status, "stop", lambda: None)
@@ -163,9 +162,9 @@ def _stop_capture(monkeypatch, media, stop):
     monkeypatch.setattr(shortcut_handler.Config, "play_stop_music", False)
 
     async def run():
-        Cosmic.loop = asyncio.get_running_loop()
-        Cosmic.capture.begin(
-            DictationTask("current", RecordingMode.POLISH), 1.0, loop=Cosmic.loop
+        channels.loop = asyncio.get_running_loop()
+        channels.capture.begin(
+            DictationTask("current", RecordingMode.POLISH), 1.0, loop=channels.loop
         )
         getattr(shortcut_handler, stop)()
         assert controller.media is None

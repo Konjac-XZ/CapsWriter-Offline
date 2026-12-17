@@ -65,15 +65,16 @@ def test_invalid_rule_does_not_change_saved_or_effective_rules(
     assert regex_replace.apply_regex_replacements("foo", stage="asr") == "bar"
 
 
-def test_gui_commands_load_save_and_reject_invalid_rules(rules_file):
+def test_gui_commands_load_save_and_reject_invalid_rules(channels, rules_file):
     from src.gui_api.service import _dispatch_command
 
     async def scenario():
-        assert await _dispatch_command("get_regex_rules", {}) == {
+        assert await _dispatch_command(channels, "get_regex_rules", {}) == {
             "asr": [],
             "polish": [],
         }
         snapshot = await _dispatch_command(
+            channels,
             "set_regex_rules",
             {
                 "stage": "polish",
@@ -82,10 +83,11 @@ def test_gui_commands_load_save_and_reject_invalid_rules(rules_file):
         )
         with pytest.raises(ValueError, match="第 1 条规则"):
             await _dispatch_command(
+                channels,
                 "set_regex_rules",
                 {"stage": "polish", "rules": [{"pattern": "["}]},
             )
-        assert await _dispatch_command("get_regex_rules", {}) == snapshot
+        assert await _dispatch_command(channels, "get_regex_rules", {}) == snapshot
         assert (
             regex_replace.apply_regex_replacements("润色结果", stage="polish") == "润色"
         )
@@ -94,9 +96,14 @@ def test_gui_commands_load_save_and_reject_invalid_rules(rules_file):
             "rules": [{"pattern": "(润色)结果", "replacement": r"\1"}],
             "expected_rules": [],
         }
-        assert await _dispatch_command("set_regex_rules", retry_payload) == snapshot
+        assert (
+            await _dispatch_command(channels, "set_regex_rules", retry_payload)
+            == snapshot
+        )
         with pytest.raises(regex_replace.RegexRulesConflictError):
-            await _dispatch_command("set_regex_rules", {**retry_payload, "rules": []})
+            await _dispatch_command(
+                channels, "set_regex_rules", {**retry_payload, "rules": []}
+            )
 
     asyncio.run(scenario())
 

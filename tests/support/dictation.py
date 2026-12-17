@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from src.audio import collection, send_audio
-from src.infra.cosmic import Cosmic
+from src.pipeline.channels import DictationChannels
 from src.pipeline import final_text, recv_result
 from src.pipeline.dictation import DictationTask, Phase
 from src.provider.domain import TranscriptionResult, TranscriptionTiming
@@ -101,8 +101,15 @@ class DeliveryTarget:
 class DictationHarness:
     """Keep one consumer alive across multiple sequential dictations."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, polish: bool = True):
-        self.session = Cosmic.dictation
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        channels: DictationChannels,
+        *,
+        polish: bool = True,
+    ):
+        self.channels = channels
+        self.session = channels.dictation
         self.delivery = DeliveryTarget()
         self.asr = Checkpoint()
         self.archive = Checkpoint()
@@ -112,7 +119,7 @@ class DictationHarness:
         self.stats: list[str] = []
         self.history: list[str] = []
         self.archived: list[str] = []
-        self.queue: asyncio.Queue[TranscriptionEvent] = Cosmic.queue_out
+        self.queue: asyncio.Queue[TranscriptionEvent] = channels.queue_out
         self.sender: asyncio.Task[None] | None = None
         self.jobs: list[DictationTask] = []
         for module in (send_audio, recv_result):
@@ -151,7 +158,9 @@ class DictationHarness:
 
     async def __aenter__(self) -> Self:
         self._baseline = asyncio.all_tasks()
-        self.consumer = asyncio.create_task(recv_result.recv_result())
+        self.consumer = asyncio.create_task(
+            recv_result.recv_result(self.session, self.queue)
+        )
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
@@ -165,7 +174,7 @@ class DictationHarness:
         if exc_type is None:
             assert not self.session.busy
             assert self.queue.empty()
-            assert not Cosmic.capture.active
+            assert not self.channels.capture.active
             assert all(job.audio_events.empty() for job in self.jobs)
             assert not (asyncio.all_tasks() - self._baseline)
 
@@ -175,7 +184,7 @@ class DictationHarness:
         job = self.session.claim(mode)
         assert job is not None
         self.delivery.released.clear()
-        capture = Cosmic.capture
+        capture = self.channels.capture
         now = time.time()
         self.jobs.append(job)
         capture.begin(job, now - 1, loop=asyncio.get_running_loop())
@@ -183,7 +192,9 @@ class DictationHarness:
         end = capture.cancel if cancel_recording else capture.finish
         closed = end(job.task_id, now)
         assert closed
-        self.sender = asyncio.create_task(send_audio.send_audio(job=job))
+        self.sender = asyncio.create_task(
+            send_audio.send_audio(job=job, channels=self.channels)
+        )
         return job
 
     async def finish(self):

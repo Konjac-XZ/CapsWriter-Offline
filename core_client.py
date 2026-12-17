@@ -49,13 +49,17 @@ if _bootstrap_error is not None:
         _bootstrap_error,
     )
 
-from src.infra.cosmic import Cosmic
+from src.infra.application_runtime import ApplicationRuntime
+from src.pipeline.channels import DictationChannels
 
 from src.pipeline.recv_result import recv_result
 from src.pipeline.shutdown import shutdown_dictation
 from src.keyboard.shortcut_handler import (
     bond_shortcut,
+    configure_recording,
+    shutdown_recording_worker,
     request_abandon_current_task,
+    unbind_shortcuts,
 )
 from src.audio.control_requests import (
     ABANDON_REQUEST_PATH,
@@ -74,10 +78,11 @@ from src.audio.retry_cache import (
 )
 from src.audio.retry_request import start_retry
 from src.audio.level_publisher import publish_overlay_levels
-from src.audio.stream import stream_close, watch_default_input
+from src.audio.stream import configure_input_device, stream_close, watch_default_input
 from src.polish.history import clear_finalized_history
 from src.personalization.reflection import run_reflection_worker
 from src.polish.vision_context import (
+    get_vision_context_task,
     start_vision_context_service,
     stop_vision_context_service,
 )
@@ -120,7 +125,6 @@ if gui_protocol_enabled():
         "后端诊断日志流已连接",
     )
 
-Cosmic.transcribe_subtitles = bool(sys.argv[1:])
 
 # 确保根目录位置正确，用相对路径加载模型
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -169,7 +173,9 @@ def _request_claimed(result: object, claimed_state: object) -> bool:
     return state is claimed_state
 
 
-async def watch_control_requests(supervisor: TaskSupervisor) -> None:
+async def watch_control_requests(
+    supervisor: TaskSupervisor, channels: DictationChannels
+) -> None:
     """Handle GUI control files without continuously polling them while idle."""
     last_request_ids = {
         "retry": _request_id(read_retry_request()),
@@ -195,7 +201,7 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                 exc,
             )
 
-        while True:
+        while supervisor.accepting:
             change_signal.clear()
             handled_request = False
             try:
@@ -213,6 +219,7 @@ async def watch_control_requests(supervisor: TaskSupervisor) -> None:
                             start_retry(
                                 f"retry_request:{retry_request_id}",
                                 supervisor=supervisor,
+                                channels=channels,
                             )
                         except RuntimeError as exc:
                             log_event(
@@ -314,8 +321,10 @@ async def main_mic():
                 current=current,
             )
 
-    Cosmic.loop = asyncio.get_event_loop()
-    Cosmic.queue_out = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    channels = DictationChannels(loop=loop)
+    configure_input_device(channels.capture)
+    configure_recording(channels)
     tsf_bridge = get_tsf_speech_tip_bridge()
     graceful_shutdown = asyncio.Event()
 
@@ -351,73 +360,112 @@ async def main_mic():
 
     supervisor = TaskSupervisor(health_callback=publish_health)
 
-    # Local-only provider preparation. Network transport warm-up starts with a
-    # recording so application startup remains offline.
-    try:
-        prepare_provider_runtime()
-    except Exception as exc:
-        log_exception(
-            _LOGGER,
-            "WARNING",
-            "provider.local_prepare_failed",
-            "转录服务本地预备失败，将在首次录音时重试",
-            exc,
+    def stop_accepting() -> None:
+        try:
+            channels.dictation.stop_accepting()
+        finally:
+            unbind_shortcuts()
+
+    async with ApplicationRuntime(
+        supervisor,
+        gui=gui_protocol_enabled(),
+        stop_accepting=stop_accepting,
+    ) as runtime:
+        runtime.add_cleanup("asr", close_provider_runtime)
+        runtime.add_cleanup("polish", lambda: close_polish_http_client("shutdown"))
+        runtime.add_cleanup("recording_worker", shutdown_recording_worker)
+        runtime.add_cleanup(
+            "vision", lambda: stop_vision_context_service(get_vision_context_task())
+        )
+        # Local-only provider preparation. Network transport warm-up starts with a
+        # recording so application startup remains offline.
+        try:
+            prepare_provider_runtime()
+        except Exception as exc:
+            log_exception(
+                _LOGGER,
+                "WARNING",
+                "provider.local_prepare_failed",
+                "转录服务本地预备失败，将在首次录音时重试",
+                exc,
+            )
+
+        # Keep the backend alive when no input is connected; the worker recovers it.
+        runtime.add_cleanup("audio", lambda: asyncio.to_thread(stream_close))
+        supervisor.start_restartable("default_input", watch_default_input)
+
+        previous_sigint = signal.signal(
+            signal.SIGINT, lambda *_args: graceful_shutdown.set()
         )
 
-    # Keep the backend alive when no input is connected; the worker recovers it.
-    supervisor.start_restartable("default_input", watch_default_input)
+        async def restore_signal() -> None:
+            signal.signal(signal.SIGINT, previous_sigint)
 
-    signal.signal(signal.SIGINT, lambda *_args: graceful_shutdown.set())
+        runtime.add_cleanup("sigint", restore_signal)
 
-    # 绑定按键
-    bond_shortcut()
+        async def run_vision() -> None:
+            task = start_vision_context_service()
+            if task is None:
+                await asyncio.Future()
+                return
+            try:
+                await task
+            finally:
+                await stop_vision_context_service(task)
 
-    async def run_vision() -> None:
-        task = start_vision_context_service()
-        if task is None:
-            await asyncio.Future()
-            return
-        try:
-            await task
-        finally:
-            await stop_vision_context_service(task)
+        async def run_tsf_service() -> None:
+            try:
+                if not tsf_bridge.start(loop):
+                    raise tsf_bridge.startup_error or RuntimeError(
+                        "TSF named-pipe broker failed to start"
+                    )
+                await tsf_bridge.wait_until_stopped()
+            finally:
+                tsf_bridge.stop()
 
-    async def run_tsf_service() -> None:
-        try:
-            if not tsf_bridge.start(Cosmic.loop):
-                raise tsf_bridge.startup_error or RuntimeError(
-                    "TSF named-pipe broker failed to start"
-                )
-            await tsf_bridge.wait_until_stopped()
-        finally:
-            tsf_bridge.stop()
-
-    result_consumer = supervisor.start_critical("recv_result", recv_result())
-    supervisor.start_restartable(
-        "control_request_watcher", lambda: watch_control_requests(supervisor)
-    )
-    supervisor.start_restartable("overlay_level_publisher", publish_overlay_levels)
-    supervisor.start_restartable("reflection_worker", run_reflection_worker)
-    supervisor.start_restartable("vision_context", run_vision)
-    if gui_protocol_enabled():
-        gui_event(
-            "logging_session",
-            run_id=_logging_session.run_id,
-            session_directory=str(_logging_session.session_directory.resolve()),
-            current_text_segment=str(_logging_session.current_text_path.resolve()),
-            current_jsonl_segment="",
+        result_consumer = supervisor.start_critical(
+            "recv_result", recv_result(channels.dictation, channels.queue_out)
         )
-        supervisor.start_critical(
-            "gui_command_loop", run_gui_command_loop(graceful_shutdown)
+        runtime.set_dictation_shutdown(
+            lambda: shutdown_dictation(result_consumer, channels)
+        )
+        bond_shortcut()
+        supervisor.start_restartable(
+            "control_request_watcher",
+            lambda: watch_control_requests(supervisor, channels),
         )
         supervisor.start_restartable(
-            "gui_snapshot_publisher",
-            lambda: publish_gui_snapshots(logging_session=_logging_session),
+            "overlay_level_publisher", lambda: publish_overlay_levels(channels.capture)
         )
-    if tsf_bridge.enabled:
-        supervisor.start_restartable("tsf_pipe", run_tsf_service)
-    log_event(_LOGGER, "INFO", "service.ready", "CapsWriter 已就绪")
+        supervisor.start_restartable("reflection_worker", run_reflection_worker)
+        supervisor.start_restartable("vision_context", run_vision)
+        if gui_protocol_enabled():
+            gui_event(
+                "logging_session",
+                run_id=_logging_session.run_id,
+                session_directory=str(_logging_session.session_directory.resolve()),
+                current_text_segment=str(_logging_session.current_text_path.resolve()),
+                current_jsonl_segment="",
+            )
+            supervisor.start_critical(
+                "gui_command_loop", run_gui_command_loop(channels, graceful_shutdown)
+            )
+            supervisor.start_restartable(
+                "gui_snapshot_publisher",
+                lambda: publish_gui_snapshots(
+                    channels, logging_session=_logging_session
+                ),
+            )
+        if tsf_bridge.enabled:
+            supervisor.start_restartable("tsf_pipe", run_tsf_service)
+        log_event(_LOGGER, "INFO", "service.ready", "CapsWriter 已就绪")
 
+        await _wait_for_shutdown(supervisor, graceful_shutdown)
+
+
+async def _wait_for_shutdown(
+    supervisor: TaskSupervisor, graceful_shutdown: asyncio.Event
+) -> None:
     fatal_wait = asyncio.create_task(supervisor.wait_for_fatal(), name="fatal_wait")
     graceful_wait = asyncio.create_task(graceful_shutdown.wait(), name="graceful_wait")
     try:
@@ -442,60 +490,36 @@ async def main_mic():
             if not waiter.done():
                 waiter.cancel()
         await asyncio.gather(fatal_wait, graceful_wait, return_exceptions=True)
-        # PythonServiceClient allows three seconds for the entire GUI shutdown.
-        # Leave time for the device monitor and network clients to close.
-        dictation_timeout = 2.0 if gui_protocol_enabled() else 5.0
-        try:
-            async with asyncio.timeout(dictation_timeout):
-                await shutdown_dictation(result_consumer)
-        except TimeoutError:
-            _LOGGER.warning(
-                "等待语音任务结束超过 %.0f 秒，继续关闭服务", dictation_timeout
-            )
-        except Exception:
-            _LOGGER.exception("关闭语音任务失败，继续关闭服务")
-        try:
-            async with asyncio.timeout(10.0):
-                await supervisor.shutdown()
-        except TimeoutError:
-            log_event(
-                _LOGGER,
-                "CRITICAL",
-                "runtime.shutdown_deadline_exceeded",
-                "核心服务关闭超过 10 秒期限",
-            )
-        tsf_bridge.stop()
-        stream_close()
-        await close_provider_runtime()
-        await close_polish_http_client("shutdown")
 
 
 def init_mic():
     startup_slot_acquired = False
-    if not Cosmic.transcribe_subtitles:
-        startup_slot_acquired = prepare_replacement_startup(
-            Path(ROOT_DIR),
-            "core_client",
-            lambda: terminate_python_script_processes(
-                Path(ROOT_DIR) / "core_client.py", exclude_pid=os.getpid()
-            ),
-        )
-        if not startup_slot_acquired:
-            log_event(
-                _LOGGER,
-                "ERROR",
-                "startup.existing_process_active",
-                "无法完成 CapsWriter 后台录音进程替换，本次启动已退出",
-            )
-            return
     try:
+        if not sys.argv[1:]:
+            startup_slot_acquired = prepare_replacement_startup(
+                Path(ROOT_DIR),
+                "core_client",
+                lambda: terminate_python_script_processes(
+                    Path(ROOT_DIR) / "core_client.py", exclude_pid=os.getpid()
+                ),
+            )
+            if not startup_slot_acquired:
+                log_event(
+                    _LOGGER,
+                    "ERROR",
+                    "startup.existing_process_active",
+                    "无法完成 CapsWriter 后台录音进程替换，本次启动已退出",
+                )
+                return
         asyncio.run(main_mic())
     except KeyboardInterrupt:
         log_event(_LOGGER, "INFO", "service.interrupted", "CapsWriter 已停止")
     finally:
-        if startup_slot_acquired:
-            release_startup_slot(Path(ROOT_DIR), "core_client")
-        _logging_session.close()
+        try:
+            if startup_slot_acquired:
+                release_startup_slot(Path(ROOT_DIR), "core_client")
+        finally:
+            _logging_session.close()
 
 
 if __name__ == "__main__":

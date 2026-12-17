@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import asyncio
 
-from src.infra.cosmic import Cosmic
+from src.pipeline.channels import DictationChannels
 from src.infra.task_supervisor import TaskSupervisor
 
 
 def start_retry(
-    name: str, *, supervisor: TaskSupervisor | None = None
+    name: str, *, channels: DictationChannels, supervisor: TaskSupervisor | None = None
 ) -> asyncio.Task[None]:
     from src.audio.retry_cache import get_latest_recording
     from src.audio.send_audio import retry_latest_audio
 
     busy = "当前正在录音或识别，不能重试最近录音"
-    session = Cosmic.dictation
-    if Cosmic.capture.active or session.busy:
+    session = channels.dictation
+    if channels.capture.active or session.busy:
         raise RuntimeError(busy)
     recording = get_latest_recording()
     if recording is None:
@@ -25,7 +25,7 @@ def start_retry(
     if job is None:
         raise RuntimeError(busy)
 
-    operation = retry_latest_audio(recording, job=job)
+    operation = retry_latest_audio(recording, job=job, channels=channels)
     try:
         task = (
             supervisor.start_one_shot(name, operation)

@@ -4,8 +4,8 @@ import threading
 
 import numpy as np
 
+from src.audio.recording import AudioCapture
 from src.infra.config import config as Config
-from src.infra.cosmic import Cosmic
 from src.infra.gui_output import gui_event
 
 
@@ -51,7 +51,7 @@ def _take_latest_level() -> tuple[str, float, float] | None:
         return latest
 
 
-async def publish_overlay_levels() -> None:
+async def publish_overlay_levels(capture: AudioCapture) -> None:
     global _level_available
     available = asyncio.Event()
     with _level_lock:
@@ -68,7 +68,7 @@ async def publish_overlay_levels() -> None:
                 continue
 
             recording_id, level, peak_db = latest
-            if recording_id != Cosmic.capture.recording_id:
+            if recording_id != capture.recording_id:
                 continue
             gui_event("status_overlay", action="level", level=level, peak_db=peak_db)
     finally:

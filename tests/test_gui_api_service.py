@@ -49,11 +49,11 @@ class _ProviderManager:
         return True
 
 
-def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
+def test_build_service_snapshot_is_versioned_and_content_free(channels, monkeypatch):
     monkeypatch.setattr(service, "provider_manager", _ProviderManager())
     monkeypatch.setattr(service, "get_today_input_usage", lambda: (1234, 120.0, 85.0))
     monkeypatch.setattr(service, "get_latest_audio_levels", lambda: (-30.2, -4.2))
-    service.Cosmic.dictation.latest = LastResult(
+    channels.dictation.latest = LastResult(
         metrics={
             "transcription_speed_ratio": 2.5,
             "transcription_ttft_ms": 410.0,
@@ -89,7 +89,7 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
         ),
     )
 
-    snapshot = service.build_service_snapshot()
+    snapshot = service.build_service_snapshot(channels)
 
     active_model = cast(dict[str, Any], snapshot["active_model"])
     models = cast(list[dict[str, Any]], snapshot["models"])
@@ -118,7 +118,7 @@ def test_build_service_snapshot_is_versioned_and_content_free(monkeypatch):
     assert "api_key" not in repr(snapshot).casefold()
 
 
-def test_set_session_constraint_returns_persisted_value(monkeypatch):
+def test_set_session_constraint_returns_persisted_value(channels, monkeypatch):
     stored = {"value": ""}
     monkeypatch.setattr(
         service,
@@ -128,44 +128,50 @@ def test_set_session_constraint_returns_persisted_value(monkeypatch):
     monkeypatch.setattr(service, "read_session_constraint", lambda: stored["value"])
 
     result = asyncio.run(
-        service._dispatch_command("set_session_constraint", {"text": "  只输出一句  "})
+        service._dispatch_command(
+            channels, "set_session_constraint", {"text": "  只输出一句  "}
+        )
     )
 
     assert result == {"session_constraint": "只输出一句"}
 
 
-def test_set_input_device_returns_immediate_snapshot(monkeypatch):
+def test_set_input_device_returns_immediate_snapshot(channels, monkeypatch):
     devices = [{"id": "mic", "name": "USB Mic", "selected": True}]
     monkeypatch.setattr(service, "set_input_device", lambda device_id: devices)
 
     result = asyncio.run(
-        service._dispatch_command("set_input_device", {"device_id": "mic"})
+        service._dispatch_command(channels, "set_input_device", {"device_id": "mic"})
     )
 
     assert result == {"input_devices": devices, "apply_mode": "immediate"}
 
 
-def test_get_last_request_result_is_loaded_on_demand(monkeypatch):
-    monkeypatch.setattr(service, "get_last_request_result", lambda: "最终恢复文本")
+def test_get_last_request_result_is_loaded_on_demand(channels, monkeypatch):
+    monkeypatch.setattr(
+        service, "get_last_request_result", lambda _channels: "最终恢复文本"
+    )
 
-    result = asyncio.run(service._dispatch_command("get_last_request_result", {}))
+    result = asyncio.run(
+        service._dispatch_command(channels, "get_last_request_result", {})
+    )
 
     assert result == {"text": "最终恢复文本"}
 
 
-def test_get_latest_audio_returns_archive_path(monkeypatch, tmp_path):
+def test_get_latest_audio_returns_archive_path(channels, monkeypatch, tmp_path):
     recording = tmp_path / "recording.mp3"
     recording.write_bytes(b"audio")
     monkeypatch.setattr(
         "src.audio.retry_cache.get_latest_audio_path", lambda: recording
     )
 
-    result = asyncio.run(service._dispatch_command("get_latest_audio", {}))
+    result = asyncio.run(service._dispatch_command(channels, "get_latest_audio", {}))
 
     assert result == {"path": str(recording)}
 
 
-def test_toggle_recording_ignores_unconfigured_native_shortcut(monkeypatch):
+def test_toggle_recording_ignores_unconfigured_native_shortcut(channels, monkeypatch):
     monkeypatch.setattr(
         "src.keyboard.shortcut_handler.native_record_shortcut_matches",
         lambda shortcut: shortcut == "f13",
@@ -176,35 +182,36 @@ def test_toggle_recording_ignores_unconfigured_native_shortcut(monkeypatch):
     )
 
     result = asyncio.run(
-        service._dispatch_command("toggle_recording", {"shortcut": "f15"})
+        service._dispatch_command(channels, "toggle_recording", {"shortcut": "f15"})
     )
 
     assert cast(dict[str, object], result)["accepted"] is False
 
 
 def test_last_request_result_prefers_live_text_and_falls_back_to_history(
+    channels,
     monkeypatch,
 ):
-    service.Cosmic.dictation.latest = LastResult("投递失败的结果")
+    channels.dictation.latest = LastResult("投递失败的结果")
     monkeypatch.setattr(
         service,
         "load_finalized_history",
         lambda: (_ for _ in ()).throw(AssertionError("history should not be read")),
     )
 
-    assert service.get_last_request_result() == "投递失败的结果"
+    assert service.get_last_request_result(channels) == "投递失败的结果"
 
-    service.Cosmic.dictation.latest = LastResult()
+    channels.dictation.latest = LastResult()
     monkeypatch.setattr(
         service,
         "load_finalized_history",
         lambda: [SimpleNamespace(original_text="重启前的最后结果")],
     )
 
-    assert service.get_last_request_result() == "重启前的最后结果"
+    assert service.get_last_request_result(channels) == "重启前的最后结果"
 
 
-def test_log_level_commands_return_confirmed_runtime_value(monkeypatch):
+def test_log_level_commands_return_confirmed_runtime_value(channels, monkeypatch):
     current = {"gui_level": "DEBUG", "file_level": "INFO"}
     monkeypatch.setattr(
         service, "get_runtime_gui_log_level", lambda: current["gui_level"]
@@ -241,32 +248,32 @@ def test_log_level_commands_return_confirmed_runtime_value(monkeypatch):
 
     current["level"] = current["file_level"]
 
-    assert asyncio.run(service._dispatch_command("get_log_level", {})) == {
+    assert asyncio.run(service._dispatch_command(channels, "get_log_level", {})) == {
         "level": "INFO"
     }
     assert asyncio.run(
-        service._dispatch_command("set_log_level", {"level": "trace"})
+        service._dispatch_command(channels, "set_log_level", {"level": "trace"})
     ) == {"level": "TRACE"}
-    assert asyncio.run(service._dispatch_command("get_log_level", {})) == {
+    assert asyncio.run(service._dispatch_command(channels, "get_log_level", {})) == {
         "level": "TRACE"
     }
-    assert asyncio.run(service._dispatch_command("get_log_levels", {})) == {
+    assert asyncio.run(service._dispatch_command(channels, "get_log_levels", {})) == {
         "gui_level": "TRACE",
         "file_level": "TRACE",
     }
     assert asyncio.run(
-        service._dispatch_command("set_gui_log_level", {"level": "debug"})
+        service._dispatch_command(channels, "set_gui_log_level", {"level": "debug"})
     ) == {"level": "DEBUG"}
     assert asyncio.run(
-        service._dispatch_command("set_file_log_level", {"level": "warning"})
+        service._dispatch_command(channels, "set_file_log_level", {"level": "warning"})
     ) == {"level": "WARNING"}
-    assert asyncio.run(service._dispatch_command("get_log_levels", {})) == {
+    assert asyncio.run(service._dispatch_command(channels, "get_log_levels", {})) == {
         "gui_level": "DEBUG",
         "file_level": "WARNING",
     }
 
 
-def test_get_learned_rules_is_loaded_on_demand(monkeypatch):
+def test_get_learned_rules_is_loaded_on_demand(channels, monkeypatch):
     expected = {
         "total": 1,
         "items": [{"preferred_value": "TypeScript", "status": "active"}],
@@ -279,6 +286,7 @@ def test_get_learned_rules_is_loaded_on_demand(monkeypatch):
 
     result = asyncio.run(
         service._dispatch_command(
+            channels,
             "get_learned_rules",
             {
                 "limit": 30,
@@ -301,7 +309,7 @@ def test_get_learned_rules_is_loaded_on_demand(monkeypatch):
     }
 
 
-def test_start_personalization_learning_is_dispatched(monkeypatch):
+def test_start_personalization_learning_is_dispatched(channels, monkeypatch):
     monkeypatch.setattr(
         service,
         "request_manual_reflection",
@@ -309,13 +317,13 @@ def test_start_personalization_learning_is_dispatched(monkeypatch):
     )
 
     result = asyncio.run(
-        service._dispatch_command("start_personalization_learning", {})
+        service._dispatch_command(channels, "start_personalization_learning", {})
     )
 
     assert result == {"accepted": True, "queued": False}
 
 
-def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
+def test_learned_preference_edit_commands_are_dispatched(channels, monkeypatch):
     calls = []
     monkeypatch.setattr(
         service,
@@ -345,6 +353,7 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
 
     created = asyncio.run(
         service._dispatch_command(
+            channels,
             "create_learned_rule",
             {
                 "preferred_value": "CapsWriter",
@@ -356,6 +365,7 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
     )
     updated = asyncio.run(
         service._dispatch_command(
+            channels,
             "update_learned_rule",
             {
                 "rule_id": 7,
@@ -367,15 +377,18 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
         )
     )
     deleted = asyncio.run(
-        service._dispatch_command("delete_learned_rule", {"rule_id": 7})
+        service._dispatch_command(channels, "delete_learned_rule", {"rule_id": 7})
     )
     reviewed = asyncio.run(
         service._dispatch_command(
+            channels,
             "set_learned_rule_reviewed",
             {"rule_id": 7, "reviewed": True},
         )
     )
-    cleared = asyncio.run(service._dispatch_command("clear_personalization", {}))
+    cleared = asyncio.run(
+        service._dispatch_command(channels, "clear_personalization", {})
+    )
 
     assert created == {"created": 9}
     assert calls[0][0] == "create"
@@ -392,22 +405,23 @@ def test_learned_preference_edit_commands_are_dispatched(monkeypatch):
     with pytest.raises(ValueError, match="boolean"):
         asyncio.run(
             service._dispatch_command(
+                channels,
                 "set_learned_rule_reviewed",
                 {"rule_id": 7, "reviewed": "true"},
             )
         )
 
 
-def test_discard_pending_corrections_command(monkeypatch):
+def test_discard_pending_corrections_command(channels, monkeypatch):
     monkeypatch.setattr(
         service, "discard_pending_corrections", lambda: {"discarded": 7}
     )
     assert asyncio.run(
-        service._dispatch_command("discard_pending_corrections", {})
+        service._dispatch_command(channels, "discard_pending_corrections", {})
     ) == {"discarded": 7}
 
 
-def test_rule_conflict_commands_are_dispatched(monkeypatch):
+def test_rule_conflict_commands_are_dispatched(channels, monkeypatch):
     calls: list[tuple[int, str]] = []
     saved: list[tuple[object, ...]] = []
     monkeypatch.setattr(
@@ -425,10 +439,10 @@ def test_rule_conflict_commands_are_dispatched(monkeypatch):
         "save_rule_conflict_edits",
         lambda *args: saved.append(args),
     )
-    result = asyncio.run(service._dispatch_command("get_rule_conflicts", {}))
+    result = asyncio.run(service._dispatch_command(channels, "get_rule_conflicts", {}))
     resolved = asyncio.run(
         service._dispatch_command(
-            "resolve_rule_conflict", {"rule_id": 4, "action": "use_new"}
+            channels, "resolve_rule_conflict", {"rule_id": 4, "action": "use_new"}
         )
     )
     assert result == {"items": [{"new_rule": {"id": 4}, "old_rules": [{"id": 2}]}]}
@@ -443,6 +457,7 @@ def test_rule_conflict_commands_are_dispatched(monkeypatch):
     }
     result = asyncio.run(
         service._dispatch_command(
+            channels,
             "save_rule_conflict_edits",
             {"rule_id": 4, "new_rule": edit, "old_rules": [{**edit, "id": 2}]},
         )
@@ -458,6 +473,7 @@ def test_rule_conflict_commands_are_dispatched(monkeypatch):
     with pytest.raises(ValueError, match="invalid conflict rule fields"):
         asyncio.run(
             service._dispatch_command(
+                channels,
                 "save_rule_conflict_edits",
                 {
                     "rule_id": 4,
@@ -468,7 +484,7 @@ def test_rule_conflict_commands_are_dispatched(monkeypatch):
         )
 
 
-def test_rule_enabled_command_returns_conflict_status(monkeypatch):
+def test_rule_enabled_command_returns_conflict_status(channels, monkeypatch):
     calls: list[tuple[int, bool]] = []
     monkeypatch.setattr(
         service,
@@ -477,7 +493,7 @@ def test_rule_enabled_command_returns_conflict_status(monkeypatch):
     )
     result = asyncio.run(
         service._dispatch_command(
-            "set_learned_rule_enabled", {"rule_id": 7, "enabled": True}
+            channels, "set_learned_rule_enabled", {"rule_id": 7, "enabled": True}
         )
     )
     assert result == {"updated": 7, "status": "pending_conflict"}
@@ -485,12 +501,12 @@ def test_rule_enabled_command_returns_conflict_status(monkeypatch):
     with pytest.raises(ValueError, match="invalid rule enabled request"):
         asyncio.run(
             service._dispatch_command(
-                "set_learned_rule_enabled", {"rule_id": 7, "enabled": "true"}
+                channels, "set_learned_rule_enabled", {"rule_id": 7, "enabled": "true"}
             )
         )
 
 
-def test_tsf_dll_inspection_is_loaded_on_demand(monkeypatch):
+def test_tsf_dll_inspection_is_loaded_on_demand(channels, monkeypatch):
     expected = {
         "latest": {"version": "20260809-build", "dlls": {}},
         "hosts": [{"process_name": "explorer.exe", "status": "latest"}],
@@ -509,14 +525,16 @@ def test_tsf_dll_inspection_is_loaded_on_demand(monkeypatch):
     monkeypatch.setattr(service, "inspect_tsf_dll_versions", inspect)
 
     result = asyncio.run(
-        service._dispatch_command("inspect_tsf_dll_versions", {"exclude_pid": 42})
+        service._dispatch_command(
+            channels, "inspect_tsf_dll_versions", {"exclude_pid": 42}
+        )
     )
 
     assert result == expected
     assert calls == [42]
 
 
-def test_tsf_outdated_host_restart_excludes_requesting_winui(monkeypatch):
+def test_tsf_outdated_host_restart_excludes_requesting_winui(channels, monkeypatch):
     expected = {
         "terminated": ["Typora.exe"],
         "relaunched": ["Typora.exe"],
@@ -532,14 +550,16 @@ def test_tsf_outdated_host_restart_excludes_requesting_winui(monkeypatch):
     monkeypatch.setattr(service, "restart_outdated_tsf_hosts", restart)
 
     result = asyncio.run(
-        service._dispatch_command("restart_outdated_tsf_hosts", {"exclude_pid": 42})
+        service._dispatch_command(
+            channels, "restart_outdated_tsf_hosts", {"exclude_pid": 42}
+        )
     )
 
     assert result == expected
     assert calls == [42]
 
 
-def test_command_loop_emits_correlated_result(monkeypatch):
+def test_command_loop_emits_correlated_result(channels, monkeypatch):
     events = []
     monkeypatch.setattr(service.Config, "translation_shortcut_enabled", False)
     monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")
@@ -554,11 +574,11 @@ def test_command_loop_emits_correlated_result(monkeypatch):
         service, "gui_event", lambda event, **payload: events.append((event, payload))
     )
     monkeypatch.setattr(
-        service, "build_service_snapshot", lambda: {"protocol_version": 2}
+        service, "build_service_snapshot", lambda _channels: {"protocol_version": 2}
     )
 
     with pytest.raises(RuntimeError, match="owner channel closed"):
-        asyncio.run(service.run_gui_command_loop())
+        asyncio.run(service.run_gui_command_loop(channels))
 
     assert events[0] == (
         "protocol_hello",
@@ -573,7 +593,7 @@ def test_command_loop_emits_correlated_result(monkeypatch):
     assert events[1][1]["ok"] is True
 
 
-def test_command_loop_rejects_unknown_protocol_version(monkeypatch):
+def test_command_loop_rejects_unknown_protocol_version(channels, monkeypatch):
     events = []
     monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")
     monkeypatch.setattr(
@@ -588,7 +608,7 @@ def test_command_loop_rejects_unknown_protocol_version(monkeypatch):
     )
 
     with pytest.raises(RuntimeError, match="owner channel closed"):
-        asyncio.run(service.run_gui_command_loop())
+        asyncio.run(service.run_gui_command_loop(channels))
 
     assert events[1][0] == "command_result"
     assert events[1][1]["request_id"] == "old"
@@ -596,7 +616,7 @@ def test_command_loop_rejects_unknown_protocol_version(monkeypatch):
     assert events[1][1]["error"]["type"] == "ValueError"
 
 
-def test_command_loop_tolerates_bom_on_first_v2_command(monkeypatch):
+def test_command_loop_tolerates_bom_on_first_v2_command(channels, monkeypatch):
     events = []
     monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")
     monkeypatch.setattr(
@@ -612,7 +632,7 @@ def test_command_loop_tolerates_bom_on_first_v2_command(monkeypatch):
     )
 
     with pytest.raises(RuntimeError, match="owner channel closed"):
-        asyncio.run(service.run_gui_command_loop())
+        asyncio.run(service.run_gui_command_loop(channels))
 
     assert events[1][0] == "command_result"
     assert events[1][1]["request_id"] == "bom"
@@ -627,13 +647,13 @@ def test_command_loop_tolerates_bom_on_first_v2_command(monkeypatch):
     }
 
 
-def test_reload_providers_rejects_active_recording(monkeypatch):
+def test_reload_providers_rejects_active_recording(channels, monkeypatch):
     from types import SimpleNamespace
 
-    monkeypatch.setattr(service.Cosmic, "capture", SimpleNamespace(active=True))
+    monkeypatch.setattr(channels, "capture", SimpleNamespace(active=True))
 
     try:
-        asyncio.run(service._dispatch_command("reload_providers", {}))
+        asyncio.run(service._dispatch_command(channels, "reload_providers", {}))
     except RuntimeError as exception:
         assert "正在录音或识别" in str(exception)
     else:

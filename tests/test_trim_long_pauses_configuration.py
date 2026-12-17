@@ -73,18 +73,20 @@ def test_failed_atomic_replace_leaves_disk_and_runtime_unchanged(monkeypatch, tm
 
 
 @pytest.mark.parametrize("value", ["false", 0, 1, None])
-def test_command_rejects_non_boolean(value):
+def test_command_rejects_non_boolean(channels, value):
     with pytest.raises(ValueError, match="boolean"):
         asyncio.run(
-            service._dispatch_command("set_trim_long_pauses", {"enabled": value})
+            service._dispatch_command(
+                channels, "set_trim_long_pauses", {"enabled": value}
+            )
         )
 
 
-def test_command_returns_persisted_value(monkeypatch, tmp_path):
+def test_command_returns_persisted_value(channels, monkeypatch, tmp_path):
     path = tmp_path / "config.toml"
     path.write_text("[client]\n", encoding="utf-8")
     monkeypatch.setattr(client_config, "config_toml_path", path)
     monkeypatch.setattr(client_config.config, "trim_long_pauses", True)
     assert asyncio.run(
-        service._dispatch_command("set_trim_long_pauses", {"enabled": False})
+        service._dispatch_command(channels, "set_trim_long_pauses", {"enabled": False})
     ) == {"enabled": False, "apply_mode": "next_recording"}

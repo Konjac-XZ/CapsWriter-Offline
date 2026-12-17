@@ -13,7 +13,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from src.infra.cosmic import Cosmic
 from src.infra.runtime_logging import log_event, log_exception
 from src.polish.providers import PolishProviderConfig, get_polish_provider
 from src.polish.providers.base import PolishCompletionRequest, PolishProvider
@@ -42,17 +41,6 @@ _CLASSIFICATIONS = {
 _REASONING_EFFORTS = frozenset(
     {"none", "minimal", "low", "medium", "high", "xhigh", "default"}
 )
-_RUNTIME_LOCK = threading.Lock()
-_REFLECTION_WAKE_EVENT: asyncio.Event | None = None
-_MANUAL_REFLECTION_REQUESTED = False
-_RUNTIME_STATE: dict[str, object] = {
-    "phase": "starting",
-    "active_event_count": 0,
-    "last_started_at": None,
-    "last_completed_at": None,
-    "last_outcome": None,
-    "last_error_type": None,
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,34 +59,6 @@ class ReflectionSettings:
     configuration_error: str | None = None
     retry_base_seconds: float = 60.0
     retry_max_seconds: float = 3600.0
-
-
-def _update_runtime_state(**changes: object) -> None:
-    with _RUNTIME_LOCK:
-        _RUNTIME_STATE.update(changes)
-
-
-def get_reflection_status_snapshot() -> dict[str, object]:
-    """Return a stable, content-free view of the background reflection loop."""
-    settings = get_reflection_settings()
-    with _RUNTIME_LOCK:
-        runtime = dict(_RUNTIME_STATE)
-    runtime.update(
-        {
-            "enabled": settings.enabled,
-            "poll_seconds": settings.poll_seconds,
-            "settle_seconds": settings.settle_seconds,
-            "max_concurrency": settings.max_concurrency,
-            "timeout_seconds": settings.timeout_seconds,
-        }
-    )
-    try:
-        runtime["storage"] = get_reflection_store_snapshot(
-            settle_seconds=settings.settle_seconds
-        )
-    except Exception as exc:  # noqa: BLE001 - diagnostics must not affect the worker
-        runtime["storage_error"] = type(exc).__name__
-    return runtime
 
 
 def get_reflection_settings() -> ReflectionSettings:
@@ -195,224 +155,278 @@ def _bounded_int(value: object, default: int, minimum: int, maximum: int) -> int
     return max(minimum, min(maximum, parsed))
 
 
+class ReflectionService:
+    def __init__(self) -> None:
+        self.active_task: asyncio.Task[None] | None = None
+        self._lock = threading.Lock()
+        self._wake_event: asyncio.Event | None = None
+        self._manual_requested = False
+        self._state: dict[str, object] = {
+            "phase": "starting",
+            "active_event_count": 0,
+            "last_started_at": None,
+            "last_completed_at": None,
+            "last_outcome": None,
+            "last_error_type": None,
+        }
+
+    def update_state(self, **changes: object) -> None:
+        with self._lock:
+            self._state.update(changes)
+
+    def snapshot(self) -> dict[str, object]:
+        """Return a stable, content-free view of the background reflection loop."""
+        settings = get_reflection_settings()
+        with self._lock:
+            runtime = dict(self._state)
+        runtime.update(
+            {
+                "enabled": settings.enabled,
+                "poll_seconds": settings.poll_seconds,
+                "settle_seconds": settings.settle_seconds,
+                "max_concurrency": settings.max_concurrency,
+                "timeout_seconds": settings.timeout_seconds,
+            }
+        )
+        try:
+            runtime["storage"] = get_reflection_store_snapshot(
+                settle_seconds=settings.settle_seconds
+            )
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not affect the worker
+            runtime["storage_error"] = type(exc).__name__
+        return runtime
+
+    def request_manual(self) -> dict[str, object]:
+        """Wake the worker and process settled or fresh corrections."""
+        settings = get_reflection_settings()
+        if not settings.enabled:
+            return {"accepted": False, "reason": "disabled"}
+        if settings.configuration_error is not None:
+            return {"accepted": False, "reason": "invalid_config"}
+        wake_event = self._wake_event
+        if wake_event is None:
+            return {"accepted": False, "reason": "worker_unavailable"}
+        self._manual_requested = True
+        wake_event.set()
+        active_task = self.active_task
+        queued = isinstance(active_task, asyncio.Task) and not active_task.done()
+        return {"accepted": True, "queued": queued}
+
+    async def run(self) -> None:
+        """Periodically process settled corrections in the background."""
+        wake_event = asyncio.Event()
+        self._wake_event = wake_event
+        try:
+            while True:
+                wake_event.clear()
+                settings = get_reflection_settings()
+                try:
+                    if not settings.enabled:
+                        self.update_state(phase="disabled", active_event_count=0)
+                    elif settings.configuration_error is not None:
+                        self.update_state(
+                            phase="configuration_error",
+                            active_event_count=0,
+                            last_error_type=settings.configuration_error,
+                        )
+                    else:
+                        manual_requested = self._manual_requested
+                        if manual_requested:
+                            self._manual_requested = False
+                        self.update_state(phase="checking", active_event_count=0)
+                        events = await asyncio.to_thread(
+                            lease_due_corrections,
+                            settle_seconds=(
+                                0.0 if manual_requested else settings.settle_seconds
+                            ),
+                            batch_size=settings.max_concurrency,
+                            lease_seconds=settings.lease_seconds,
+                            ignore_retry_delay=manual_requested,
+                        )
+                        if events:
+                            self.update_state(
+                                phase="processing",
+                                active_event_count=len(events),
+                                last_started_at=time.time(),
+                                last_error_type=None,
+                            )
+                            request_task = asyncio.create_task(
+                                self.process_batch(events, settings),
+                                name="personalization_reflection_request",
+                            )
+                            self.active_task = request_task
+                            try:
+                                await request_task
+                            except asyncio.CancelledError:
+                                current_task = asyncio.current_task()
+                                if (
+                                    current_task is not None
+                                    and current_task.cancelling()
+                                ):
+                                    raise
+                            finally:
+                                if self.active_task is request_task:
+                                    self.active_task = None
+                        else:
+                            self.update_state(phase="idle", active_event_count=0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - background learning is best effort
+                    self.update_state(
+                        phase="error_waiting_retry",
+                        active_event_count=0,
+                        last_completed_at=time.time(),
+                        last_outcome="failure",
+                        last_error_type=type(exc).__name__,
+                    )
+                    _LOGGER.exception(
+                        "个性化反思后台任务执行失败：%s",
+                        type(exc).__name__,
+                    )
+                wait_seconds = 1.0 if self._manual_requested else settings.poll_seconds
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=wait_seconds)
+                except TimeoutError:
+                    pass
+        finally:
+            if self._wake_event is wake_event:
+                self._wake_event = None
+            self._manual_requested = False
+
+    async def process_batch(
+        self,
+        events: Sequence[CorrectionEvent],
+        settings: ReflectionSettings,
+    ) -> None:
+        if not events:
+            return
+        if len(events) > settings.max_concurrency:
+            raise ValueError("reflection batch exceeds max_concurrency")
+        events = await _discard_tip_prefix_truncations(events)
+        if not events:
+            self.update_state(
+                phase="idle",
+                active_event_count=0,
+                last_completed_at=time.time(),
+                last_outcome="success",
+                last_error_type=None,
+            )
+            return
+        context = _prepare_background_context()
+        if context is None or not context.model or "/" not in context.model:
+            self.update_state(phase="waiting_for_provider", active_event_count=0)
+            await asyncio.to_thread(release_correction_leases, events)
+            return
+
+        provider: PolishProvider | None = None
+        request_tasks: list[asyncio.Task[str | None]] = []
+        try:
+            provider = await get_polish_provider(
+                PolishProviderConfig(
+                    name=context.provider_name,
+                    api_key=context.api_key,
+                    base_url=context.base_url,
+                    timeout_s=settings.timeout_seconds,
+                    options=context.provider_options,
+                )
+            )
+            write_lock = asyncio.Lock()
+            request_tasks = [
+                asyncio.create_task(
+                    _process_reflection_event(
+                        event,
+                        settings,
+                        context,
+                        provider,
+                        write_lock,
+                    ),
+                    name=f"personalization_reflection_event:{event.id}",
+                )
+                for event in events
+            ]
+            error_types = await asyncio.gather(*request_tasks)
+        except asyncio.CancelledError:
+            for task in request_tasks:
+                task.cancel()
+            if request_tasks:
+                await asyncio.gather(*request_tasks, return_exceptions=True)
+            await asyncio.to_thread(release_correction_leases, events)
+            self.update_state(phase="idle", active_event_count=0)
+            raise
+        except Exception as exc:  # noqa: BLE001 - setup failure leaves events retryable
+            error_type = type(exc).__name__
+            error_detail = _safe_reflection_error_detail(exc)
+            await asyncio.to_thread(
+                mark_correction_failure,
+                events,
+                error_type,
+                error_detail=error_detail,
+                base_delay_seconds=settings.retry_base_seconds,
+                max_delay_seconds=settings.retry_max_seconds,
+            )
+            await asyncio.to_thread(
+                record_reflection_run,
+                started_at=time.time(),
+                completed_at=time.time(),
+                provider=context.provider_name,
+                model=context.model,
+                event_count=len(events),
+                outcome="failure",
+                error_type=error_type,
+            )
+            log_exception(
+                _LOGGER,
+                "WARNING",
+                "personalization.reflection.batch_failed",
+                "个性化反思批次准备失败",
+                exc,
+                event_count=len(events),
+                error_type=error_type,
+                error_detail=error_detail,
+            )
+            self.update_state(
+                phase="error_waiting_retry",
+                active_event_count=0,
+                last_completed_at=time.time(),
+                last_outcome="failure",
+                last_error_type=error_type,
+            )
+            return
+        finally:
+            if provider is not None and not bool(
+                context.provider_options.get("reuse_client", True)
+            ):
+                await provider.close()
+
+        failures = [error_type for error_type in error_types if error_type is not None]
+        self.update_state(
+            phase="idle" if not failures else "error_waiting_retry",
+            active_event_count=0,
+            last_completed_at=time.time(),
+            last_outcome=(
+                "success"
+                if not failures
+                else "failure"
+                if len(failures) == len(events)
+                else "partial_failure"
+            ),
+            last_error_type=failures[-1] if failures else None,
+        )
+
+
+_default_service = ReflectionService()
+
+
+def get_reflection_status_snapshot() -> dict[str, object]:
+    return _default_service.snapshot()
+
+
 def request_manual_reflection() -> dict[str, object]:
-    """Wake the worker and process settled or fresh corrections."""
-    global _MANUAL_REFLECTION_REQUESTED
-    settings = get_reflection_settings()
-    if not settings.enabled:
-        return {"accepted": False, "reason": "disabled"}
-    if settings.configuration_error is not None:
-        return {"accepted": False, "reason": "invalid_config"}
-    wake_event = _REFLECTION_WAKE_EVENT
-    if wake_event is None:
-        return {"accepted": False, "reason": "worker_unavailable"}
-    _MANUAL_REFLECTION_REQUESTED = True
-    wake_event.set()
-    active_task = getattr(Cosmic, "active_reflection_task", None)
-    queued = isinstance(active_task, asyncio.Task) and not active_task.done()
-    return {"accepted": True, "queued": queued}
+    return _default_service.request_manual()
 
 
 async def run_reflection_worker() -> None:
-    """Periodically process settled corrections in the background."""
-    global _MANUAL_REFLECTION_REQUESTED, _REFLECTION_WAKE_EVENT
-    wake_event = asyncio.Event()
-    _REFLECTION_WAKE_EVENT = wake_event
-    try:
-        while True:
-            wake_event.clear()
-            settings = get_reflection_settings()
-            try:
-                if not settings.enabled:
-                    _update_runtime_state(phase="disabled", active_event_count=0)
-                elif settings.configuration_error is not None:
-                    _update_runtime_state(
-                        phase="configuration_error",
-                        active_event_count=0,
-                        last_error_type=settings.configuration_error,
-                    )
-                else:
-                    manual_requested = _MANUAL_REFLECTION_REQUESTED
-                    if manual_requested:
-                        _MANUAL_REFLECTION_REQUESTED = False
-                    _update_runtime_state(phase="checking", active_event_count=0)
-                    events = await asyncio.to_thread(
-                        lease_due_corrections,
-                        settle_seconds=(
-                            0.0 if manual_requested else settings.settle_seconds
-                        ),
-                        batch_size=settings.max_concurrency,
-                        lease_seconds=settings.lease_seconds,
-                        ignore_retry_delay=manual_requested,
-                    )
-                    if events:
-                        _update_runtime_state(
-                            phase="processing",
-                            active_event_count=len(events),
-                            last_started_at=time.time(),
-                            last_error_type=None,
-                        )
-                        request_task = asyncio.create_task(
-                            _process_reflection_batch(events, settings),
-                            name="personalization_reflection_request",
-                        )
-                        Cosmic.active_reflection_task = request_task
-                        try:
-                            await request_task
-                        except asyncio.CancelledError:
-                            current_task = asyncio.current_task()
-                            if current_task is not None and current_task.cancelling():
-                                raise
-                        finally:
-                            if Cosmic.active_reflection_task is request_task:
-                                Cosmic.active_reflection_task = None
-                    else:
-                        _update_runtime_state(phase="idle", active_event_count=0)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - background learning is best effort
-                _update_runtime_state(
-                    phase="error_waiting_retry",
-                    active_event_count=0,
-                    last_completed_at=time.time(),
-                    last_outcome="failure",
-                    last_error_type=type(exc).__name__,
-                )
-                _LOGGER.exception(
-                    "个性化反思后台任务执行失败：%s",
-                    type(exc).__name__,
-                )
-            wait_seconds = (
-                1.0 if _MANUAL_REFLECTION_REQUESTED else settings.poll_seconds
-            )
-            try:
-                await asyncio.wait_for(wake_event.wait(), timeout=wait_seconds)
-            except TimeoutError:
-                pass
-    finally:
-        if _REFLECTION_WAKE_EVENT is wake_event:
-            _REFLECTION_WAKE_EVENT = None
-        _MANUAL_REFLECTION_REQUESTED = False
-
-
-async def _process_reflection_batch(
-    events: Sequence[CorrectionEvent],
-    settings: ReflectionSettings,
-) -> None:
-    if not events:
-        return
-    if len(events) > settings.max_concurrency:
-        raise ValueError("reflection batch exceeds max_concurrency")
-    events = await _discard_tip_prefix_truncations(events)
-    if not events:
-        _update_runtime_state(
-            phase="idle",
-            active_event_count=0,
-            last_completed_at=time.time(),
-            last_outcome="success",
-            last_error_type=None,
-        )
-        return
-    context = _prepare_background_context()
-    if context is None or not context.model or "/" not in context.model:
-        _update_runtime_state(phase="waiting_for_provider", active_event_count=0)
-        await asyncio.to_thread(release_correction_leases, events)
-        return
-
-    provider: PolishProvider | None = None
-    request_tasks: list[asyncio.Task[str | None]] = []
-    try:
-        provider = await get_polish_provider(
-            PolishProviderConfig(
-                name=context.provider_name,
-                api_key=context.api_key,
-                base_url=context.base_url,
-                timeout_s=settings.timeout_seconds,
-                options=context.provider_options,
-            )
-        )
-        write_lock = asyncio.Lock()
-        request_tasks = [
-            asyncio.create_task(
-                _process_reflection_event(
-                    event,
-                    settings,
-                    context,
-                    provider,
-                    write_lock,
-                ),
-                name=f"personalization_reflection_event:{event.id}",
-            )
-            for event in events
-        ]
-        error_types = await asyncio.gather(*request_tasks)
-    except asyncio.CancelledError:
-        for task in request_tasks:
-            task.cancel()
-        if request_tasks:
-            await asyncio.gather(*request_tasks, return_exceptions=True)
-        await asyncio.to_thread(release_correction_leases, events)
-        _update_runtime_state(phase="idle", active_event_count=0)
-        raise
-    except Exception as exc:  # noqa: BLE001 - setup failure leaves events retryable
-        error_type = type(exc).__name__
-        error_detail = _safe_reflection_error_detail(exc)
-        await asyncio.to_thread(
-            mark_correction_failure,
-            events,
-            error_type,
-            error_detail=error_detail,
-            base_delay_seconds=settings.retry_base_seconds,
-            max_delay_seconds=settings.retry_max_seconds,
-        )
-        await asyncio.to_thread(
-            record_reflection_run,
-            started_at=time.time(),
-            completed_at=time.time(),
-            provider=context.provider_name,
-            model=context.model,
-            event_count=len(events),
-            outcome="failure",
-            error_type=error_type,
-        )
-        log_exception(
-            _LOGGER,
-            "WARNING",
-            "personalization.reflection.batch_failed",
-            "个性化反思批次准备失败",
-            exc,
-            event_count=len(events),
-            error_type=error_type,
-            error_detail=error_detail,
-        )
-        _update_runtime_state(
-            phase="error_waiting_retry",
-            active_event_count=0,
-            last_completed_at=time.time(),
-            last_outcome="failure",
-            last_error_type=error_type,
-        )
-        return
-    finally:
-        if provider is not None and not bool(
-            context.provider_options.get("reuse_client", True)
-        ):
-            await provider.close()
-
-    failures = [error_type for error_type in error_types if error_type is not None]
-    _update_runtime_state(
-        phase="idle" if not failures else "error_waiting_retry",
-        active_event_count=0,
-        last_completed_at=time.time(),
-        last_outcome=(
-            "success"
-            if not failures
-            else "failure"
-            if len(failures) == len(events)
-            else "partial_failure"
-        ),
-        last_error_type=failures[-1] if failures else None,
-    )
+    await _default_service.run()
 
 
 def _is_tip_prefix_truncation(event: CorrectionEvent) -> bool:

@@ -7,7 +7,6 @@ import pytest
 
 from src.audio import send_audio
 from src.audio import upload as audio_upload
-from src.infra.cosmic import Cosmic
 from src.pipeline.dictation import DictationTask
 from src.pipeline.transcription_state import TranscriptionTaskMachine
 from src.polish import foreground
@@ -379,7 +378,7 @@ def test_asr_context_timeout_does_not_cancel_shared_capture():
     asyncio.run(run_case())
 
 
-def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
+def test_submit_payload_passes_shared_context_to_qwen(channels, monkeypatch):
     marker = SimpleNamespace(
         captured_textbox_context=TextBoxContext(
             text="current editor context",
@@ -409,10 +408,10 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
     monkeypatch.setattr(file_submission, "transcribe_audio", fake_transcribe_audio)
 
     async def run_case():
-        Cosmic.queue_out = asyncio.Queue()
+        channels.queue_out = asyncio.Queue()
         machine = TranscriptionTaskMachine(
             DictationTask("context-test", RecordingMode.POLISH),
-            Cosmic.queue_out,
+            channels.queue_out,
         )
         await machine.begin()
         context_task = asyncio.create_task(asyncio.sleep(0, result=marker))
@@ -438,7 +437,7 @@ def test_submit_payload_passes_shared_context_to_qwen(monkeypatch):
             ),
             machine=machine,
         )
-        message = await Cosmic.queue_out.get()
+        message = await channels.queue_out.get()
         return submitted, message
 
     submitted, message = asyncio.run(run_case())

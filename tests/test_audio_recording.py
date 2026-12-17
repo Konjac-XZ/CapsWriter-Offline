@@ -14,12 +14,13 @@ from src.audio.events import (
     RecordingStarted,
 )
 from src.audio.recording import AudioCapture
-from src.infra.cosmic import Cosmic
 from src.pipeline.dictation import DictationTask
 from src.transcribe.events import RecordingMode
 
 
-def test_stop_waits_for_accepted_callback_and_preserves_queue_order(monkeypatch):
+def test_stop_waits_for_accepted_callback_and_preserves_queue_order(
+    channels, monkeypatch
+):
     entered = threading.Event()
     release = threading.Event()
     stopping = threading.Event()
@@ -31,7 +32,7 @@ def test_stop_waits_for_accepted_callback_and_preserves_queue_order(monkeypatch)
             return super().mean(*args, **kwargs)
 
     async def scenario():
-        capture = Cosmic.capture
+        capture = channels.capture
         job = DictationTask("capture", RecordingMode.POLISH)
         queue = job.audio_events
         monkeypatch.setattr(stream, "update_latest_level", lambda *_: None)

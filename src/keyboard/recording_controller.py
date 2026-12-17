@@ -14,7 +14,7 @@ from src.audio.send_audio import send_audio
 from src.audio.stream import stream_start, stream_stop
 from src.infra.async_submission import submit_coroutine_threadsafe
 from src.infra.config import config as Config
-from src.infra.cosmic import Cosmic
+from src.pipeline.channels import DictationChannels
 from src.infra.gui_output import gui_event
 from src.infra.my_status import Status
 from src.infra.runtime_logging import log_event
@@ -43,31 +43,39 @@ def emit_status_overlay(
         _LOGGER.debug("更新录音状态浮层失败", exc_info=True)
 
 
-def _show_processing_if_unfinished(job: DictationTask) -> None:
-    # A completed result may still be waiting for archival.
-    if Cosmic.dictation.current is job and not job.result_done and not job.cancelled:
-        emit_status_overlay("show", "transcribing")
-
-
 class RecordingController:
     """Serialize device and media changes. Only cancellation bypasses the worker."""
 
-    def __init__(self, enqueue: Callable[[Callable[[], None]], Future[None]]) -> None:
+    def __init__(
+        self,
+        enqueue: Callable[[Callable[[], None]], Future[None]],
+        *,
+        channels: DictationChannels,
+    ) -> None:
+        self.channels = channels
         self.enqueue = enqueue
         self.status = Status("开始录音", spinner="point")
         self._feedback_lock = threading.Lock()
         self.media: RecordingMedia | None = None
 
+    def _show_processing_if_unfinished(self, job: DictationTask) -> None:
+        if (
+            self.channels.dictation.current is job
+            and not job.result_done
+            and not job.cancelled
+        ):
+            emit_status_overlay("show", "transcribing")
+
     def _abort_start(self, job: DictationTask, *, skipped: bool = False) -> None:
         try:
-            if Cosmic.capture.active:
+            if self.channels.capture.active:
                 self.cancel(job.task_id)
-            elif skipped and Cosmic.dictation.current is job:
+            elif skipped and self.channels.dictation.current is job:
                 # The worker may already have shown "transcribing" on a rapid
                 # finish. No sender will publish a terminal event to hide it.
                 emit_status_overlay("hide")
         finally:
-            Cosmic.dictation.abort_start(job)
+            self.channels.dictation.abort_start(job)
 
     def _submit_sender(
         self, job: DictationTask, loop: asyncio.AbstractEventLoop
@@ -89,11 +97,11 @@ class RecordingController:
             if not take_pending():
                 return
             try:
-                await send_audio(job=job)
+                await send_audio(job=job, channels=self.channels)
             finally:
                 # A sender failing before the stop boundary leaves the microphone
                 # open. Recheck ownership on the COM worker before restoring it.
-                if Cosmic.capture.recording_id == job.task_id:
+                if self.channels.capture.recording_id == job.task_id:
                     self.enqueue(lambda: self.cancel(job.task_id))
 
         def release_unstarted(completed: Future[None]) -> None:
@@ -124,7 +132,7 @@ class RecordingController:
 
         def show_listening(expected_id: str, captured_at: float) -> None:
             with self._feedback_lock:
-                if Cosmic.capture.recording_id != expected_id or job.cancelled:
+                if self.channels.capture.recording_id != expected_id or job.cancelled:
                     return
                 self.status.start()
                 emit_status_overlay("show", "listening", **feedback)
@@ -151,7 +159,7 @@ class RecordingController:
         started_at = time.time()
         with self._feedback_lock:
             with timed_step("launch:queue_begin"):
-                Cosmic.capture.begin(
+                self.channels.capture.begin(
                     job, started_at, loop=loop, on_input_ready=show_listening
                 )
             emit_status_overlay("show", "starting", **feedback)
@@ -159,18 +167,18 @@ class RecordingController:
 
     def start(self, mode: RecordingMode, *, feedback_id: str | None = None) -> None:
         action_start = time.perf_counter()
-        loop = Cosmic.loop
+        loop = self.channels.loop
         # Reserve before any cue or device work so immediate Esc sees this job.
-        with Cosmic.capture.lock:
-            if Cosmic.capture.active:
+        with self.channels.capture.lock:
+            if self.channels.capture.active:
                 return
-            job = Cosmic.dictation.claim(mode) if loop is not None else None
-            previous = Cosmic.dictation.current if job is None else None
+            job = self.channels.dictation.claim(mode) if loop is not None else None
+            previous = self.channels.dictation.current if job is None else None
         if previous is not None:
             if loop is not None and loop.is_running():
-                loop.call_soon_threadsafe(_show_processing_if_unfinished, previous)
+                loop.call_soon_threadsafe(self._show_processing_if_unfinished, previous)
             else:
-                _show_processing_if_unfinished(previous)
+                self._show_processing_if_unfinished(previous)
             log_event(
                 _LOGGER,
                 "WARNING",
@@ -223,7 +231,7 @@ class RecordingController:
         debug_log(f"launch end total={total_ms:.1f}ms", force=total_ms >= SLOW_MS)
 
     def finish(self) -> None:
-        owner = Cosmic.capture.recording_id
+        owner = self.channels.capture.recording_id
         if owner is not None:
             self._stop(owner, cancelled=False)
 
@@ -234,30 +242,32 @@ class RecordingController:
         action_start = time.perf_counter()
         stopped_at = time.time()
         with self._feedback_lock:
-            if Cosmic.capture.recording_id != owner:
+            if self.channels.capture.recording_id != owner:
                 return
             # A failed sender can release the job before the queued key-up runs.
-            job = Cosmic.dictation.current
+            job = self.channels.dictation.current
             if job is None or job.task_id != owner or job.result_done or job.cancelled:
                 cancelled = True
             if cancelled:
-                Cosmic.capture.cancel(owner, stopped_at)
+                self.channels.capture.cancel(owner, stopped_at)
             else:
                 # Show before publishing the boundary. Fast results may hide it
                 # as soon as the consumer receives the final PCM block.
-                if Cosmic.loop is not None:
+                if self.channels.loop is not None:
                     with timed_step("finish:overlay_show_transcribing"):
                         emit_status_overlay("show", "transcribing")
-                Cosmic.capture.finish(owner, stopped_at)
+                self.channels.capture.finish(owner, stopped_at)
         label = "cancel" if cancelled else "finish"
         try:
             with timed_step(f"{label}:status_stop"):
                 self.status.stop()
-            if cancelled or Cosmic.loop is None:
+            if cancelled or self.channels.loop is None:
                 emit_status_overlay("hide")
         finally:
             try:
-                self._restore_media(play_stop=not cancelled and Cosmic.loop is not None)
+                self._restore_media(
+                    play_stop=not cancelled and self.channels.loop is not None
+                )
             finally:
                 if Config.only_enable_microphones_when_pressed_record_shortcut:
                     with timed_step(f"{label}:stream_stop"):
@@ -284,16 +294,16 @@ class RecordingController:
 
     def signal_abandon(self) -> str | None:
         """Mark cancellation immediately, including during slow COM calls."""
-        with Cosmic.capture.lock:
-            job = Cosmic.dictation.current
+        with self.channels.capture.lock:
+            job = self.channels.dictation.current
             if job is not None:
                 job.cancel_work()
                 return job.task_id
             # Sender failure can release the job before device cleanup runs.
-            return Cosmic.capture.recording_id
+            return self.channels.capture.recording_id
 
     def restore_abandoned(self, owner: str) -> None:
-        if Cosmic.capture.active:
+        if self.channels.capture.active:
             self.cancel(owner)
         else:
             self.status.stop()

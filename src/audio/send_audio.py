@@ -24,7 +24,7 @@ from src.audio.upload import (
     prepare_retry_upload,
 )
 from src.infra.async_submission import cancel_background, wait_for_completion
-from src.infra.cosmic import Cosmic
+from src.pipeline.channels import DictationChannels
 from src.infra.runtime_logging import log_event, log_exception
 from src.pipeline.dictation import DictationTask
 from src.pipeline.transcription_state import TranscriptionTaskMachine
@@ -49,9 +49,11 @@ logger = logging.getLogger("capswriter.audio.send_audio")
 
 
 @asynccontextmanager
-async def _sender(job: DictationTask) -> AsyncIterator[TranscriptionTaskMachine]:
+async def _sender(
+    job: DictationTask, channels: DictationChannels
+) -> AsyncIterator[TranscriptionTaskMachine]:
     """Own one ASR producer through its terminal event and background cleanup."""
-    machine = TranscriptionTaskMachine(job, Cosmic.queue_out)
+    machine = TranscriptionTaskMachine(job, channels.queue_out)
     started_at = time.time()
     job.sender = asyncio.current_task()
     try:
@@ -99,12 +101,12 @@ async def _sender(job: DictationTask) -> AsyncIterator[TranscriptionTaskMachine]
                     TranscriptionTiming(started_at, None, time.time()),
                 )
         finally:
-            Cosmic.capture.discard_input_ready(job.task_id)
+            channels.capture.discard_input_ready(job.task_id)
             cancel_background(job.asr_warmup)
             cancel_background(job.polish_warmup)
             cancel_background(job.context_prefetch)
             job.context_prefetch = job.asr_warmup = job.polish_warmup = None
-            Cosmic.dictation.finish_sender(job)
+            channels.dictation.finish_sender(job)
 
 
 async def _publish_result(
@@ -152,7 +154,7 @@ async def _submit_payload(
 
 @asynccontextmanager
 async def _archiving(
-    job: DictationTask, recording: CapturedRecording
+    job: DictationTask, recording: CapturedRecording, channels: DictationChannels
 ) -> AsyncIterator[asyncio.Task[EncodedAudio]]:
     # Bind the original model when spawning the encoder even if the GUI switches
     # models while a real-time result is already being delivered.
@@ -169,7 +171,7 @@ async def _archiving(
             ),
             name=f"recording_archive:{job.task_id}",
         )
-    Cosmic.dictation.track_archive(job, archive)
+    channels.dictation.track_archive(job, archive)
     try:
         yield archive
     finally:
@@ -187,8 +189,8 @@ async def _archiving(
             )
 
 
-async def send_audio(*, job: DictationTask) -> None:
-    async with _sender(job) as machine:
+async def send_audio(*, job: DictationTask, channels: DictationChannels) -> None:
+    async with _sender(job, channels) as machine:
         recording = await gather_audio_once(machine)
         job.start_recognition()
         if recording.cancelled:
@@ -202,7 +204,7 @@ async def send_audio(*, job: DictationTask) -> None:
         logger.debug(
             "录音已结束 duration_s=%.2f task_id=%s", recording.duration, job.task_id
         )
-        async with _archiving(job, recording) as archive:
+        async with _archiving(job, recording, channels) as archive:
             if await _complete_live(machine, recording):
                 return
             await _recognize_file(machine, recording, archive)
@@ -323,10 +325,12 @@ async def _recognize_file(
     )
 
 
-async def retry_latest_audio(recording: RetryRecording, *, job: DictationTask) -> None:
+async def retry_latest_audio(
+    recording: RetryRecording, *, job: DictationTask, channels: DictationChannels
+) -> None:
     from src.provider.provider_config import provider_manager
 
-    async with _sender(job) as machine:
+    async with _sender(job, channels) as machine:
         if not job.retry or job.mode != recording.mode:
             raise ValueError("Retry must preserve the archived recording mode")
         job.recording_path = recording.path

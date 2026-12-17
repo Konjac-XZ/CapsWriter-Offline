@@ -19,7 +19,6 @@ from typing import Any, cast
 
 import yaml
 
-from src.infra.cosmic import Cosmic
 from src.infra.file_change_signal import AsyncFileChangeSignal
 from src.polish.providers import (
     PolishProviderConfig,
@@ -56,8 +55,6 @@ class ActiveWindowCapture:
     mime_type: str = "image/png"
 
 
-_missing_config_warned = False
-_feature_state_logged = False
 _vision_config_cache: dict[str, Any] = {}
 _vision_config_mtime: float | None = None
 
@@ -161,254 +158,281 @@ def set_vision_context_enabled(enabled: bool) -> bool:
     return True
 
 
-def start_vision_context_service() -> asyncio.Task | None:
-    if platform.system() != "Windows":
-        _LOGGER.warning("视觉上下文当前平台不是 Windows，已跳过")
-        return None
+class VisionContextService:
+    def __init__(self) -> None:
+        self.task: asyncio.Task[None] | None = None
+        self.payload: dict[str, Any] = {}
+        self.last_error: str | None = None
+        self._feature_state_logged = False
+        self._missing_config_warned = False
 
-    loop = asyncio.get_running_loop()
-    task = loop.create_task(_vision_context_loop(), name="vision_context_loop")
-    Cosmic.vision_context_task = task
-    return task
+    def start(self) -> asyncio.Task[None] | None:
+        if self.task is not None and not self.task.done():
+            return self.task
+        if platform.system() != "Windows":
+            _LOGGER.warning("视觉上下文当前平台不是 Windows，已跳过")
+            return None
+
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(self.run(), name="vision_context_loop")
+        self.task = task
+        return task
+
+    async def stop(self, task: asyncio.Task | None) -> None:
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self.task is task:
+                self.task = None
+
+    def recent_summary(self) -> str | None:
+        if not is_vision_context_enabled():
+            return None
+
+        payload = self.payload
+
+        summary = str(payload.get("summary") or "").strip()
+        if not summary:
+            return None
+
+        interval = max(10.0, float(_cfg().get("interval_seconds", 60.0)))
+        ttl = max(
+            interval * 2.0, float(_cfg().get("summary_ttl_seconds", interval * 2.0))
+        )
+        captured_at = float(payload.get("captured_at") or 0.0)
+        if captured_at and time.time() - captured_at > ttl:
+            return None
+
+        max_chars = max(64, int(_cfg().get("summary_max_chars", 800)))
+        if len(summary) > max_chars:
+            summary = summary[: max_chars - 1].rstrip() + "…"
+
+        meta: list[str] = []
+        process_name = str(payload.get("process_name") or "").strip()
+        title = str(payload.get("title") or "").strip()
+        if process_name:
+            meta.append(f"进程：{process_name}")
+        if title:
+            meta.append(f"窗口标题：{title}")
+
+        if meta:
+            return "\n".join(["；".join(meta), f"视觉摘要：{summary}"])
+        return summary
+
+    # ---------------------------------------------------------------------------
+    # Background loop
+    # ---------------------------------------------------------------------------
+
+    async def run(self) -> None:
+        if not self._feature_state_logged:
+            if is_vision_context_enabled():
+                _LOGGER.info("视觉上下文功能已启用")
+            self._feature_state_logged = True
+
+        change_signal = AsyncFileChangeSignal(
+            asyncio.get_running_loop(),
+            (_get_root_dir() / "config" / "polish" / "vision.yaml",),
+        )
+        try:
+            change_signal.start()
+            observing = True
+        except Exception:
+            observing = False
+            _LOGGER.warning("视觉上下文配置通知不可用，已切换轮询", exc_info=True)
+
+        try:
+            while True:
+                change_signal.clear()
+                if not is_vision_context_enabled():
+                    if observing:
+                        await change_signal.wait(timeout=30.0)
+                    else:
+                        await asyncio.sleep(1.0)
+                    continue
+
+                interval_s = max(10.0, float(_cfg().get("interval_seconds", 60.0)))
+                try:
+                    await self.refresh()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    _LOGGER.exception("视觉上下文后台更新异常")
+                await asyncio.sleep(interval_s)
+        finally:
+            change_signal.stop()
+
+    async def refresh(self) -> None:
+        cfg = _cfg()
+        base_url = _get_env("LLM_VISION_BASE_URL")
+        api_key = _get_env("LLM_VISION_API_KEY")
+        model: str | None = cfg.get("model") or None
+        timeout_s = float(cfg.get("timeout", 30.0))
+
+        if not model or "/" not in model:
+            if not self._missing_config_warned:
+                missing = ["LiteLLM-native model (config/polish/vision.yaml)"]
+                _LOGGER.warning(
+                    "视觉上下文配置不完整，跳过视觉摘要 missing=%s", missing
+                )
+                self._missing_config_warned = True
+            return
+
+        self._missing_config_warned = False
+
+        capture = await asyncio.to_thread(_capture_active_window)
+        if capture is None:
+            _LOGGER.debug("未能捕获当前活动窗口，保留上次视觉摘要")
+            return
+
+        _LOGGER.debug(
+            "已捕获活动窗口 hwnd=%s size=%sx%s",
+            capture.hwnd,
+            capture.width,
+            capture.height,
+        )
+
+        summary = await self.request_summary(
+            capture, base_url, api_key, model, timeout_s
+        )
+        if not summary:
+            return
+
+        self.payload = {
+            "captured_at": time.time(),
+            "summary": summary,
+            "title": capture.title,
+            "class_name": capture.class_name,
+            "process_id": capture.process_id,
+            "process_name": capture.process_name,
+            "width": capture.width,
+            "height": capture.height,
+            "hwnd": capture.hwnd,
+        }
+        self.last_error = None
+        _LOGGER.debug("视觉摘要已更新 length=%s", len(summary))
+
+    async def request_summary(
+        self,
+        capture: ActiveWindowCapture,
+        base_url: str | None,
+        api_key: str | None,
+        model: str,
+        timeout_s: float,
+    ) -> str | None:
+        cfg = _cfg()
+        prompt = str(cfg.get("prompt") or "").strip()
+        detail = str(cfg.get("image_detail") or "auto").strip() or "auto"
+        temperature = cfg.get("temperature")
+        max_output_tokens = cfg.get("max_output_tokens")
+
+        data_url = _to_data_url(capture.image_bytes, capture.mime_type)
+        user_text = _build_capture_prompt(capture)
+        messages: list[dict[str, Any]] = []
+        if prompt:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": prompt,
+                }
+            )
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": data_url,
+                            "detail": detail,
+                        },
+                    },
+                ],
+            }
+        )
+
+        _LOGGER.debug(
+            "发送视觉摘要请求 provider=%s model=%s image_bytes=%s",
+            provider_name_from_model(model),
+            model,
+            len(capture.image_bytes),
+        )
+
+        raw_litellm_cfg = cfg.get("litellm", {})
+        provider_options = (
+            dict(raw_litellm_cfg) if isinstance(raw_litellm_cfg, Mapping) else {}
+        )
+        provider_options.pop("api_base", None)
+        provider = None
+        try:
+            provider = await get_polish_provider(
+                PolishProviderConfig(
+                    name=provider_name_from_model(model),
+                    api_key=api_key or "",
+                    base_url=base_url or "",
+                    timeout_s=timeout_s,
+                    options=provider_options,
+                )
+            )
+            result = await provider.complete(
+                PolishCompletionRequest(
+                    model=model,
+                    messages=messages,
+                    temperature=(
+                        float(temperature) if temperature is not None else None
+                    ),
+                    max_output_tokens=(
+                        int(max_output_tokens)
+                        if max_output_tokens is not None
+                        else None
+                    ),
+                    stream=False,
+                )
+            )
+            summary = result.text
+            if isinstance(summary, str) and summary.strip():
+                return summary.strip()
+
+            _LOGGER.warning("视觉摘要响应未提取到摘要")
+            return None
+        except Exception as exc:
+            self.last_error = type(exc).__name__
+            _LOGGER.warning(
+                "视觉摘要请求异常 error_type=%s timeout_s=%s",
+                type(exc).__name__,
+                timeout_s,
+            )
+            return None
+        finally:
+            if provider is not None and not bool(
+                provider_options.get("reuse_client", True)
+            ):
+                await provider.close()
+
+
+_default_service = VisionContextService()
+
+
+def get_vision_context_task() -> asyncio.Task[None] | None:
+    return _default_service.task
+
+
+def start_vision_context_service() -> asyncio.Task[None] | None:
+    return _default_service.start()
 
 
 async def stop_vision_context_service(task: asyncio.Task | None) -> None:
-    if task is None:
-        return
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
-    finally:
-        Cosmic.vision_context_task = None
+    await _default_service.stop(task)
 
 
 def get_recent_vision_context_summary() -> str | None:
-    if not is_vision_context_enabled():
-        return None
-
-    payload = getattr(Cosmic, "vision_context", None)
-    if not isinstance(payload, dict):
-        return None
-
-    summary = str(payload.get("summary") or "").strip()
-    if not summary:
-        return None
-
-    interval = max(10.0, float(_cfg().get("interval_seconds", 60.0)))
-    ttl = max(interval * 2.0, float(_cfg().get("summary_ttl_seconds", interval * 2.0)))
-    captured_at = float(payload.get("captured_at") or 0.0)
-    if captured_at and time.time() - captured_at > ttl:
-        return None
-
-    max_chars = max(64, int(_cfg().get("summary_max_chars", 800)))
-    if len(summary) > max_chars:
-        summary = summary[: max_chars - 1].rstrip() + "…"
-
-    meta: list[str] = []
-    process_name = str(payload.get("process_name") or "").strip()
-    title = str(payload.get("title") or "").strip()
-    if process_name:
-        meta.append(f"进程：{process_name}")
-    if title:
-        meta.append(f"窗口标题：{title}")
-
-    if meta:
-        return "\n".join(["；".join(meta), f"视觉摘要：{summary}"])
-    return summary
-
-
-# ---------------------------------------------------------------------------
-# Background loop
-# ---------------------------------------------------------------------------
-
-
-async def _vision_context_loop() -> None:
-    global _feature_state_logged
-
-    if not _feature_state_logged:
-        if is_vision_context_enabled():
-            _LOGGER.info("视觉上下文功能已启用")
-        _feature_state_logged = True
-
-    change_signal = AsyncFileChangeSignal(
-        asyncio.get_running_loop(),
-        (_get_root_dir() / "config" / "polish" / "vision.yaml",),
-    )
-    try:
-        change_signal.start()
-        observing = True
-    except Exception:
-        observing = False
-        _LOGGER.warning("视觉上下文配置通知不可用，已切换轮询", exc_info=True)
-
-    try:
-        while True:
-            change_signal.clear()
-            if not is_vision_context_enabled():
-                if observing:
-                    await change_signal.wait(timeout=30.0)
-                else:
-                    await asyncio.sleep(1.0)
-                continue
-
-            interval_s = max(10.0, float(_cfg().get("interval_seconds", 60.0)))
-            try:
-                await _refresh_vision_context_once()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                Cosmic.vision_context_last_error = f"{type(exc).__name__}: {exc}"
-                _LOGGER.exception("视觉上下文后台更新异常")
-            await asyncio.sleep(interval_s)
-    finally:
-        change_signal.stop()
-
-
-async def _refresh_vision_context_once() -> None:
-    global _missing_config_warned
-
-    cfg = _cfg()
-    base_url = _get_env("LLM_VISION_BASE_URL")
-    api_key = _get_env("LLM_VISION_API_KEY")
-    model: str | None = cfg.get("model") or None
-    timeout_s = float(cfg.get("timeout", 30.0))
-
-    if not model or "/" not in model:
-        if not _missing_config_warned:
-            missing = ["LiteLLM-native model (config/polish/vision.yaml)"]
-            _LOGGER.warning("视觉上下文配置不完整，跳过视觉摘要 missing=%s", missing)
-            _missing_config_warned = True
-        return
-
-    _missing_config_warned = False
-
-    capture = await asyncio.to_thread(_capture_active_window)
-    if capture is None:
-        _LOGGER.debug("未能捕获当前活动窗口，保留上次视觉摘要")
-        return
-
-    _LOGGER.debug(
-        "已捕获活动窗口 hwnd=%s size=%sx%s",
-        capture.hwnd,
-        capture.width,
-        capture.height,
-    )
-
-    summary = await _request_vision_summary(
-        capture, base_url, api_key, model, timeout_s
-    )
-    if not summary:
-        return
-
-    Cosmic.vision_context = {
-        "captured_at": time.time(),
-        "summary": summary,
-        "title": capture.title,
-        "class_name": capture.class_name,
-        "process_id": capture.process_id,
-        "process_name": capture.process_name,
-        "width": capture.width,
-        "height": capture.height,
-        "hwnd": capture.hwnd,
-    }
-    Cosmic.vision_context_last_error = None
-    _LOGGER.debug("视觉摘要已更新 length=%s", len(summary))
-
-
-async def _request_vision_summary(
-    capture: ActiveWindowCapture,
-    base_url: str | None,
-    api_key: str | None,
-    model: str,
-    timeout_s: float,
-) -> str | None:
-    cfg = _cfg()
-    prompt = str(cfg.get("prompt") or "").strip()
-    detail = str(cfg.get("image_detail") or "auto").strip() or "auto"
-    temperature = cfg.get("temperature")
-    max_output_tokens = cfg.get("max_output_tokens")
-
-    data_url = _to_data_url(capture.image_bytes, capture.mime_type)
-    user_text = _build_capture_prompt(capture)
-    messages: list[dict[str, Any]] = []
-    if prompt:
-        messages.append(
-            {
-                "role": "system",
-                "content": prompt,
-            }
-        )
-    messages.append(
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": user_text},
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": data_url,
-                        "detail": detail,
-                    },
-                },
-            ],
-        }
-    )
-
-    _LOGGER.debug(
-        "发送视觉摘要请求 provider=%s model=%s image_bytes=%s",
-        provider_name_from_model(model),
-        model,
-        len(capture.image_bytes),
-    )
-
-    raw_litellm_cfg = cfg.get("litellm", {})
-    provider_options = (
-        dict(raw_litellm_cfg) if isinstance(raw_litellm_cfg, Mapping) else {}
-    )
-    provider_options.pop("api_base", None)
-    provider = None
-    try:
-        provider = await get_polish_provider(
-            PolishProviderConfig(
-                name=provider_name_from_model(model),
-                api_key=api_key or "",
-                base_url=base_url or "",
-                timeout_s=timeout_s,
-                options=provider_options,
-            )
-        )
-        result = await provider.complete(
-            PolishCompletionRequest(
-                model=model,
-                messages=messages,
-                temperature=(float(temperature) if temperature is not None else None),
-                max_output_tokens=(
-                    int(max_output_tokens) if max_output_tokens is not None else None
-                ),
-                stream=False,
-            )
-        )
-        summary = result.text
-        if isinstance(summary, str) and summary.strip():
-            return summary.strip()
-
-        _LOGGER.warning("视觉摘要响应未提取到摘要")
-        return None
-    except Exception as exc:
-        Cosmic.vision_context_last_error = type(exc).__name__
-        _LOGGER.warning(
-            "视觉摘要请求异常 error_type=%s timeout_s=%s",
-            type(exc).__name__,
-            timeout_s,
-        )
-        return None
-    finally:
-        if provider is not None and not bool(
-            provider_options.get("reuse_client", True)
-        ):
-            await provider.close()
+    return _default_service.recent_summary()
 
 
 # ---------------------------------------------------------------------------

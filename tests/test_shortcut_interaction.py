@@ -7,17 +7,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from src.infra.cosmic import Cosmic
 from src.keyboard import shortcut_handler as hooks
 from src.transcribe.events import RecordingMode
 
 
 @pytest.fixture
-def recording_keys(monkeypatch):
+def recording_keys(channels, monkeypatch):
     monkeypatch.setattr(hooks.Config, "speech_recognition_shortcut", "f15")
     monkeypatch.setattr(hooks, "keys", hooks.ShortcutInteraction())
     capture = SimpleNamespace(active=False)
-    monkeypatch.setattr(Cosmic, "capture", capture)
+    monkeypatch.setattr(channels, "capture", capture)
     calls = []
 
     def start(mode):
@@ -76,18 +75,18 @@ def test_wrong_side_modifier_and_unknown_events_do_not_latch(
 
 
 def test_escape_latches_consumed_press_until_release_across_replacement(
-    recording_keys, monkeypatch
+    channels, recording_keys, monkeypatch
 ):
     abandon = Mock()
     monkeypatch.setattr(hooks, "request_abandon_current_task", abandon)
     monkeypatch.setattr(hooks, "gui_event", lambda *_args, **_kwargs: None)
     down = hooks.keyboard.KeyboardEvent("down", 1, "esc")
     up = hooks.keyboard.KeyboardEvent("up", 1, "esc")
-    first = Cosmic.dictation.claim(RecordingMode.POLISH)
+    first = channels.dictation.claim(RecordingMode.POLISH)
     assert first
     assert not hooks.escape_abort_handler(down)
-    Cosmic.dictation.abort_start(first)
-    assert Cosmic.dictation.claim(RecordingMode.TRANSLATE)
+    channels.dictation.abort_start(first)
+    assert channels.dictation.claim(RecordingMode.TRANSLATE)
     assert not hooks.escape_abort_handler(down)
     assert not hooks.escape_abort_handler(up)
     abandon.assert_called_once()
@@ -99,18 +98,18 @@ def test_escape_latches_consumed_press_until_release_across_replacement(
     ("mode", "name"), [(RecordingMode.POLISH, "f15"), (RecordingMode.TRANSLATE, "f16")]
 )
 def test_abandon_does_not_release_a_physically_held_key(
-    recording_keys, monkeypatch, mode, name
+    channels, recording_keys, monkeypatch, mode, name
 ):
     down = hooks.keyboard.KeyboardEvent("down", 1, name)
     up = hooks.keyboard.KeyboardEvent("up", 1, name)
-    job = Cosmic.dictation.claim(mode)
+    job = channels.dictation.claim(mode)
     assert job is not None
     monkeypatch.setattr(hooks.controller, "signal_abandon", lambda: job.task_id)
     monkeypatch.setattr(hooks, "queue_recording_action", lambda callback: callback())
 
     def stop(_owner):
         hooks.finish_task()
-        Cosmic.dictation.abort_start(job)
+        channels.dictation.abort_start(job)
 
     monkeypatch.setattr(hooks.controller, "restore_abandoned", stop)
     hooks.record_shortcut_handler(down, mode)

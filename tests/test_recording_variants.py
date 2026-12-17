@@ -11,7 +11,7 @@ from src.transcribe.events import RecordingMode
 
 
 def test_archive_keeps_both_versions_and_playback_prefers_trimmed(
-    monkeypatch, tmp_path
+    channels, monkeypatch, tmp_path
 ):
     monkeypatch.setattr(retry_cache, "RECORDINGS_DIR", tmp_path)
     monkeypatch.setattr(retry_cache, "_schedule_recording_retention", Mock())
@@ -26,7 +26,7 @@ def test_archive_keeps_both_versions_and_playback_prefers_trimmed(
     assert shortened.read_bytes() == b"trimmed"
     assert retry_cache.get_latest_audio_path() == full
     assert retry_cache.get_latest_playback_path() == shortened
-    response = asyncio.run(service._dispatch_command("get_latest_audio", {}))
+    response = asyncio.run(service._dispatch_command(channels, "get_latest_audio", {}))
     assert response == {"path": str(shortened)}
 
 

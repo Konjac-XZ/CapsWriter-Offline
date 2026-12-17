@@ -16,7 +16,6 @@ from src.audio.default_input import (
 )
 from src.audio.events import AudioChunk, RecordingFinished, RecordingStarted
 from src.audio.recording import AudioCapture
-from src.infra.cosmic import Cosmic
 from src.pipeline.dictation import DictationTask
 from src.transcribe.events import RecordingMode
 
@@ -26,12 +25,28 @@ def begin_capture(started_at: float = 1.0, *, loop=None):
         loop = Mock()
         loop.is_closed.return_value = False
         loop.call_soon_threadsafe.side_effect = lambda callback, *args: callback(*args)
-    capture = Cosmic.capture
+    capture = audio._device.capture
     job = DictationTask("capture", RecordingMode.POLISH)
     capture.begin(job, started_at, loop=loop)
     if not job.audio_events.empty():
         assert isinstance(job.audio_events.get_nowait(), RecordingStarted)
     return job.audio_events
+
+
+def test_device_keeps_its_own_capture_after_new_binding():
+    first, second = AudioCapture(), AudioCapture()
+    audio.configure_input_device(first)
+    device = audio._device
+    first_queue = begin_capture()
+    audio.configure_input_device(second)
+    second_queue = begin_capture()
+    block = np.ones((1, 1), dtype=np.float32)
+    device.accept_block(block, audio.sd.CallbackFlags(), device._stream_token)
+    assert isinstance(first_queue.get_nowait(), AudioChunk)
+    assert second_queue.empty()
+    audio.record_callback(block, 1, None, audio.sd.CallbackFlags())
+    assert isinstance(second_queue.get_nowait(), AudioChunk)
+    assert first_queue.empty()
 
 
 class FakeStream:
@@ -59,8 +74,8 @@ class FakeStream:
 
 @pytest.fixture(autouse=True)
 def input_device(monkeypatch) -> audio.InputDevice:
-    device = audio.InputDevice()
-    monkeypatch.setattr(audio, "_device", device)
+    device = audio.InputDevice(AudioCapture())
+    monkeypatch.setattr(audio, "_device", device, raising=False)
     monkeypatch.setattr(audio, "maximize_input_volumes", Mock())
     device._input_devices = [("new", "Wireless Mic Rx")]
     device._preferred_endpoint_id = ""
@@ -103,7 +118,7 @@ def test_default_change_replaces_healthy_stream_but_duplicate_does_not(
     input_device.reconcile(None)
     new = cast(FakeStream, input_device.stream)
     assert old.close_calls == 1 and new.start_calls == 1
-    assert Cosmic.capture.started_at == 123.0
+    assert audio._device.capture.started_at == 123.0
     input_device.reconcile(None)
     assert new.close_calls == 0 and new.start_calls == 1
     cast(Mock, audio._reload_portaudio).assert_called_once()
@@ -197,11 +212,13 @@ def test_capture_state_and_prepared_stream_reuse(
     prepared = cast(Any, input_device.stream)
     assert prepared.active is (not pressed_only)
     audio.record_callback(np.ones((1, 1), dtype=np.float32), 1, None, Mock())
-    assert not Cosmic.capture.active and not Cosmic.capture.first_audio_seen
+    assert (
+        not audio._device.capture.active and not audio._device.capture.first_audio_seen
+    )
     begin_capture()
     assert audio.stream_start()
     assert prepared.start_calls == 1
-    Cosmic.capture.finish("capture", 2.0)
+    audio._device.capture.finish("capture", 2.0)
     if pressed_only:
         audio.stream_stop()
         assert not prepared.active and prepared.close_calls == 0
@@ -228,7 +245,7 @@ def test_failed_start_is_recovered_without_aborting_recording(
     input_device.stream = cast(Any, broken)
     begin_capture()
     assert audio.stream_start() is False
-    assert Cosmic.capture.active and input_device.stream is None
+    assert audio._device.capture.active and input_device.stream is None
     input_device.reconcile(None)
     assert input_device.stream is not None and input_device.stream.active
 
@@ -242,7 +259,7 @@ def test_ending_or_shutdown_during_device_open_does_not_restart_capture(
 
     def open_stream(_device=None):
         if ended:
-            Cosmic.capture.finish("capture", 2.0)
+            audio._device.capture.finish("capture", 2.0)
             audio.stream_stop()
         else:
             input_device._shutdown.set()
@@ -423,9 +440,9 @@ def test_replaced_stream_drops_block_still_being_converted(
         worker.join(2)
     assert not worker.is_alive()
     assert queue.empty()
-    assert not Cosmic.capture.first_audio_seen
+    assert not audio._device.capture.first_audio_seen
     ctor.call_args.kwargs["callback"](np.ones((1, 2), dtype=np.float32), 1, None, None)
-    assert Cosmic.capture.first_audio_seen
+    assert audio._device.capture.first_audio_seen
     assert isinstance(queue.get_nowait(), AudioChunk)
 
 
@@ -442,7 +459,7 @@ def test_inflight_callback_waiting_for_capture_lock_cannot_cross_recordings(
             return current
 
     capture = ObservedCapture()
-    monkeypatch.setattr(Cosmic, "capture", capture)
+    audio.configure_input_device(capture)
     queue = begin_capture()
     loop = capture.loop
     assert loop is not None
@@ -470,7 +487,7 @@ def test_closed_event_loop_cannot_take_down_stream_on_status_warning():
     begin_capture(loop=loop)
     loop.close()
     audio.record_callback(np.ones((1, 1), dtype=np.float32), 1, None, Mock())
-    assert not Cosmic.capture.first_audio_seen
+    assert not audio._device.capture.first_audio_seen
 
 
 def test_no_device_retries_preserve_recording_and_unregister_on_exit(
@@ -483,7 +500,7 @@ def test_no_device_retries_preserve_recording_and_unregister_on_exit(
     monkeypatch.setattr(audio.comtypes, "CoUninitialize", uninitialize)
     queue = begin_capture(123.0)
     captured = np.array([[0.3]], dtype=np.float32)
-    Cosmic.capture.push(captured, 124.0)
+    audio._device.capture.push(captured, 124.0)
     outcomes = iter([RuntimeError("no device")] * 4 + [None])
     real_reconcile = input_device.reconcile
 
@@ -502,7 +519,7 @@ def test_no_device_retries_preserve_recording_and_unregister_on_exit(
     )
     input_device._watch()
     assert waits == [0.5, 1.0, 2.0, 4.0]
-    assert Cosmic.capture.started_at == 123.0
+    assert audio._device.capture.started_at == 123.0
     block = queue.get_nowait()
     assert isinstance(block, AudioChunk) and block.data is captured
     assert len([r for r in caplog.records if "暂不可用" in r.message]) == 1

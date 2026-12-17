@@ -13,7 +13,7 @@ def test_disabled_vision_context_loop_remains_supervisable(monkeypatch):
     monkeypatch.setattr(vision_context, "is_vision_context_enabled", lambda: False)
 
     async def exercise() -> None:
-        task = asyncio.create_task(vision_context._vision_context_loop())
+        task = asyncio.create_task(vision_context.VisionContextService().run())
         await asyncio.sleep(0)
 
         assert task.done() is False
@@ -38,8 +38,9 @@ def test_disabled_vision_resumes_when_config_is_replaced(monkeypatch, tmp_path):
         async def refresh():
             captured.set()
 
-        monkeypatch.setattr(vision_context, "_refresh_vision_context_once", refresh)
-        task = asyncio.create_task(vision_context._vision_context_loop())
+        service = vision_context.VisionContextService()
+        monkeypatch.setattr(service, "refresh", refresh)
+        task = asyncio.create_task(service.run())
         try:
             await asyncio.sleep(0)
             assert not captured.is_set()

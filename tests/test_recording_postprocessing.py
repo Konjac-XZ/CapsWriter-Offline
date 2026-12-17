@@ -14,7 +14,6 @@ from src.audio import upload as audio_upload
 from src.audio.events import RecordingOptions
 from src.audio.recording_decode import payload_duration_seconds
 from src.gui_api import service
-from src.infra.cosmic import Cosmic
 from src.pipeline.dictation import DictationTask
 from src.transcribe.events import RecordingMode
 
@@ -36,19 +35,23 @@ client_config = importlib.import_module("src.infra.config")
         {"trim_long_pauses": "false"},
     ],
 )
-def test_invalid_settings_do_not_change_disk_or_runtime(monkeypatch, tmp_path, values):
+def test_invalid_settings_do_not_change_disk_or_runtime(
+    channels, monkeypatch, tmp_path, values
+):
     path = tmp_path / "config.toml"
     original = b"[client]\ntrim_long_pauses = true\n"
     path.write_bytes(original)
     monkeypatch.setattr(client_config, "config_toml_path", path)
     before = client_config.postprocessing_snapshot()
     with pytest.raises(ValueError):
-        asyncio.run(service._dispatch_command("set_recording_postprocessing", values))
+        asyncio.run(
+            service._dispatch_command(channels, "set_recording_postprocessing", values)
+        )
     assert path.read_bytes() == original
     assert client_config.postprocessing_snapshot() == before
 
 
-def test_settings_persist_together_and_reload(monkeypatch, tmp_path):
+def test_settings_persist_together_and_reload(channels, monkeypatch, tmp_path):
     path = tmp_path / "config.toml"
     path.write_text("# keep\n[client]\nthreshold = 0.3\n", encoding="utf-8")
     monkeypatch.setattr(client_config, "config_toml_path", path)
@@ -64,7 +67,11 @@ def test_settings_persist_together_and_reload(monkeypatch, tmp_path):
         auto_speed=1.35,
     )
     assert (
-        asyncio.run(service._dispatch_command("set_recording_postprocessing", expected))
+        asyncio.run(
+            service._dispatch_command(
+                channels, "set_recording_postprocessing", expected
+            )
+        )
         == expected
     )
     import tomllib
@@ -79,7 +86,7 @@ def test_settings_persist_together_and_reload(monkeypatch, tmp_path):
 
 
 def test_real_gui_protocol_can_disable_trimming_without_disabling_speed(
-    monkeypatch, tmp_path
+    channels, monkeypatch, tmp_path
 ):
     import sys
 
@@ -113,7 +120,7 @@ def test_real_gui_protocol_can_disable_trimming_without_disabling_speed(
     monkeypatch.setattr(service, "gui_protocol_enabled", lambda: True)
     events = Mock()
     monkeypatch.setattr(service, "gui_event", events)
-    asyncio.run(service.run_gui_command_loop())
+    asyncio.run(service.run_gui_command_loop(channels))
     response = next(
         call.kwargs
         for call in events.call_args_list
@@ -269,15 +276,15 @@ def test_real_mp3_upload_duration_includes_encoded_padding(monkeypatch, speed):
     assert analysis.submitted_duration_seconds == pytest.approx(3.3 / speed, abs=0.15)
 
 
-def test_recording_begin_snapshots_all_postprocessing_settings(monkeypatch):
+def test_recording_begin_snapshots_all_postprocessing_settings(channels, monkeypatch):
     async def scenario():
         monkeypatch.setattr(client_config.config, "auto_speed", 1.35)
         monkeypatch.setattr(client_config.config, "long_pause_ms", 1700)
         job = DictationTask("snapshot", RecordingMode.POLISH)
-        Cosmic.capture.begin(job, 1.0, loop=asyncio.get_running_loop())
+        channels.capture.begin(job, 1.0, loop=asyncio.get_running_loop())
         monkeypatch.setattr(client_config.config, "auto_speed", 1.5)
         monkeypatch.setattr(client_config.config, "long_pause_ms", 2200)
-        Cosmic.capture.finish("snapshot", 2.0)
+        channels.capture.finish("snapshot", 2.0)
         await asyncio.sleep(0)
         from src.audio.events import RecordingStarted
 

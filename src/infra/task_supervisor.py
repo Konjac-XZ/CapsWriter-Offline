@@ -136,6 +136,10 @@ class TaskSupervisor:
             raise RuntimeError("fatal event set without a primary failure")
         return failure
 
+    def stop_accepting(self) -> None:
+        """Keep the result consumer alive while the last dictation drains."""
+        self._accepting = False
+
     async def shutdown(self) -> None:
         if self._stopping:
             return
@@ -189,7 +193,7 @@ class TaskSupervisor:
         degraded = False
         self._emit_health(ServiceHealthEvent(name, ServiceHealth.HEALTHY))
         try:
-            while True:
+            while self._accepting:
                 generation = asyncio.create_task(
                     self._invoke_factory(factory), name=f"service:{name}"
                 )

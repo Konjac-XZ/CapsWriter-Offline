@@ -10,7 +10,7 @@ import clipman
 from src.audio.rename_audio import rename_audio
 from src.infra.async_submission import cancel_background, wait_for_completion
 from src.infra.config import config as Config
-from src.infra.cosmic import Cosmic
+from src.pipeline.dictation import DictationSession
 from src.infra.daily_input_stats import record_input_characters
 from src.infra.gui_output import gui_event, gui_log_event
 from src.infra.runtime_logging import log_event
@@ -218,28 +218,41 @@ async def _handle_cancelled(tsf_bridge, event: TranscriptionCancelledEvent) -> N
     )
 
 
-async def recv_result() -> None:
+async def recv_result(
+    session: DictationSession | None = None,
+    results: asyncio.Queue[TranscriptionEvent] | None = None,
+) -> None:
     """Critical consumer: unexpected return or exception must stop the core."""
+    if session is None and results is None:
+        from src.infra.cosmic import Cosmic as legacy
+
+        session, results = legacy.dictation, legacy.queue_out
+    if session is None or results is None:
+        raise TypeError("session and results must be supplied together")
     effects = DeliveryEffects(
         rename=rename_audio,
         markdown=write_md,
         count=record_input_characters,
         publish_count=lambda count: gui_event("daily_input_count", count=count),
-        task_done=Cosmic.queue_out.task_done,
+        task_done=results.task_done,
     )
     try:
-        await _consume_results(effects)
+        await _consume_results(effects, session, results)
     finally:
         await effects.drain()
 
 
-async def _consume_results(effects: DeliveryEffects) -> None:
+async def _consume_results(
+    effects: DeliveryEffects,
+    session: DictationSession,
+    results: asyncio.Queue[TranscriptionEvent],
+) -> None:
     tsf_bridge = get_tsf_speech_tip_bridge()
     while True:
-        event: TranscriptionEvent = await Cosmic.queue_out.get()
+        event: TranscriptionEvent = await results.get()
         record = None
         try:
-            job = Cosmic.dictation.current
+            job = session.current
             if job is None or job.task_id != event.task_id or job.result_done:
                 release_preparation(event)
                 logger.debug("Ignoring late dictation event task_id=%s", event.task_id)
@@ -282,9 +295,9 @@ async def _consume_results(effects: DeliveryEffects) -> None:
                 try:
                     tsf_bridge.release_input_target(event.task_id)
                 finally:
-                    Cosmic.dictation.finish_result(job)
+                    session.finish_result(job)
         finally:
             if record is None:
-                Cosmic.queue_out.task_done()
+                results.task_done()
             else:
                 effects.submit(record)

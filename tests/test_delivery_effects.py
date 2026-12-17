@@ -13,7 +13,7 @@ from tests.support.dictation import DictationHarness
 
 @pytest.mark.parametrize("slow", ["stats", "history", "rename"])
 def test_slow_storage_allows_next_input_and_drains_once_in_order(
-    monkeypatch, tmp_path, slow
+    channels, monkeypatch, tmp_path, slow
 ):
     entered = threading.Event()
     release = threading.Event()
@@ -34,7 +34,7 @@ def test_slow_storage_allows_next_input_and_drains_once_in_order(
         return lambda: block("history")
 
     async def run():
-        async with DictationHarness(monkeypatch) as h, asyncio.timeout(5):
+        async with DictationHarness(monkeypatch, channels) as h, asyncio.timeout(5):
             monkeypatch.setattr(
                 recv_result, "record_input_characters", lambda *a, **kw: block("stats")
             )
@@ -100,7 +100,9 @@ def test_delayed_history_save_cannot_undo_an_edit_or_clear(monkeypatch):
     assert saved[-1] == []
 
 
-def test_real_sqlite_lock_cannot_block_the_next_delivery(monkeypatch, tmp_path):
+def test_real_sqlite_lock_cannot_block_the_next_delivery(
+    channels, monkeypatch, tmp_path
+):
     from src.infra import daily_input_stats, state_db
 
     monkeypatch.setattr(state_db, "database_path", lambda: tmp_path / "effects.db")
@@ -115,7 +117,7 @@ def test_real_sqlite_lock_cannot_block_the_next_delivery(monkeypatch, tmp_path):
         return daily_input_stats.record_input_characters(*args, **kwargs)
 
     async def run():
-        h = DictationHarness(monkeypatch)
+        h = DictationHarness(monkeypatch, channels)
         monkeypatch.setattr(recv_result, "record_input_characters", count)
         monkeypatch.setattr(recv_result, "gui_event", lambda *a, **kw: None)
         async with h, asyncio.timeout(6):
@@ -144,7 +146,9 @@ def test_real_sqlite_lock_cannot_block_the_next_delivery(monkeypatch, tmp_path):
     asyncio.run(run())
 
 
-def test_consumer_cancel_after_commit_finishes_staging_and_writes(monkeypatch):
+def test_consumer_cancel_after_commit_finishes_staging_and_writes(
+    channels, monkeypatch
+):
     entered, release = threading.Event(), threading.Event()
     persisted = []
 
@@ -154,7 +158,7 @@ def test_consumer_cancel_after_commit_finishes_staging_and_writes(monkeypatch):
         return lambda: persisted.append(args[0])
 
     async def run():
-        async with DictationHarness(monkeypatch) as h, asyncio.timeout(4):
+        async with DictationHarness(monkeypatch, channels) as h, asyncio.timeout(4):
             monkeypatch.setattr(recv_result, "record_finalized_text", stage)
             job = h.start(RecordingMode.POLISH)
             try:

@@ -16,7 +16,7 @@ import comtypes
 
 import keyboard
 from src.infra.config import config as Config
-from src.infra.cosmic import Cosmic
+from src.pipeline.channels import DictationChannels
 from src.infra.gui_output import gui_event
 from src.infra.runtime_logging import log_event
 from src.keyboard.hotkey_timing import SLOW_MS, debug_log
@@ -37,10 +37,11 @@ class _RecordingAction:
 
 
 _record_shortcut_events: queue.SimpleQueue[
-    tuple[RecordingMode, keyboard.KeyboardEvent] | _RecordingAction
+    tuple[RecordingMode, keyboard.KeyboardEvent] | _RecordingAction | None
 ] = queue.SimpleQueue()
 _record_shortcut_worker: threading.Thread | None = None
 _record_shortcut_worker_lock = threading.Lock()
+_worker_closing = False
 
 
 def shortcut_correct(e: keyboard.KeyboardEvent, shortcut: str | None = None) -> bool:
@@ -71,7 +72,7 @@ def finish_task() -> None:
 
 
 def cancel_task() -> None:
-    owner = Cosmic.capture.recording_id
+    owner = controller.channels.capture.recording_id
     if owner is not None:
         controller.cancel(owner)
 
@@ -90,7 +91,7 @@ def _execute(
 
 def toggle_recording(mode: RecordingMode, *, feedback_id: str | None = None) -> None:
     """Native hotkeys arrive as an edge, evaluated on the COM worker."""
-    action = keys.toggle(capturing=Cosmic.capture.active)
+    action = keys.toggle(capturing=controller.channels.capture.active)
     _execute(action, mode, feedback_id=feedback_id)
 
 
@@ -106,7 +107,7 @@ def record_shortcut_handler(
     lag_text = f" lag={event_lag_ms:.1f}ms" if event_lag_ms is not None else ""
     debug_log(
         f"event#{_debug_action_count} type={e.event_type} name={e.name}{lag_text} "
-        f"mode={recording_mode} recording={Cosmic.capture.active}",
+        f"mode={recording_mode} recording={controller.channels.capture.active}",
         force=(event_lag_ms is not None and event_lag_ms >= SLOW_MS),
     )
 
@@ -119,7 +120,7 @@ def record_shortcut_handler(
         return
 
     action = keys.record(
-        recording_mode, e.event_type or "", capturing=Cosmic.capture.active
+        recording_mode, e.event_type or "", capturing=controller.channels.capture.active
     )
     _execute(action, recording_mode)
 
@@ -131,6 +132,8 @@ def _process_record_shortcut_events() -> None:
     try:
         while True:
             item = _record_shortcut_events.get()
+            if item is None:
+                return
             if isinstance(item, _RecordingAction):
                 if not item.completion.set_running_or_notify_cancel():
                     continue
@@ -154,6 +157,8 @@ def _process_record_shortcut_events() -> None:
 def _ensure_record_shortcut_worker() -> None:
     global _record_shortcut_worker
     with _record_shortcut_worker_lock:
+        if _worker_closing:
+            return
         if _record_shortcut_worker is None or not _record_shortcut_worker.is_alive():
             _record_shortcut_worker = threading.Thread(
                 target=_process_record_shortcut_events,
@@ -167,8 +172,25 @@ def queue_recording_action(callback: Callable[[], None]) -> Future[None]:
     """Accept a control action; completion is separate from queue acceptance."""
     _ensure_record_shortcut_worker()
     completion: Future[None] = Future()
-    _record_shortcut_events.put(_RecordingAction(callback, completion))
+    with _record_shortcut_worker_lock:
+        if _worker_closing:
+            completion.cancel()
+        else:
+            _record_shortcut_events.put(_RecordingAction(callback, completion))
     return completion
+
+
+async def shutdown_recording_worker() -> None:
+    """Drain accepted COM actions, including audio restoration, before uninitializing."""
+    global _worker_closing
+    with _record_shortcut_worker_lock:
+        worker = _record_shortcut_worker
+        if not _worker_closing:
+            _worker_closing = True
+            if worker is not None and worker.is_alive():
+                _record_shortcut_events.put(None)
+    while worker is not None and worker.is_alive():
+        await asyncio.sleep(0.01)
 
 
 async def run_recording_action(callback: Callable[[], None]) -> None:
@@ -180,7 +202,7 @@ async def run_recording_action(callback: Callable[[], None]) -> None:
 async def stop_recording() -> None:
     """Restore audio on its COM worker, including a start/finish still in flight."""
     worker = _record_shortcut_worker
-    if Cosmic.capture.active or (worker is not None and worker.is_alive()):
+    if controller.channels.capture.active or (worker is not None and worker.is_alive()):
         completion = asyncio.wrap_future(queue_recording_action(cancel_task))
         try:
             await asyncio.shield(completion)
@@ -192,7 +214,15 @@ async def stop_recording() -> None:
             raise
 
 
-controller = RecordingController(lambda callback: queue_recording_action(callback))
+controller: RecordingController
+
+
+def configure_recording(channels: DictationChannels) -> None:
+    global controller, _worker_closing
+    _worker_closing = False
+    controller = RecordingController(
+        lambda callback: queue_recording_action(callback), channels=channels
+    )
 
 
 def request_abandon_current_task() -> Future[None]:
@@ -200,7 +230,7 @@ def request_abandon_current_task() -> Future[None]:
     owner = controller.signal_abandon()
 
     def restore_audio() -> None:
-        if owner is not None and Cosmic.dictation.owner_id == owner:
+        if owner is not None and controller.channels.dictation.owner_id == owner:
             # Auto-repeat still belongs to the physical press until key-up.
             controller.restore_abandoned(owner)
 
@@ -210,7 +240,9 @@ def request_abandon_current_task() -> Future[None]:
 def _queue_record_shortcut(
     e: keyboard.KeyboardEvent, recording_mode: RecordingMode
 ) -> bool:
-    _record_shortcut_events.put((recording_mode, e))
+    with _record_shortcut_worker_lock:
+        if not _worker_closing:
+            _record_shortcut_events.put((recording_mode, e))
     return False
 
 
@@ -269,7 +301,8 @@ def textbox_context_toggle_handler(e: keyboard.KeyboardEvent) -> None:
 
 def escape_abort_handler(e: keyboard.KeyboardEvent) -> bool:
     action = keys.escape(
-        e.event_type or "", busy=Cosmic.capture.active or Cosmic.dictation.busy
+        e.event_type or "",
+        busy=controller.channels.capture.active or controller.channels.dictation.busy,
     )
     if action is not EscapeAction.CANCEL:
         return action is EscapeAction.PASS
@@ -286,18 +319,35 @@ def escape_abort_handler(e: keyboard.KeyboardEvent) -> bool:
     return False
 
 
+_unbind: list[Callable[[], None]] = []
+
+
+def _bind_key(key: str, callback: Callable, *, suppress: bool) -> None:
+    remove = keyboard.hook_key(key, callback, suppress=suppress)
+    _unbind.append(remove)
+
+
+def unbind_shortcuts() -> None:
+    while _unbind:
+        remove = _unbind.pop()
+        try:
+            remove()
+        except Exception:
+            _LOGGER.exception("解除快捷键绑定失败")
+
+
 def bond_shortcut():
     _ensure_record_shortcut_worker()
     if not native_record_shortcut_matches():
-        keyboard.hook_key(
+        _bind_key(
             Config.speech_recognition_shortcut, _suppress_record_shortcut, suppress=True
         )
     if Config.translation_shortcut_enabled and not native_record_shortcut_matches(
         "f16"
     ):
-        keyboard.hook_key("f16", _suppress_translation_shortcut, suppress=True)
+        _bind_key("f16", _suppress_translation_shortcut, suppress=True)
 
-    keyboard.hook_key("esc", escape_abort_handler, suppress=True)
+    _bind_key("esc", escape_abort_handler, suppress=True)
 
     toggle_shortcut = Config.toggle_textbox_context_shortcut.strip()
     if not toggle_shortcut:
@@ -316,8 +366,6 @@ def bond_shortcut():
         return
 
     try:
-        keyboard.hook_key(
-            toggle_shortcut, textbox_context_toggle_handler, suppress=False
-        )
+        _bind_key(toggle_shortcut, textbox_context_toggle_handler, suppress=False)
     except Exception:
         _LOGGER.exception("绑定文本框上下文快捷键失败")

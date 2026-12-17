@@ -16,9 +16,9 @@ from src.audio.default_input import (
 )
 from src.audio.input_volume import maximize_input_volumes
 from src.audio.level_publisher import notify_level_available, update_latest_level
+from src.audio.recording import AudioCapture
 from src.infra.async_submission import wait_for_completion
 from src.infra.config import config as Config
-from src.infra.cosmic import Cosmic
 from src.infra.state_db import get_app_state, set_app_state
 
 _LOGGER = logging.getLogger("capswriter.audio.stream")
@@ -60,7 +60,8 @@ class InputDevice:
     never acquire the device lock: PortAudio may wait for them during close.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, capture: AudioCapture) -> None:
+        self.capture = capture
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self._shutdown = threading.Event()
@@ -82,7 +83,7 @@ class InputDevice:
         status: sd.CallbackFlags,
         token: object | None,
     ) -> None:
-        capture = Cosmic.capture
+        capture = self.capture
         owner = capture.recording_id
         if owner is None or token is not self._stream_token:
             return
@@ -134,7 +135,7 @@ class InputDevice:
     def stop(self) -> None:
         self._wake.set()
         if not self._lock.acquire(blocking=False):
-            return  # The worker rechecks Cosmic.capture.active after opening the device.
+            return  # The worker rechecks self.capture.active after opening the device.
         try:
             if self.stream is not None and self._running:
                 self._running = False
@@ -226,7 +227,7 @@ class InputDevice:
         if stream is None or self._shutdown.is_set():
             return
         wanted = (
-            Cosmic.capture.active
+            self.capture.active
             or not Config.only_enable_microphones_when_pressed_record_shortcut
         )
         if wanted and not self._running:
@@ -326,7 +327,7 @@ class InputDevice:
                     retry_delay = 0.5
                     # Keep the stream watchdog during a recording and poll if
                     # endpoint notifications could not be registered.
-                    delay = 5.0 if Cosmic.capture.active or not registered else None
+                    delay = 5.0 if self.capture.active or not registered else None
                 except Exception:
                     try:
                         self.close()
@@ -373,13 +374,20 @@ class InputDevice:
             await wait_for_completion(worker)
 
 
-_device = InputDevice()
+_device: InputDevice
+
+
+def configure_input_device(capture: AudioCapture) -> None:
+    """Bind the process audio adapter before starting hooks or device monitoring."""
+    global _device
+    _device = InputDevice(capture)
 
 
 def record_callback(
     indata: np.ndarray, frames: int, time_info, status: sd.CallbackFlags
 ) -> None:
-    _device.accept_block(indata, status, _device._stream_token)
+    device = _device
+    device.accept_block(indata, status, device._stream_token)
 
 
 def stream_close(signum=None, frame=None) -> None:

@@ -5,7 +5,6 @@ import pytest
 
 from src.audio import retry_cache, send_audio
 from src.gui_api import service
-from src.infra.cosmic import Cosmic
 from src.pipeline.dictation import DeliveryOutcome, Phase
 from src.provider.domain import (
     RevisionStability,
@@ -30,9 +29,11 @@ def final(task_id, text, mode=RecordingMode.POLISH):
     )
 
 
-def test_cancel_capture_drains_audio_boundary_before_next_dictation(monkeypatch):
+def test_cancel_capture_drains_audio_boundary_before_next_dictation(
+    channels, monkeypatch
+):
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             first = h.start(RecordingMode.TRANSLATE, cancel_recording=True)
             await h.finish()
             assert first.phase is Phase.CANCELLED
@@ -54,9 +55,11 @@ def test_cancel_capture_drains_audio_boundary_before_next_dictation(monkeypatch)
     asyncio.run(run())
 
 
-def test_cancelled_translation_keeps_previous_success_and_history(monkeypatch):
+def test_cancelled_translation_keeps_previous_success_and_history(
+    channels, monkeypatch
+):
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             saved = h.start(RecordingMode.POLISH)
             await h.finish()
             assert saved.phase is Phase.DELIVERED
@@ -79,9 +82,9 @@ def test_cancelled_translation_keeps_previous_success_and_history(monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["asr", "polish", "translate"])
-def test_cancelled_provider_result_cannot_reach_next_task(monkeypatch, stage):
+def test_cancelled_provider_result_cannot_reach_next_task(channels, monkeypatch, stage):
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             blocked = getattr(h, stage)
             blocked.pause()
             first = h.start(RecordingMode.TRANSLATE)
@@ -125,9 +128,9 @@ def test_cancelled_provider_result_cannot_reach_next_task(monkeypatch, stage):
     asyncio.run(run())
 
 
-def test_only_owner_may_deliver_and_publish(monkeypatch):
+def test_only_owner_may_deliver_and_publish(channels, monkeypatch):
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             h.archive.pause()
             job = h.start(RecordingMode.TRANSLATE)
             await h.inject(final("old", "ignore"))
@@ -164,7 +167,7 @@ def test_only_owner_may_deliver_and_publish(monkeypatch):
 
 
 @pytest.mark.parametrize("reject", [False, True])
-def test_retry_never_started_releases_slot(monkeypatch, tmp_path, reject):
+def test_retry_never_started_releases_slot(channels, monkeypatch, tmp_path, reject):
     from src.audio.retry_request import start_retry
 
     recording = retry_cache.RetryRecording(tmp_path / "test.wav", RecordingMode.POLISH)
@@ -177,20 +180,22 @@ def test_retry_never_started_releases_slot(monkeypatch, tmp_path, reject):
             supervisor = TaskSupervisor()
             await supervisor.shutdown()
             with pytest.raises(RuntimeError, match="no longer accepting"):
-                start_retry("retry", supervisor=supervisor)
+                start_retry("retry", channels=channels, supervisor=supervisor)
         else:
-            task = start_retry("retry")
+            task = start_retry("retry", channels=channels)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        assert not Cosmic.dictation.busy
-        assert Cosmic.dictation.claim(RecordingMode.POLISH)
+        assert not channels.dictation.busy
+        assert channels.dictation.claim(RecordingMode.POLISH)
 
     asyncio.run(run())
 
 
-def test_retry_claim_is_synchronous_and_rejects_pending_delivery(monkeypatch, tmp_path):
-    session = Cosmic.dictation
+def test_retry_claim_is_synchronous_and_rejects_pending_delivery(
+    channels, monkeypatch, tmp_path
+):
+    session = channels.dictation
     recording = retry_cache.RetryRecording(
         tmp_path / "test.wav", RecordingMode.TRANSLATE
     )
@@ -198,7 +203,7 @@ def test_retry_claim_is_synchronous_and_rejects_pending_delivery(monkeypatch, tm
     calls = []
     completed = asyncio.Event()
 
-    async def retry(audio, *, job):
+    async def retry(audio, *, job, channels):
         calls.append((audio, job))
         session.finish_sender(job)
         completed.set()
@@ -206,25 +211,29 @@ def test_retry_claim_is_synchronous_and_rejects_pending_delivery(monkeypatch, tm
     monkeypatch.setattr(send_audio, "retry_latest_audio", retry)
 
     async def run():
-        assert await service._dispatch_command("retry_latest", {}) == {"accepted": True}
+        assert await service._dispatch_command(channels, "retry_latest", {}) == {
+            "accepted": True
+        }
         job = session.current
         assert job and job.mode is RecordingMode.TRANSLATE and job.retry
         with pytest.raises(RuntimeError):
-            await service._dispatch_command("retry_latest", {})
+            await service._dispatch_command(channels, "retry_latest", {})
         await asyncio.wait_for(completed.wait(), 2)
         assert calls == [(recording, job)]
         assert session.busy and not session.transcribing
         with pytest.raises(RuntimeError):
-            await service._dispatch_command("retry_latest", {})
+            await service._dispatch_command(channels, "retry_latest", {})
         session.finish_result(job)
         assert not session.busy
 
     asyncio.run(run())
 
 
-def test_shutdown_is_not_swallowed_when_the_same_job_was_abandoned(monkeypatch):
+def test_shutdown_is_not_swallowed_when_the_same_job_was_abandoned(
+    channels, monkeypatch
+):
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             h.polish.pause()
             job = h.start(RecordingMode.POLISH)
             await h.polish.wait()
@@ -238,7 +247,7 @@ def test_shutdown_is_not_swallowed_when_the_same_job_was_abandoned(monkeypatch):
 
 
 def test_failed_export_still_delivers_and_retries_the_new_recording(
-    monkeypatch, tmp_path
+    channels, monkeypatch, tmp_path
 ):
     from src.audio import recording_archive, recording_copy
     from src.audio.upload import EncodedAudio
@@ -251,7 +260,7 @@ def test_failed_export_still_delivers_and_retries_the_new_recording(
         raise OSError("export volume full")
 
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             monkeypatch.setattr(retry_cache, "RECORDINGS_DIR", tmp_path / "archive")
             monkeypatch.setattr(
                 retry_cache, "_schedule_recording_retention", lambda _: None
@@ -289,11 +298,11 @@ def test_failed_export_still_delivers_and_retries_the_new_recording(
     asyncio.run(run())
 
 
-def test_late_final_result_releases_its_own_preparation(monkeypatch):
+def test_late_final_result_releases_its_own_preparation(channels, monkeypatch):
     from dataclasses import replace
 
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             context = asyncio.create_task(asyncio.sleep(60))
             warmup = asyncio.create_task(asyncio.sleep(60))
             try:
@@ -315,16 +324,18 @@ def test_late_final_result_releases_its_own_preparation(monkeypatch):
     asyncio.run(run())
 
 
-def test_shutdown_drains_archival_after_delivery_and_closes_admission(monkeypatch):
+def test_shutdown_drains_archival_after_delivery_and_closes_admission(
+    channels, monkeypatch
+):
     from src.pipeline.shutdown import shutdown_dictation
 
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             h.archive.pause()
             job = h.start(RecordingMode.TRANSLATE)
             await h.archive.wait()
             await asyncio.wait_for(h.delivery.released.wait(), 2)
-            closing = asyncio.create_task(shutdown_dictation(h.consumer))
+            closing = asyncio.create_task(shutdown_dictation(h.consumer, channels))
             try:
                 await asyncio.sleep(0)
                 assert not closing.done() and h.session.busy
@@ -344,17 +355,17 @@ def test_shutdown_drains_archival_after_delivery_and_closes_admission(monkeypatc
 
 @pytest.mark.parametrize("stage", ["asr", "polish", "translate"])
 def test_shutdown_interrupts_blocked_request_before_stopping_consumer(
-    monkeypatch, stage
+    channels, monkeypatch, stage
 ):
     from src.pipeline.shutdown import shutdown_dictation
 
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             gate = getattr(h, stage)
             gate.pause()
             job = h.start(RecordingMode.TRANSLATE)
             await gate.wait()
-            await asyncio.wait_for(shutdown_dictation(h.consumer), 2)
+            await asyncio.wait_for(shutdown_dictation(h.consumer, channels), 2)
             assert job.phase is Phase.CANCELLED and job.result_done
             assert job.sender is job.archive is job.processor is None
             assert not h.consumer.done() and not h.session.busy
@@ -364,7 +375,7 @@ def test_shutdown_interrupts_blocked_request_before_stopping_consumer(
     asyncio.run(run())
 
 
-def test_shutdown_covers_retry_before_its_first_turn(monkeypatch, tmp_path):
+def test_shutdown_covers_retry_before_its_first_turn(channels, monkeypatch, tmp_path):
     from src.audio.retry_request import start_retry
     from src.pipeline.shutdown import shutdown_dictation
 
@@ -372,12 +383,12 @@ def test_shutdown_covers_retry_before_its_first_turn(monkeypatch, tmp_path):
     monkeypatch.setattr(retry_cache, "get_latest_recording", lambda: recording)
 
     async def run():
-        async with DictationHarness(monkeypatch) as h:
-            retry = start_retry("retry")
+        async with DictationHarness(monkeypatch, channels) as h:
+            retry = start_retry("retry", channels=channels)
             job = h.session.current
             assert job is not None and job.sender is None
             async with asyncio.timeout(2):
-                await shutdown_dictation(h.consumer)
+                await shutdown_dictation(h.consumer, channels)
             assert retry.done() and job.phase is Phase.CANCELLED
             assert not h.session.busy and not h.delivery.commits
 
@@ -386,7 +397,7 @@ def test_shutdown_covers_retry_before_its_first_turn(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("stop_fails", [False, True])
 def test_shutdown_reclaims_final_event_if_consumer_is_gone(
-    monkeypatch, caplog, stop_fails
+    channels, monkeypatch, caplog, stop_fails
 ):
     from dataclasses import replace
     from unittest.mock import AsyncMock
@@ -397,7 +408,7 @@ def test_shutdown_reclaims_final_event_if_consumer_is_gone(
     monkeypatch.setattr("src.pipeline.shutdown.stop_recording", stop)
 
     async def run():
-        async with DictationHarness(monkeypatch) as h:
+        async with DictationHarness(monkeypatch, channels) as h:
             h.consumer.cancel()
             await asyncio.gather(h.consumer, return_exceptions=True)
             job = h.session.claim(RecordingMode.POLISH, retry=True)
@@ -407,7 +418,7 @@ def test_shutdown_reclaims_final_event_if_consumer_is_gone(
                 replace(final(job.task_id, "queued"), polish_prefetch_task=context)
             )
             h.session.finish_sender(job)
-            await asyncio.wait_for(shutdown_dictation(h.consumer), 2)
+            await asyncio.wait_for(shutdown_dictation(h.consumer, channels), 2)
             assert context.cancelled() and job.phase is Phase.CANCELLED
             assert not h.session.busy and not h.stats
             await asyncio.wait_for(h.queue.join(), 1)

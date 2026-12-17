@@ -1,20 +1,5 @@
-from asyncio import AbstractEventLoop, Queue, Task
-from typing import Any
+"""Compatibility state for callers of the legacy no-argument result consumer."""
 
-from src.audio.recording import AudioCapture
-from src.pipeline.dictation import DictationSession
+from src.pipeline.channels import DictationChannels
 
-
-class Cosmic:
-    """Process-local state shared by the recording pipeline."""
-
-    capture = AudioCapture()
-    queue_out: Queue
-    loop: AbstractEventLoop | None = None
-    transcribe_subtitles = False
-    dictation = DictationSession()
-    vision_context: dict[str, Any] = {}
-    vision_context_task: Task[None] | None = None
-    vision_context_last_error: str | None = None
-    active_reflection_task: Task[Any] | None = None
-    reflection_worker_task: Task[Any] | None = None
+Cosmic = DictationChannels()

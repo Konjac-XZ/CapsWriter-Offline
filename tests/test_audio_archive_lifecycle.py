@@ -11,7 +11,6 @@ import pytest
 from src.audio import collection, recording_archive, send_audio
 from src.audio import upload as audio_upload
 from src.audio.events import RecordingOptions
-from src.infra.cosmic import Cosmic
 from src.pipeline.dictation import DictationTask
 from src.pipeline.transcription_state import TranscriptionTaskMachine
 from src.provider.domain import InputMode, ModelRef, ResolvedModel
@@ -36,7 +35,7 @@ def recording_model():
 
 @pytest.mark.parametrize("cancel_stage", ["encoding", "writing"])
 def test_cancelled_transcription_preserves_archive_and_bound_model(
-    monkeypatch, tmp_path, cancel_stage
+    channels, monkeypatch, tmp_path, cancel_stage
 ):
     bound = recording_model()
     write_started = threading.Event()
@@ -70,7 +69,7 @@ def test_cancelled_transcription_preserves_archive_and_bound_model(
             return output_path
 
         now = time.time()
-        monkeypatch.setattr(Cosmic, "queue_out", asyncio.Queue(), raising=False)
+        monkeypatch.setattr(channels, "queue_out", asyncio.Queue(), raising=False)
 
         monkeypatch.setattr(send_audio, "get_tsf_speech_tip_bridge", lambda: Mock())
         monkeypatch.setattr(
@@ -95,9 +94,9 @@ def test_cancelled_transcription_preserves_archive_and_bound_model(
         monkeypatch.setattr(recording_archive, "write_recording_archive", store)
         submit = AsyncMock(return_value=True)
         monkeypatch.setattr(send_audio, "_submit_payload", submit)
-        job = Cosmic.dictation.claim(RecordingMode.POLISH)
+        job = channels.dictation.claim(RecordingMode.POLISH)
         assert job
-        task = asyncio.create_task(send_audio.send_audio(job=job))
+        task = asyncio.create_task(send_audio.send_audio(channels=channels, job=job))
         try:
             await asyncio.wait_for(encoding_started.wait(), 2)
             if cancel_stage == "writing":

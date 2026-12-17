@@ -12,13 +12,11 @@ from typing import cast
 import pytest
 
 from src.infra import state_db
-from src.infra.cosmic import Cosmic
 from src.transcribe.events import RecordingMode
 from src.personalization import reflection
 from src.personalization.reflection import (
     ReflectionSettings,
     _build_reflection_messages,
-    _process_reflection_batch,
     parse_reflection_response,
 )
 from src.personalization.store import (
@@ -34,8 +32,44 @@ from src.polish.providers.base import PolishCompletionResult
 @pytest.fixture(autouse=True)
 def isolate_state_database(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(state_db, "database_path", lambda: tmp_path / "state.db")
-    monkeypatch.setattr(reflection, "_REFLECTION_WAKE_EVENT", None)
-    monkeypatch.setattr(reflection, "_MANUAL_REFLECTION_REQUESTED", False)
+    monkeypatch.setattr(reflection, "_default_service", reflection.ReflectionService())
+
+
+def test_reflection_service_owns_worker_wakeup_and_queue(monkeypatch):
+    running = reflection.ReflectionService()
+    stopped = reflection.ReflectionService()
+    monkeypatch.setattr(
+        reflection, "get_reflection_settings", lambda: ReflectionSettings(enabled=True)
+    )
+    monkeypatch.setattr(
+        reflection, "lease_due_corrections", lambda **kwargs: [_event()]
+    )
+
+    async def exercise():
+        started = asyncio.Event()
+
+        async def process(events, settings):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(running, "process_batch", process)
+        worker = asyncio.create_task(running.run())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            assert running.request_manual() == {"accepted": True, "queued": True}
+            assert stopped.request_manual() == {
+                "accepted": False,
+                "reason": "worker_unavailable",
+            }
+            assert running.snapshot()["phase"] == "processing"
+            assert stopped.snapshot()["phase"] == "starting"
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        assert running.request_manual()["reason"] == "worker_unavailable"
+
+    asyncio.run(exercise())
 
 
 def _event() -> CorrectionEvent:
@@ -291,7 +325,7 @@ def test_process_batch_discards_tip_prefix_truncation_without_provider(monkeypat
         fail_if_provider_is_prepared,
     )
 
-    asyncio.run(_process_reflection_batch(events, ReflectionSettings()))
+    asyncio.run(reflection._default_service.process_batch(events, ReflectionSettings()))
 
     with state_db.connection() as database:
         correction = database.execute(
@@ -359,7 +393,11 @@ def test_process_batch_sends_only_non_truncated_events_to_provider(monkeypatch):
     monkeypatch.setattr(reflection, "apply_reflection_outcomes", fake_apply)
     monkeypatch.setattr(reflection, "record_reflection_run", lambda **_kwargs: None)
 
-    asyncio.run(_process_reflection_batch([truncated, regular], ReflectionSettings()))
+    asyncio.run(
+        reflection._default_service.process_batch(
+            [truncated, regular], ReflectionSettings()
+        )
+    )
 
     assert applied_event_ids == [[truncated.id], [regular.id]]
     assert requested_event_ids == [regular.id]
@@ -452,9 +490,11 @@ def test_reflection_timeout_defaults_to_600_and_is_independent(monkeypatch):
     assert reflection.get_reflection_status_snapshot()["timeout_seconds"] == 600.0
 
 
-def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
+def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(
+    channels, monkeypatch
+):
     lease_options: list[tuple[float, int, bool]] = []
-    assert Cosmic.dictation.claim(RecordingMode.POLISH)
+    assert channels.dictation.claim(RecordingMode.POLISH)
     monkeypatch.setattr(
         reflection,
         "get_reflection_settings",
@@ -489,8 +529,8 @@ def test_manual_reflection_wakes_worker_and_bypasses_settle_delay(monkeypatch):
     assert lease_options == [(30.0, 8, False), (0.0, 8, True)]
 
 
-def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
-    assert Cosmic.dictation.claim(RecordingMode.POLISH)
+def test_process_batch_persists_valid_provider_response(channels, monkeypatch, caplog):
+    assert channels.dictation.claim(RecordingMode.POLISH)
     record_correction(
         session_id="session-1",
         asr_text="Type Skript",
@@ -529,7 +569,7 @@ def test_process_batch_persists_valid_provider_response(monkeypatch, caplog):
 
     with caplog.at_level(logging.INFO):
         asyncio.run(
-            _process_reflection_batch(
+            reflection._default_service.process_batch(
                 events,
                 ReflectionSettings(
                     settle_seconds=0,
@@ -611,7 +651,9 @@ def test_suppressed_proposal_is_not_logged_as_learned(monkeypatch, caplog):
     monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
 
     with caplog.at_level(logging.INFO):
-        asyncio.run(_process_reflection_batch([event], ReflectionSettings()))
+        asyncio.run(
+            reflection._default_service.process_batch([event], ReflectionSettings())
+        )
 
     with state_db.connection() as database:
         correction = database.execute(
@@ -689,7 +731,7 @@ def test_process_batch_runs_eight_single_event_requests_concurrently(monkeypatch
 
     async def exercise() -> None:
         batch = asyncio.create_task(
-            _process_reflection_batch(events, ReflectionSettings())
+            reflection._default_service.process_batch(events, ReflectionSettings())
         )
         await asyncio.wait_for(all_started.wait(), timeout=1)
         release_requests.set()
@@ -712,7 +754,9 @@ def test_process_batch_rejects_more_than_eight_events():
     ]
 
     with pytest.raises(ValueError, match="exceeds max_concurrency"):
-        asyncio.run(_process_reflection_batch(events, ReflectionSettings()))
+        asyncio.run(
+            reflection._default_service.process_batch(events, ReflectionSettings())
+        )
 
 
 def test_cancelling_concurrent_batch_releases_every_event(monkeypatch):
@@ -752,7 +796,7 @@ def test_cancelling_concurrent_batch_releases_every_event(monkeypatch):
 
     async def exercise() -> None:
         batch = asyncio.create_task(
-            _process_reflection_batch(events, ReflectionSettings())
+            reflection._default_service.process_batch(events, ReflectionSettings())
         )
         await asyncio.wait_for(all_started.wait(), timeout=1)
         batch.cancel()
@@ -823,7 +867,7 @@ def test_process_batch_builds_reflection_request_by_model(
     monkeypatch.setattr(reflection, "get_polish_provider", fake_get_provider)
 
     asyncio.run(
-        _process_reflection_batch(
+        reflection._default_service.process_batch(
             events,
             ReflectionSettings(
                 settle_seconds=0,
@@ -871,7 +915,7 @@ def test_process_batch_keeps_invalid_response_retryable(monkeypatch, caplog):
 
     with caplog.at_level(logging.WARNING):
         asyncio.run(
-            _process_reflection_batch(
+            reflection._default_service.process_batch(
                 events,
                 ReflectionSettings(
                     settle_seconds=0,
@@ -927,7 +971,7 @@ def test_request_cancellation_does_not_stop_worker(monkeypatch):
     async def cancelled_batch(events, settings):
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(reflection, "_process_reflection_batch", cancelled_batch)
+    monkeypatch.setattr(reflection._default_service, "process_batch", cancelled_batch)
 
     async def exercise() -> bool:
         worker = asyncio.create_task(reflection.run_reflection_worker())

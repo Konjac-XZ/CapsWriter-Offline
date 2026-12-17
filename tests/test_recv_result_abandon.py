@@ -13,9 +13,11 @@ from tests.support.dictation import DictationHarness
 
 
 @pytest.mark.parametrize("polish", [True, False])
-def test_escape_during_initial_preview_prevents_new_request(monkeypatch, polish):
+def test_escape_during_initial_preview_prevents_new_request(
+    channels, monkeypatch, polish
+):
     async def run():
-        async with DictationHarness(monkeypatch, polish=polish) as h:
+        async with DictationHarness(monkeypatch, channels, polish=polish) as h:
             h.delivery.preview.pause()
             job = h.start(RecordingMode.TRANSLATE)
             await h.delivery.preview.wait()
@@ -32,9 +34,9 @@ def test_escape_during_initial_preview_prevents_new_request(monkeypatch, polish)
 
 
 @pytest.mark.parametrize("rollback", [True, False])
-def test_escape_during_rollback_never_pastes_or_copies(monkeypatch, rollback):
+def test_escape_during_rollback_never_pastes_or_copies(channels, monkeypatch, rollback):
     async def run():
-        async with DictationHarness(monkeypatch, polish=False) as h:
+        async with DictationHarness(monkeypatch, channels, polish=False) as h:
             h.delivery.commit_ok = False
             h.delivery.rollback_ok = rollback
             h.delivery.rollback.pause()
