@@ -116,6 +116,85 @@ def test_model_mode_preferences_are_persisted_per_composite_ref(tmp_path):
     assert reloaded.get_model_mode(second) is InputMode.LIVE_AUDIO
 
 
+def test_final_redecode_is_scoped_to_live_requests_on_dual_mode_models(tmp_path):
+    providers = tmp_path / "providers"
+    providers.mkdir()
+    model_id = "shared"
+    models = {
+        model_id: {
+            "modes": {
+                "live_audio": {"settings": {"model": "realtime-model"}},
+                "file_upload": {"settings": {"model": "file-model"}},
+            }
+        },
+        "file": {"modes": ["file_upload"]},
+        "live": {"modes": ["live_audio"]},
+    }
+    local = ModelRef("local", model_id)
+    remote = ModelRef("remote", model_id)
+    for ref in (local, remote):
+        _write_provider(
+            providers / f"{ref.provider_id}.yaml",
+            _v2_provider(ref.provider_id, "qwen-audio-legacy", models),
+        )
+    manager = ProviderManager(providers)
+    assert manager.get_model_final_redecode(local) is False
+    assert manager.get_model_final_redecode(remote) is False
+    for model, mode in (
+        ("live", InputMode.LIVE_AUDIO),
+        ("file", InputMode.FILE_UPLOAD),
+    ):
+        ref = ModelRef("remote", model)
+        assert manager.get_model_final_redecode(ref) is None
+        assert not manager.set_model_mode(ref, mode, final_redecode=True)
+    assert not manager.set_model_mode(
+        remote, InputMode.FILE_UPLOAD, final_redecode=True
+    )
+    assert manager.set_model_mode(local, InputMode.LIVE_AUDIO)
+    assert manager.resolve_model(local).final_redecode is False
+    assert manager.set_model_mode(remote, InputMode.LIVE_AUDIO, final_redecode=True)
+    live = manager.resolve_model(remote)
+    assert live.final_redecode is True and live.upstream_model == "realtime-model"
+    file = manager.resolve_model(remote, InputMode.FILE_UPLOAD)
+    assert file.final_redecode is None and file.upstream_model == "file-model"
+    assert manager.set_model_mode(remote, InputMode.FILE_UPLOAD)
+    reloaded = ProviderManager(providers)
+    assert reloaded.resolve_model(remote).final_redecode is None
+    assert reloaded.get_model_final_redecode(remote) is True
+    assert reloaded.resolve_model(local).final_redecode is False
+    assert reloaded.set_model_mode(remote, InputMode.LIVE_AUDIO, final_redecode=False)
+    assert reloaded.resolve_model(remote).final_redecode is False
+    assert live.final_redecode is True
+
+
+def test_final_redecode_and_mode_roll_back_together_on_write_failure(
+    tmp_path, monkeypatch
+):
+    providers = tmp_path / "providers"
+    providers.mkdir()
+    _write_provider(
+        providers / "qwen.yaml",
+        _v2_provider(
+            "Qwen", "qwen-audio", {"one": {"modes": ["file_upload", "live_audio"]}}
+        ),
+    )
+    manager = ProviderManager(providers)
+    ref = ModelRef("qwen", "one")
+    saves = []
+
+    def fail_save():
+        saves.append(
+            (manager.get_model_mode(ref), manager.get_model_final_redecode(ref))
+        )
+        return False
+
+    monkeypatch.setattr(manager, "_save_state", fail_save)
+    assert not manager.set_model_mode(ref, InputMode.LIVE_AUDIO, final_redecode=True)
+    assert saves == [(InputMode.LIVE_AUDIO, True)]
+    assert manager.get_model_mode(ref) is InputMode.FILE_UPLOAD
+    assert manager.get_model_final_redecode(ref) is False
+
+
 def test_hidden_or_removed_state_selection_falls_back_to_visible_model(tmp_path):
     config_dir = tmp_path / "providers"
     config_dir.mkdir()

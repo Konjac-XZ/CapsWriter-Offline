@@ -234,6 +234,7 @@ class ResolvedModel:
     input_modes: frozenset[InputMode]
     incremental_output: bool
     settings: Mapping[str, Any]
+    final_redecode: bool | None = None
 
     @classmethod
     def create(

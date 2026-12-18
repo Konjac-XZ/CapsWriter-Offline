@@ -41,6 +41,7 @@ async def transcribe_file(
     upload: FileUpload,
     resolved_model: ResolvedModel,
     machine: TranscriptionTaskMachine,
+    final_redecode: bool = False,
 ) -> TranscriptionResult | None:
     job = machine.job
     task_id = job.task_id
@@ -80,19 +81,20 @@ async def transcribe_file(
     if job.cancelled:
         return None
     submitted_tick = time.monotonic()
-    job.asr_submitted_tick = submitted_tick
+    if not final_redecode or job.asr_submitted_tick is None:
+        job.asr_submitted_tick = submitted_tick
     result = await transcribe_audio(
         io.BytesIO(audio.data),
         audio.mime,
         task_id,
         upload.started_at,
         upload.stopped_at,
-        max_retries,
+        1 if final_redecode else max_retries,
         base_delay,
         context=recognition_context,
         options=build_recognition_options(resolved_model),
         resolved_model=resolved_model,
-        revision_sink=machine.emit_revision,
+        revision_sink=None if final_redecode else machine.emit_revision,
     )
 
     request_ms = (time.monotonic() - submitted_tick) * 1000
@@ -118,6 +120,10 @@ async def transcribe_file(
         )
 
     model_meta = dict(result.model)
+    if final_redecode:
+        model_meta.update(
+            requested_input_mode=InputMode.LIVE_AUDIO.value, final_redecode=True
+        )
     model_meta.update(
         {
             "fell_back": fell_back,

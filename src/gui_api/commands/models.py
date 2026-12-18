@@ -21,6 +21,7 @@ def model_snapshot() -> tuple[dict[str, object] | None, list[dict[str, object]]]
             "input_mode": active.input_mode.value,
             "input_modes": sorted(mode.value for mode in active.input_modes),
             "incremental_output": active.incremental_output,
+            "final_redecode": provider_manager.get_model_final_redecode(active.ref),
         }
     models: list[dict[str, object]] = []
     for info in provider_manager.list_models():
@@ -37,6 +38,7 @@ def model_snapshot() -> tuple[dict[str, object] | None, list[dict[str, object]]]
                 "input_modes": sorted(mode.value for mode in info["input_modes"]),
                 "input_mode": provider_manager.get_model_mode(ref).value,
                 "incremental_output": bool(info["incremental_output"]),
+                "final_redecode": provider_manager.get_model_final_redecode(ref),
                 "active": bool(info["active"]),
             }
         )
@@ -66,7 +68,10 @@ async def handle_set_model_mode(
 ) -> object:
     ref = _model_ref(payload)
     mode = InputMode(str(payload.get("mode", "")))
-    if not provider_manager.set_model_mode(ref, mode):
+    final_redecode = payload.get("final_redecode")
+    if "final_redecode" in payload and not isinstance(final_redecode, bool):
+        raise ValueError("final_redecode must be a boolean")
+    if not provider_manager.set_model_mode(ref, mode, final_redecode=final_redecode):
         raise ValueError(f"cannot set {ref.key} to {mode.value}")
     return {"model": ref.key, "mode": mode.value, "apply_mode": "next_recording"}
 

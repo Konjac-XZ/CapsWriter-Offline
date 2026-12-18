@@ -89,6 +89,15 @@ async def open_recording_session(
 
     task_id = machine.task_id
     resolved_model = provider_manager.resolve_model()
+    if (
+        resolved_model.input_mode is InputMode.LIVE_AUDIO
+        and resolved_model.final_redecode
+        and InputMode.FILE_UPLOAD in resolved_model.input_modes
+    ):
+        # Bind both mode-specific settings before opening the live connection.
+        machine.final_file_model = provider_manager.resolve_model(
+            resolved_model.ref, InputMode.FILE_UPLOAD
+        )
     context_task = asyncio.create_task(
         prefetch_request_context(resolved_model), name=f"request_context:{task_id}"
     )

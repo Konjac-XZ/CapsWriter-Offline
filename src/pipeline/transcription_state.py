@@ -8,9 +8,10 @@ from enum import StrEnum
 from time import monotonic
 from typing import Any, Mapping
 
-from src.pipeline.dictation import DictationTask
+from src.pipeline.dictation import DictationTask, Phase
 from src.provider.domain import (
     CancellationReason,
+    ResolvedModel,
     RevisionStability,
     TranscriptionOutcome,
     TranscriptionResult,
@@ -65,6 +66,7 @@ class TranscriptionTaskMachine:
         self._model = dict(model or {})
         self._state = TranscriptionTaskState.CREATED
         self._last_revision = ""
+        self.final_file_model: ResolvedModel | None = None
         self._first_revision_at: float | None = None
         self._lock = asyncio.Lock()
 
@@ -121,6 +123,18 @@ class TranscriptionTaskMachine:
                     },
                 )
                 return
+            if self.final_file_model is not None:
+                # A provider may revise an earlier word. Keep the displayed
+                # prefix intact until a compatible update or the final result.
+                if (
+                    self.job.phase is not Phase.RECORDING
+                    or len(revision.text) <= len(self._last_revision)
+                    or not revision.text.startswith(self._last_revision)
+                ):
+                    return
+                revision = TranscriptionRevision(
+                    revision.text, RevisionStability.APPEND_ONLY, revision.emitted_at
+                )
             if self._state is TranscriptionTaskState.CREATED:
                 self._state = TranscriptionTaskState.ACTIVE_NO_REVISION
             if (

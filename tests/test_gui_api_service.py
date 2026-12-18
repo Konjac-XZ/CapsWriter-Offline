@@ -51,11 +51,14 @@ class _ProviderManager:
     def get_model_mode(self, _ref):
         return InputMode.LIVE_AUDIO
 
+    def get_model_final_redecode(self, _ref):
+        return None
+
     def set_active_model(self, ref):
         self.selected = ref
         return True
 
-    def set_model_mode(self, _ref, _mode):
+    def set_model_mode(self, _ref, _mode, *, final_redecode=None):
         return True
 
 
@@ -126,6 +129,50 @@ def test_build_service_snapshot_is_versioned_and_content_free(channels, monkeypa
     )
     assert cast(list[dict[str, Any]], snapshot["input_devices"])[0]["selected"] is True
     assert "api_key" not in repr(snapshot).casefold()
+
+
+def test_set_model_mode_updates_both_snapshots_atomically(
+    channels, monkeypatch, tmp_path
+):
+    from src.provider.provider_config import ProviderManager
+
+    providers = tmp_path / "providers"
+    providers.mkdir()
+    (providers / "qwen.yaml").write_text(
+        "name: Qwen\ntype: qwen-audio\nmodels:\n  one:\n    modes: [file_upload, live_audio]\n",
+        encoding="utf-8",
+    )
+    manager = ProviderManager(providers)
+    monkeypatch.setattr(model_commands, "provider_manager", manager)
+    payload = {"provider_id": "qwen", "model_id": "one", "mode": "live_audio"}
+    for value in (True, False):
+        result = asyncio.run(
+            service._dispatch_command(
+                channels, "set_model_mode", {**payload, "final_redecode": value}
+            )
+        )
+        assert result == {
+            "model": "qwen/one",
+            "mode": "live_audio",
+            "apply_mode": "next_recording",
+        }
+        manager.load_providers()
+        active, models = model_commands.model_snapshot()
+        assert active and active["final_redecode"] is value
+        assert models[0]["final_redecode"] is value
+    for invalid in ("false", 1, None):
+        with pytest.raises(ValueError, match="final_redecode must be a boolean"):
+            asyncio.run(
+                service._dispatch_command(
+                    channels, "set_model_mode", {**payload, "final_redecode": invalid}
+                )
+            )
+    asyncio.run(
+        service._dispatch_command(
+            channels, "set_model_mode", {**payload, "mode": "file_upload"}
+        )
+    )
+    assert manager.resolve_model().input_mode is InputMode.FILE_UPLOAD
 
 
 def test_set_session_constraint_returns_persisted_value(channels, monkeypatch):

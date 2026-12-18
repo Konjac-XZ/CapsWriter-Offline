@@ -155,15 +155,15 @@ async def _submit_payload(
 
 @asynccontextmanager
 async def _archiving(
-    job: DictationTask, recording: CapturedRecording, channels: DictationChannels
+    job: DictationTask,
+    recording: CapturedRecording,
+    channels: DictationChannels,
+    file_model: ResolvedModel | None = None,
 ) -> AsyncIterator[asyncio.Task[EncodedAudio]]:
     # Bind the original model when spawning the encoder even if the GUI switches
     # models while a real-time result is already being delivered.
-    with (
-        use_resolved_model(recording.model)
-        if recording.model is not None
-        else nullcontext()
-    ):
+    model = file_model or recording.model
+    with use_resolved_model(model) if model is not None else nullcontext():
         archive = asyncio.create_task(
             prepare_and_archive_recording(
                 audio_concat=recording.audio,
@@ -207,10 +207,85 @@ async def send_audio(*, job: DictationTask, channels: DictationChannels) -> None
         logger.debug(
             "录音已结束 duration_s=%.2f task_id=%s", recording.duration, job.task_id
         )
-        async with _archiving(job, recording, channels) as archive:
+        async with _archiving(
+            job, recording, channels, machine.final_file_model
+        ) as archive:
+            if machine.final_file_model is not None:
+                await _complete_hybrid(
+                    machine, recording, archive, machine.final_file_model
+                )
+                return
             if await _complete_live(machine, recording):
                 return
             await _recognize_file(machine, recording, archive)
+
+
+async def _complete_hybrid(
+    machine: TranscriptionTaskMachine,
+    recording: CapturedRecording,
+    archive: asyncio.Task[EncodedAudio],
+    file_model: ResolvedModel,
+) -> None:
+    """Keep the live result as a backup, publish only one authoritative text."""
+    live = (
+        await finish_stream(recording.streaming_session, machine.task_id)
+        if recording.streaming_session is not None
+        else None
+    )
+    if machine.job.cancelled:
+        return
+    if live is not None and live.outcome is TranscriptionOutcome.CANCELLED:
+        await machine.emit_result(live)
+        return
+
+    try:
+        # Reuse the complete original payload without VAD cuts or speed changes.
+        audio = await asyncio.shield(archive)
+        if machine.job.cancelled:
+            return
+        if not audio.data:
+            raise ValueError("Empty full-recording payload")
+        with use_resolved_model(file_model):
+            result = await transcribe_file(
+                upload=FileUpload(
+                    audio=audio,
+                    started_at=recording.started_at,
+                    stopped_at=recording.stopped_at,
+                    finish_received_at=recording.finish_received_at,
+                    duration=recording.duration,
+                ),
+                resolved_model=file_model,
+                machine=machine,
+                final_redecode=True,
+            )
+    except Exception as exc:
+        if live is None or live.outcome is not TranscriptionOutcome.SUCCESS:
+            raise
+        log_exception(
+            logger,
+            "WARNING",
+            "transcription.final_redecode_failed",
+            "整段重识别异常，保留实时结果",
+            exc,
+            task_id=machine.task_id,
+        )
+        result = live
+    if machine.job.cancelled or result is None:
+        return
+    if (
+        result.outcome in (TranscriptionOutcome.EMPTY, TranscriptionOutcome.FAILURE)
+        and live is not None
+        and live.outcome is TranscriptionOutcome.SUCCESS
+    ):
+        logger.warning(
+            "整段重识别未返回可用文字，保留实时结果 task_id=%s outcome=%s",
+            machine.task_id,
+            result.outcome.value,
+        )
+        result = live
+    await _publish_result(
+        machine, result, recording.stopped_at, recording.duration, recording.duration
+    )
 
 
 async def _complete_live(

@@ -186,6 +186,7 @@ class ProviderManager:
         self.active_provider: Optional[str] = None
         self.active_model: Optional[ModelRef] = None
         self._mode_preferences: dict[str, InputMode] = {}
+        self._final_redecode: dict[str, bool] = {}
         self.load_providers()
 
     def load_providers(self) -> None:
@@ -315,6 +316,7 @@ class ProviderManager:
     def _load_state(self) -> None:
         self.active_model = None
         self._mode_preferences.clear()
+        self._final_redecode.clear()
         if not self.state_path.exists():
             return
         try:
@@ -330,6 +332,9 @@ class ProviderManager:
                 )
             for key, value in (data.get("model_modes") or {}).items():
                 self._mode_preferences[str(key)] = InputMode(str(value))
+            for key, value in (data.get("model_final_redecode") or {}).items():
+                if isinstance(value, bool):
+                    self._final_redecode[str(key)] = value
         except Exception:
             _LOGGER.error(
                 "加载 transcription state 失败: %s", self.state_path, exc_info=True
@@ -391,6 +396,16 @@ class ProviderManager:
             return InputMode.FILE_UPLOAD
         return next(iter(model.input_modes))
 
+    def get_model_final_redecode(self, ref: ModelRef) -> bool | None:
+        """A second, potentially billable request is opt-in for dual-mode models."""
+        model = self.get_model(ref)
+        if (
+            model is None
+            or not {InputMode.LIVE_AUDIO, InputMode.FILE_UPLOAD} <= model.input_modes
+        ):
+            return None
+        return self._final_redecode.get(ref.key, False)
+
     def resolve_model(
         self, ref: Optional[ModelRef] = None, mode: Optional[InputMode] = None
     ) -> ResolvedModel:
@@ -415,6 +430,10 @@ class ProviderManager:
         )
         if resolved.adapter_type != adapter.name():
             resolved = replace(resolved, adapter_type=adapter.name())
+        if resolved.input_mode is InputMode.LIVE_AUDIO:
+            enabled = self.get_model_final_redecode(ref)
+            if enabled is not None:
+                resolved = replace(resolved, final_redecode=enabled)
         return resolved
 
     def get_active_model(self) -> Optional[ResolvedModel]:
@@ -444,24 +463,31 @@ class ProviderManager:
             self.providers[provider_id].enabled = enabled
         return False
 
-    def set_model_mode(self, ref: ModelRef, mode: InputMode) -> bool:
+    def set_model_mode(
+        self, ref: ModelRef, mode: InputMode, *, final_redecode: bool | None = None
+    ) -> bool:
         model = self.get_model(ref)
         if model is None or mode not in model.input_modes:
             return False
-        previous = self._mode_preferences.get(ref.key)
-        self._mode_preferences[ref.key] = mode
+        previous_modes, previous_redecode = self._mode_preferences, self._final_redecode
+        if final_redecode is not None:
+            if (
+                not isinstance(final_redecode, bool)
+                or mode is not InputMode.LIVE_AUDIO
+                or self.get_model_final_redecode(ref) is None
+            ):
+                return False
+            self._final_redecode = {**previous_redecode, ref.key: final_redecode}
+        self._mode_preferences = {**previous_modes, ref.key: mode}
         if self._save_state():
             return True
-        if previous is None:
-            self._mode_preferences.pop(ref.key, None)
-        else:
-            self._mode_preferences[ref.key] = previous
+        self._mode_preferences, self._final_redecode = previous_modes, previous_redecode
         return False
 
     def _save_state(self) -> bool:
         if self.active_model is None:
             return False
-        data = {
+        data: dict[str, Any] = {
             "schema_version": 1,
             "active_model": {
                 "provider_id": self.active_model.provider_id,
@@ -471,6 +497,8 @@ class ProviderManager:
                 key: mode.value for key, mode in sorted(self._mode_preferences.items())
             },
         }
+        if self._final_redecode:
+            data["model_final_redecode"] = self._final_redecode
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             self._atomic_dump(self.state_path, data)

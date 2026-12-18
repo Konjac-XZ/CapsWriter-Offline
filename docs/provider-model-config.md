@@ -13,6 +13,35 @@ Provider IDs are YAML filename stems. Model IDs are keys below `models`. The GUI
 shows `model name · provider name`, so providers may expose models with identical
 display names without making the selection ambiguous.
 
+## Recognition mode
+
+The home page remembers `识别模式` separately for each provider and model.
+Changes apply to the next recording. A model with only one input mode shows
+that mode with the selector disabled.
+
+| Selection | During recording | After release |
+| --- | --- | --- |
+| 文件上传 | Capture audio | Use the model's file endpoint |
+| 实时 | Show live results, including revisions | Use the live result with the existing failure fallback |
+| 实时 + 松键重识别 | Show only extensions of the current preview | Send the entire recording to the same model's file endpoint and publish one final result |
+
+Hybrid mode requires both `live_audio` and `file_upload`. A provider that
+rewrites an earlier word may cause the preview to pause until a compatible
+update arrives. The final file response can replace any part of the preview.
+The upload uses the full recording without pause trimming or acceleration.
+Both passes can incur charges. If the file request fails or returns no text,
+CapsWriter keeps a successful live result. Cancelling suppresses delivery.
+
+The optional `model_final_redecode` map in `config/transcription_state.yaml`
+defaults to false for each model. Hybrid mode saves both preferences together.
+
+```yaml
+model_modes:
+  example/dual: live_audio
+model_final_redecode:
+  example/dual: true
+```
+
 ## Gemini 3.5 Transcribe
 
 Select `Gemini 3.5 Transcribe · Google Gemini` after setting `GEMINI_API_KEY`
