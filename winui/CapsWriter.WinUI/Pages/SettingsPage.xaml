@@ -27,6 +27,32 @@
 
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                 <StackPanel Spacing="12">
+                    <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="后处理模型" />
+                    <Grid ColumnSpacing="18" RowSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock VerticalAlignment="Center" TextLineBounds="Tight"
+                                   Style="{StaticResource BodyStrongTextBlockStyle}" Text="润色模型" />
+                        <ComboBox x:Name="PolishModelComboBox" Grid.Column="1" Width="220"
+                                  VerticalAlignment="Center" IsEnabled="False"
+                                  AutomationProperties.Name="润色模型" PlaceholderText="选择润色模型" />
+                        <TextBlock Grid.Row="1" VerticalAlignment="Center" TextLineBounds="Tight"
+                                   Style="{StaticResource BodyStrongTextBlockStyle}" Text="翻译模型" />
+                        <ComboBox x:Name="TranslationModelComboBox" Grid.Row="1" Grid.Column="1" Width="220"
+                                  VerticalAlignment="Center" IsEnabled="False"
+                                  AutomationProperties.Name="翻译模型" PlaceholderText="选择翻译模型" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+                <StackPanel Spacing="12">
                     <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="快捷操作" />
                     <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>

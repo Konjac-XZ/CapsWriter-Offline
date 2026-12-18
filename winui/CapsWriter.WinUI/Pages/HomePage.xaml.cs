@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text;
+using CapsWriter.Diagnostics;
 using CapsWriter_WinUI.Models;
 using CapsWriter_WinUI.Services;
 using Microsoft.UI.Dispatching;
@@ -26,16 +27,10 @@ public sealed partial class HomePage : Page
     private int _logVersion;
     private int _modelVersion;
     private int _inputVersion;
-    private int _polishVersion;
     private string? _lastSnapshotConstraint;
     private IReadOnlyList<ModelState>? _pendingModelOptions;
     private string? _pendingActiveModelKey;
     private bool _hasPendingModelSnapshot;
-    private string? _pendingPolishModel;
-    private bool _hasPendingPolishModel;
-    private bool _disablePolishModelWhenClosed;
-    private bool _synchronizingPolishModel;
-    private string _currentPolishModel = string.Empty;
     private ScrollViewer? _logScrollViewer;
 
     public ObservableCollection<LogEntry> LogEntries { get; } = [];
@@ -67,16 +62,20 @@ public sealed partial class HomePage : Page
 
     private void Toolbar_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        bool wrap = e.NewSize.Width < 600;
+        const double actionsWidth = 166 + 8 + 4 * 32 + 3 * 8;
+        double modelSpace = e.NewSize.Width - 8 - actionsWidth;
+        bool wrap = modelSpace < 166;
+        ModelColumn.Width = new GridLength(Math.Min(220, wrap ? e.NewSize.Width : modelSpace));
         Grid.SetRow(Actions, wrap ? 1 : 0);
         Grid.SetColumn(Actions, wrap ? 0 : 1);
+        Grid.SetColumnSpan(Actions, wrap ? 2 : 1);
         Actions.Margin = wrap ? new Thickness(0, 8, 0, 0) : new Thickness(8, 0, 0, 0);
-        bool stackButtons = e.NewSize.Width < 300;
+        bool stackButtons = e.NewSize.Width < actionsWidth;
         Grid.SetRow(ActionButtons, stackButtons ? 1 : 0);
         Grid.SetColumn(ActionButtons, stackButtons ? 0 : 1);
     }
 
-    private async void Page_Loaded(object sender, RoutedEventArgs e)
+    private void Page_Loaded(object sender, RoutedEventArgs e)
     {
         if (!_subscribed)
         {
@@ -101,7 +100,6 @@ public sealed partial class HomePage : Page
         {
             ApplySnapshot(snapshot);
         }
-        await RefreshPolishModelAsync();
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
@@ -147,14 +145,10 @@ public sealed partial class HomePage : Page
         });
 
     private void Client_ConnectionStateChanged(object? sender, string state) =>
-        DispatcherQueue.TryEnqueue(async () =>
+        DispatcherQueue.TryEnqueue(() =>
         {
             if (!_subscribed || state != _client.ConnectionState) return;
             UpdateConnectionState();
-            if (state == "运行中")
-            {
-                await RefreshPolishModelAsync();
-            }
         });
 
     private void Client_DailyInputCountChanged(object? sender, int count) =>
@@ -262,9 +256,8 @@ public sealed partial class HomePage : Page
             SessionConstraintBox.IsEnabled = false;
             InputDeviceButton.IsEnabled = false;
             ModelComboBox.IsEnabled = false;
-            RealtimeToggle.IsEnabled = false;
+            RecognitionModeComboBox.IsEnabled = false;
             RetryLatestButton.IsEnabled = false;
-            SetPolishModelEnabled(false);
         }
     }
 
@@ -282,8 +275,7 @@ public sealed partial class HomePage : Page
             ApplyModelPickerSnapshot(snapshot.Models, snapshot.ActiveModel?.Key);
             string? selectedInputId = snapshot.InputDevices.FirstOrDefault(item => item.Selected)?.Id;
             SelectInputDevice(selectedInputId, snapshot.ActiveInputDeviceName);
-            ModelState? active = snapshot.ActiveModel;
-            ApplyRealtimeToggleState(active);
+            ApplyRecognitionMode(snapshot.ActiveModel);
             SetDailyInputCount(snapshot.DailyInputCount);
             DailyDurationText.Text = FormatDuration(snapshot.DailyAudioDurationSeconds);
             DailySubmittedDurationText.Text = FormatDuration(snapshot.DailySubmittedAudioDurationSeconds);
@@ -396,6 +388,7 @@ public sealed partial class HomePage : Page
                 && current.ModelName == incoming.ModelName
                 && current.ProviderName == incoming.ProviderName
                 && current.InputMode == incoming.InputMode
+                && current.FinalRedecode == incoming.FinalRedecode
                 && current.InputModes.SequenceEqual(incoming.InputModes);
         }
         if (unchanged)
@@ -458,129 +451,6 @@ public sealed partial class HomePage : Page
         ModelComboBox.SelectedItem = ModelOptions.FirstOrDefault(model => model.Key == key);
     }
 
-    private async Task RefreshPolishModelAsync()
-    {
-        int version = ++_polishVersion;
-        if (!_client.IsRunning || _client.LastSnapshot is null)
-        {
-            SetPolishModelEnabled(false);
-            return;
-        }
-
-        try
-        {
-            ConfigurationState configuration = await _client.GetConfigurationAsync();
-            if (version != _polishVersion) return;
-            _currentPolishModel = configuration.LlmModel;
-            SelectPolishModel(configuration.LlmModel);
-        }
-        catch (Exception exception)
-        {
-            _client.ReportLocalException(
-                "configuration.polish_model_read_failed",
-                "读取润色模型失败",
-                exception);
-        }
-        finally
-        {
-            if (version == _polishVersion) SetPolishModelEnabled(_client.LastSnapshot is not null);
-        }
-    }
-
-    private async void PolishModelComboBox_SelectionChanged(
-        object sender,
-        SelectionChangedEventArgs e)
-    {
-        if (_synchronizingPolishModel
-            || PolishModelComboBox.SelectedItem is not ComboBoxItem item
-            || item.Tag is not string requested)
-        {
-            return;
-        }
-
-        int version = ++_polishVersion;
-        _pendingPolishModel = null;
-        _hasPendingPolishModel = false;
-        try
-        {
-            string confirmed = await _client.SetLlmModelAsync(requested);
-            if (version != _polishVersion) return;
-            _currentPolishModel = confirmed;
-            SelectPolishModel(confirmed);
-            _client.ReportLocalLog(
-                $"润色模型已切换为 {confirmed}",
-                "INFO",
-                "configuration.polish_model_changed");
-        }
-        catch (Exception exception)
-        {
-            _client.ReportLocalException(
-                "configuration.polish_model_change_failed",
-                "切换润色模型失败",
-                exception);
-            if (version == _polishVersion)
-            {
-                SelectPolishModel(_currentPolishModel);
-                await RefreshPolishModelAsync();
-            }
-        }
-    }
-
-    private void SelectPolishModel(string model)
-    {
-        if (PolishModelComboBox.IsDropDownOpen)
-        {
-            _pendingPolishModel = model;
-            _hasPendingPolishModel = true;
-            return;
-        }
-
-        _pendingPolishModel = null;
-        _hasPendingPolishModel = false;
-        _synchronizingPolishModel = true;
-        try
-        {
-            PolishModelComboBox.SelectedItem = PolishModelComboBox.Items
-                .OfType<ComboBoxItem>()
-                .FirstOrDefault(item => string.Equals(
-                    item.Tag as string,
-                    model,
-                    StringComparison.Ordinal));
-        }
-        finally
-        {
-            _synchronizingPolishModel = false;
-        }
-    }
-
-    private void PolishModelComboBox_DropDownClosed(object sender, object e)
-    {
-        if (_hasPendingPolishModel && _pendingPolishModel is { } model)
-        {
-            _pendingPolishModel = null;
-            _hasPendingPolishModel = false;
-            SelectPolishModel(model);
-        }
-
-        if (_disablePolishModelWhenClosed)
-        {
-            _disablePolishModelWhenClosed = false;
-            PolishModelComboBox.IsEnabled = false;
-        }
-    }
-
-    private void SetPolishModelEnabled(bool enabled)
-    {
-        if (!enabled && PolishModelComboBox.IsDropDownOpen)
-        {
-            _disablePolishModelWhenClosed = true;
-            return;
-        }
-
-        _disablePolishModelWhenClosed = false;
-        PolishModelComboBox.IsEnabled = enabled;
-    }
-
     private void SyncInputDeviceOptions(IReadOnlyList<InputDeviceState> devices)
     {
         if (InputDeviceOptions.Count == devices.Count
@@ -623,27 +493,14 @@ public sealed partial class HomePage : Page
             fullName.Length > 0 ? $"选择麦克风：{fullName}" : "选择麦克风");
     }
 
-    private void ApplyRealtimeToggleState(ModelState? model)
+    private void ApplyRecognitionMode(ModelState? model)
     {
-        bool supportsRealtime = model?.InputModes.Contains("live_audio") == true;
-        bool supportsFile = model?.InputModes.Contains("file_upload") == true;
-        bool canChangeMode = supportsRealtime && supportsFile;
-
-        RealtimeToggle.Visibility = Visibility.Visible;
-        RealtimeToggle.IsEnabled = canChangeMode;
-        RealtimeToggle.IsOn = supportsRealtime
-            && (!supportsFile || model?.InputMode == "live_audio");
-
-        string toolTip = model is null
-            ? "当前没有可用的转录模型"
-            : canChangeMode
-                ? "切换实时音频或录音结束后上传文件"
-                : supportsRealtime
-                    ? "当前模型仅支持实时音频，无法切换为文件上传"
-                    : supportsFile
-                        ? "当前模型仅支持文件上传，无法切换为实时音频"
-                        : "当前模型没有可用的音频输入模式";
-        ToolTipService.SetToolTip(RealtimeToggle, toolTip);
+        var options = RecognitionModeOption.ForModel(model?.InputModes, model?.FinalRedecode);
+        RecognitionModeComboBox.ItemsSource = options;
+        RecognitionModeComboBox.IsEnabled = options.Count > 1;
+        RecognitionModeComboBox.SelectedItem = options.FirstOrDefault(
+            option => option.Matches(model?.InputMode, model?.FinalRedecode))
+            ?? options.FirstOrDefault();
     }
 
     private void ClearLog()
@@ -752,23 +609,24 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private async void RealtimeToggle_Toggled(object sender, RoutedEventArgs e)
+    private async void RecognitionModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_applyingSnapshot
-            || !RealtimeToggle.IsEnabled
+            || !RecognitionModeComboBox.IsEnabled
+            || RecognitionModeComboBox.SelectedItem is not RecognitionModeOption option
             || ModelComboBox.SelectedItem is not ModelState model)
         {
             return;
         }
         try
         {
-            await _client.SetModelModeAsync(model, RealtimeToggle.IsOn ? "live_audio" : "file_upload");
+            await _client.SetModelModeAsync(model, option);
         }
         catch (Exception exception)
         {
             _client.ReportLocalException(
                 "configuration.mode_switch_failed",
-                "切换音频模式失败",
+                "切换识别模式失败",
                 exception);
             if (_client.LastSnapshot is { } snapshot)
             {

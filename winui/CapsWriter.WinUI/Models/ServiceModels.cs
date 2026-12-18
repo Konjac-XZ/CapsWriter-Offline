@@ -132,6 +132,9 @@ public sealed class ModelState
     [JsonPropertyName("input_modes")]
     public List<string> InputModes { get; set; } = [];
 
+    [JsonPropertyName("final_redecode")]
+    public bool? FinalRedecode { get; set; }
+
     [JsonPropertyName("active")]
     public bool Active { get; set; }
 
@@ -509,6 +512,9 @@ public sealed class ConfigurationState
 
     [JsonPropertyName("llm_model")]
     public string LlmModel { get; init; } = string.Empty;
+
+    [JsonPropertyName("translation_model")]
+    public string TranslationModel { get; init; } = string.Empty;
 
     [JsonPropertyName("llm_enabled")]
     public bool LlmEnabled { get; init; }

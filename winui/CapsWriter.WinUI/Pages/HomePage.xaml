@@ -263,45 +263,18 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
             <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="ModelColumn" Width="220" />
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <Grid ColumnSpacing="8">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <ComboBox
-                    x:Name="PolishModelComboBox"
-                    HorizontalAlignment="Stretch"
-                    Header="润色模型"
-                    DropDownClosed="PolishModelComboBox_DropDownClosed"
-                    IsEnabled="False"
-                    PlaceholderText="选择润色模型"
-                    SelectionChanged="PolishModelComboBox_SelectionChanged">
-                    <ComboBoxItem Content="GPT 6 Luna" Tag="openai/gpt-6-luna" />
-                    <ComboBoxItem Content="Claude Haiku 5.5" Tag="openai/claude-haiku-5-5" />
-                    <ComboBoxItem Content="Gemini 3.5 Flash Lite" Tag="openai/gemini-3.5-flash-lite" />
-                    <ComboBoxItem Content="DeepSeek Flash" Tag="openai/deepseek-flash" />
-                    <ComboBoxItem Content="Qwen 3.8 Flash" Tag="openai/qwen3.8-flash" />
-                    <ComboBoxItem Content="Qwen 3.6 Flash" Tag="openai/qwen3.6-flash" />
-                    <ComboBoxItem Content="Seed 2.0 Lite" Tag="openai/doubao-seed-2-0-lite-260428" />
-                    <ComboBoxItem Content="MiMo V2.6 Pro" Tag="openai/mimo-v2.6-pro" />
-                    <ComboBoxItem Content="MiMo V2.6 Flash" Tag="openai/mimo-v2.6-flash" />
-                    <ComboBoxItem Content="MiMo V2.5 Pro" Tag="openai/mimo-v2.5-pro" />
-                    <ComboBoxItem Content="MiMo V2.5" Tag="openai/mimo-v2.5" />
-                </ComboBox>
-                <ComboBox
-                    x:Name="ModelComboBox"
-                    IsEnabled="False"
-                    Grid.Column="1"
-                    HorizontalAlignment="Stretch"
-                    Header="转录模型"
-                    DropDownClosed="ModelComboBox_DropDownClosed"
-                    ItemTemplateSelector="{StaticResource ModelComboBoxTemplateSelector}"
-                    PlaceholderText="选择转录模型"
-                    SelectionChanged="ModelComboBox_SelectionChanged" />
-            </Grid>
+            <ComboBox
+                x:Name="ModelComboBox"
+                IsEnabled="False"
+                HorizontalAlignment="Stretch"
+                Header="转录模型"
+                DropDownClosed="ModelComboBox_DropDownClosed"
+                ItemTemplateSelector="{StaticResource ModelComboBoxTemplateSelector}"
+                PlaceholderText="选择转录模型"
+                SelectionChanged="ModelComboBox_SelectionChanged" />
             <Grid x:Name="Actions" Grid.Column="1" Margin="8,0,0,0" ColumnSpacing="8">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -311,14 +284,15 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <ToggleSwitch
-                    x:Name="RealtimeToggle"
+                <ComboBox
+                    x:Name="RecognitionModeComboBox"
+                    Width="166"
+                    HorizontalAlignment="Left"
                     VerticalAlignment="Bottom"
-                    Header="流式音频"
+                    Header="识别模式"
                     IsEnabled="False"
-                    OffContent="文件"
-                    OnContent="实时"
-                    Toggled="RealtimeToggle_Toggled" />
+                    DisplayMemberPath="Label"
+                    SelectionChanged="RecognitionModeComboBox_SelectionChanged" />
                 <StackPanel x:Name="ActionButtons" Grid.Column="1" Orientation="Horizontal"
                             HorizontalAlignment="Right" VerticalAlignment="Bottom" Spacing="8">
                     <Button

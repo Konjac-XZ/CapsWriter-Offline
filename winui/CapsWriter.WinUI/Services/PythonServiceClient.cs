@@ -575,21 +575,13 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public Task<JsonElement> SetTranslationPromptAsync(string text, CancellationToken cancellationToken = default) =>
         SendCommandAsync("set_translation_prompt", new { text }, cancellationToken);
 
-    public async Task<string> SetLlmModelAsync(
+    public async Task<string> SetPostprocessingModelAsync(
+        PostprocessingModelSetting setting,
         string model,
         CancellationToken cancellationToken = default)
     {
-        JsonElement result = await SendCommandAsync(
-            "set_llm_model",
-            new { model },
-            cancellationToken);
-        if (!result.TryGetProperty("model", out JsonElement confirmed)
-            || confirmed.ValueKind != JsonValueKind.String
-            || string.IsNullOrWhiteSpace(confirmed.GetString()))
-        {
-            throw new InvalidDataException("Python 后端返回了无效的润色模型");
-        }
-        return confirmed.GetString()!;
+        JsonElement result = await SendCommandAsync(setting.Command, new { model }, cancellationToken);
+        return setting.ReadConfirmation(result, model);
     }
 
     public Task<JsonElement> SetContextSettingAsync(
@@ -604,11 +596,11 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public Task<JsonElement> SetModelModeAsync(
         ModelState model,
-        string mode,
+        RecognitionModeOption option,
         CancellationToken cancellationToken = default) =>
         SendCommandAsync(
             "set_model_mode",
-            new { provider_id = model.ProviderId, model_id = model.ModelId, mode },
+            option.CommandArguments(model.ProviderId, model.ModelId),
             cancellationToken);
 
     public Task<JsonElement> RetryLatestAsync(CancellationToken cancellationToken = default) =>

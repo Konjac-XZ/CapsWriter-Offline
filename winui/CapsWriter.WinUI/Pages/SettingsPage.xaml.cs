@@ -10,6 +10,8 @@ namespace CapsWriter_WinUI.Pages;
 public sealed partial class SettingsPage : Page
 {
     private readonly PythonServiceClient _client;
+    private readonly ModelPicker _polish;
+    private readonly ModelPicker _translation;
     private readonly LightingEffectsSettings _lighting;
     private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromSeconds(4) };
     private ScreenGlowOverlay? _preview;
@@ -32,6 +34,8 @@ public sealed partial class SettingsPage : Page
         _lighting = ((App)Application.Current).LightingEffects;
         InitializeComponent();
         _client = ((App)Application.Current).ServiceClient;
+        _polish = new(PolishModelComboBox, PostprocessingModelSetting.Polish, SaveModelAsync);
+        _translation = new(TranslationModelComboBox, PostprocessingModelSetting.Translation, SaveModelAsync);
         _previewTimer.Tick += (_, _) => EndLightingPreview();
         SynchronizeLighting();
     }
@@ -40,7 +44,7 @@ public sealed partial class SettingsPage : Page
     {
         _client.ConnectionStateChanged += Client_ConnectionStateChanged;
         await RefreshLogLevelAsync(showError: false);
-        await RefreshTrimLongPausesAsync(showError: false);
+        await RefreshConfigurationAsync(showError: false);
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
@@ -49,6 +53,7 @@ public sealed partial class SettingsPage : Page
         _preview?.Dispose();
         _preview = null;
         _client.ConnectionStateChanged -= Client_ConnectionStateChanged;
+        DisableModelPickers();
     }
 
     private void SynchronizeLighting()
@@ -152,13 +157,15 @@ public sealed partial class SettingsPage : Page
     private void Client_ConnectionStateChanged(object? sender, string state) =>
         DispatcherQueue.TryEnqueue(async () =>
         {
-            if (_client.IsRunning)
+            if (!IsLoaded || state != _client.ConnectionState) return;
+            if (_client.IsRunning && _client.LastSnapshot is not null)
             {
                 await RefreshLogLevelAsync(showError: false);
-                await RefreshTrimLongPausesAsync(showError: false);
+                await RefreshConfigurationAsync(showError: false);
             }
             else
             {
+                DisableModelPickers();
                 GuiLogLevelComboBox.IsEnabled = false;
                 FileLogLevelComboBox.IsEnabled = false;
                 PostprocessingControls.IsEnabled = false;
@@ -171,7 +178,7 @@ public sealed partial class SettingsPage : Page
         {
             await Task.WhenAll(
                 RefreshLogLevelAsync(showError: true),
-                RefreshTrimLongPausesAsync(showError: true));
+                RefreshConfigurationAsync(showError: true));
         }
         catch (Exception exception)
         {
@@ -180,6 +187,109 @@ public sealed partial class SettingsPage : Page
                 "刷新设置信息失败",
                 exception);
             ShowStatus($"刷新失败（事件 {eventId}）", InfoBarSeverity.Error);
+        }
+    }
+
+    private sealed class ModelPicker
+    {
+        private readonly ComboBox _box;
+        private bool _synchronizing;
+        private bool _disableOnClose;
+        private string? _pending;
+
+        public PostprocessingModelSetting Setting { get; }
+        public int Version { get; private set; }
+        public string Current { get; private set; } = string.Empty;
+
+        public ModelPicker(ComboBox box, PostprocessingModelSetting setting,
+            Func<ModelPicker, string, Task> save)
+        {
+            _box = box;
+            Setting = setting;
+            foreach (var (label, model) in setting.Choices)
+                box.Items.Add(new ComboBoxItem { Content = label, Tag = model });
+
+            box.SelectionChanged += async (_, _) =>
+            {
+                if (_synchronizing || !box.IsEnabled || _disableOnClose
+                    || box.SelectedItem is not ComboBoxItem { Tag: string requested })
+                    return;
+                Version++;
+                _pending = null;
+                await save(this, requested);
+            };
+            box.DropDownClosed += (_, _) =>
+            {
+                if (_pending is { } model) Select(model);
+                if (_disableOnClose) Disable();
+            };
+        }
+
+        public void Disable()
+        {
+            Version++;
+            _pending = null;
+            _disableOnClose = _box.IsDropDownOpen;
+            if (!_disableOnClose) _box.IsEnabled = false;
+        }
+
+        public void Select(string model)
+        {
+            Current = model;
+            _disableOnClose = false;
+            _box.IsEnabled = true;
+            if (_box.IsDropDownOpen)
+            {
+                _pending = model;
+                return;
+            }
+
+            _pending = null;
+            _synchronizing = true;
+            try
+            {
+                _box.SelectedItem = _box.Items.OfType<ComboBoxItem>()
+                    .FirstOrDefault(item => item.Tag as string == model);
+            }
+            finally
+            {
+                _synchronizing = false;
+            }
+        }
+    }
+
+    private void DisableModelPickers()
+    {
+        _polish.Disable();
+        _translation.Disable();
+    }
+
+    private async Task SaveModelAsync(ModelPicker picker, string requested)
+    {
+        int version = picker.Version;
+        var setting = picker.Setting;
+        try
+        {
+            string confirmed = await _client.SetPostprocessingModelAsync(setting, requested);
+            if (version != picker.Version) return;
+            picker.Select(confirmed);
+            string selection = confirmed.Length == 0 ? "跟随润色模型" : confirmed;
+            _client.ReportLocalLog(
+                $"{setting.Label}已切换为 {selection}",
+                "INFO",
+                $"configuration.{setting.LogKey}_changed");
+        }
+        catch (Exception exception)
+        {
+            string message = $"切换{setting.Label}失败";
+            _client.ReportLocalException(
+                $"configuration.{setting.LogKey}_change_failed", message, exception);
+            if (version == picker.Version)
+            {
+                picker.Select(picker.Current);
+                ShowStatus(message, InfoBarSeverity.Error);
+                await RefreshConfigurationAsync(showError: false);
+            }
         }
     }
 
@@ -196,19 +306,24 @@ public sealed partial class SettingsPage : Page
         PostprocessingControls.IsEnabled = _trimSettingLoaded && !_trimRequestInFlight && _client.IsRunning;
     }
 
-    private async Task RefreshTrimLongPausesAsync(bool showError)
+    private async Task RefreshConfigurationAsync(bool showError)
     {
         if (_trimRequestInFlight) return;
-        if (!_client.IsRunning)
+        if (!_client.IsRunning || _client.LastSnapshot is null)
         {
+            DisableModelPickers();
             PostprocessingControls.IsEnabled = false;
             return;
         }
+        int polishVersion = _polish.Version;
+        int translationVersion = _translation.Version;
         _trimRequestInFlight = true;
         PostprocessingControls.IsEnabled = false;
         try
         {
             ConfigurationState configuration = await _client.GetConfigurationAsync();
+            if (polishVersion == _polish.Version) _polish.Select(configuration.LlmModel);
+            if (translationVersion == _translation.Version) _translation.Select(configuration.TranslationModel);
             _trimLongPauses = configuration.TrimLongPauses;
             _postprocessing = configuration;
             _trimSettingLoaded = true;
@@ -216,8 +331,8 @@ public sealed partial class SettingsPage : Page
         catch (Exception exception)
         {
             _trimSettingLoaded = false;
-            _client.ReportLocalException("settings.trim_read_failed", "读取缩短长停顿设置失败", exception);
-            if (showError) ShowStatus("读取缩短长停顿设置失败", InfoBarSeverity.Error);
+            _client.ReportLocalException("settings.configuration_read_failed", "读取后处理设置失败", exception);
+            if (showError) ShowStatus("读取后处理设置失败", InfoBarSeverity.Error);
         }
         finally
         {
