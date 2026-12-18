@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Text;
 using CapsWriter_WinUI.Models;
 using CapsWriter_WinUI.Services;
 using Microsoft.UI.Dispatching;
@@ -21,9 +22,12 @@ public sealed partial class HomePage : Page
     private bool _subscribed;
     private bool _applyingSnapshot;
     private bool _constraintDirty;
+    private int _constraintVersion;
+    private int _logVersion;
+    private int _modelVersion;
+    private int _inputVersion;
+    private int _polishVersion;
     private string? _lastSnapshotConstraint;
-    private string? _requestedModelKey;
-    private string? _requestedInputDeviceId;
     private IReadOnlyList<ModelState>? _pendingModelOptions;
     private string? _pendingActiveModelKey;
     private bool _hasPendingModelSnapshot;
@@ -31,7 +35,6 @@ public sealed partial class HomePage : Page
     private bool _hasPendingPolishModel;
     private bool _disablePolishModelWhenClosed;
     private bool _synchronizingPolishModel;
-    private bool _polishModelRequestInFlight;
     private string _currentPolishModel = string.Empty;
     private ScrollViewer? _logScrollViewer;
 
@@ -51,6 +54,28 @@ public sealed partial class HomePage : Page
         _constraintTimer.Tick += ConstraintTimer_Tick;
     }
 
+    private void Monitor_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        bool stacked = MonitorScroll.ActualWidth < 520;
+        Grid.SetRow(StatusCard, stacked ? 1 : 0);
+        Grid.SetColumn(StatusCard, stacked ? 0 : 1);
+        StatusCard.Width = stacked ? double.NaN : 242;
+        StatusCard.Margin = stacked ? new Thickness(0, 10, 0, 0) : new Thickness(10, 0, 0, 0);
+        // Bound the virtualized log even when the outer viewer needs to scroll.
+        LogCard.Height = Math.Max(160, MonitorScroll.ActualHeight - DetailsGrid.ActualHeight - 10);
+    }
+
+    private void Toolbar_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        bool wrap = e.NewSize.Width < 600;
+        Grid.SetRow(Actions, wrap ? 1 : 0);
+        Grid.SetColumn(Actions, wrap ? 0 : 1);
+        Actions.Margin = wrap ? new Thickness(0, 8, 0, 0) : new Thickness(8, 0, 0, 0);
+        bool stackButtons = e.NewSize.Width < 300;
+        Grid.SetRow(ActionButtons, stackButtons ? 1 : 0);
+        Grid.SetColumn(ActionButtons, stackButtons ? 0 : 1);
+    }
+
     private async void Page_Loaded(object sender, RoutedEventArgs e)
     {
         if (!_subscribed)
@@ -63,7 +88,9 @@ public sealed partial class HomePage : Page
             _audioPlayer.PlaybackFailed += AudioPlayer_PlaybackFailed;
             _subscribed = true;
         }
-        SetLogAreaState(_client.ConnectionState);
+        UpdateConnectionState();
+        SetPlaybackState(_audioPlayer.IsPlaying);
+        LogEntries.Clear();
         foreach (LogEntry entry in _client.RecentLogs)
         {
             AddLogEntry(entry);
@@ -95,26 +122,38 @@ public sealed partial class HomePage : Page
         _audioPlayer.PlaybackStateChanged -= AudioPlayer_PlaybackStateChanged;
         _audioPlayer.PlaybackFailed -= AudioPlayer_PlaybackFailed;
         _subscribed = false;
+        _logVersion++;
     }
 
-    private void Client_LogReceived(object? sender, LogEntry entry) =>
-        DispatcherQueue.TryEnqueue(() => AddLogEntry(entry));
+    private void Client_LogReceived(object? sender, LogEntry entry)
+    {
+        int version = Volatile.Read(ref _logVersion);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_subscribed && version == _logVersion)
+            {
+                AddLogEntry(entry);
+            }
+        });
+    }
 
     private void Client_SnapshotReceived(object? sender, ServiceSnapshot snapshot) =>
-        DispatcherQueue.TryEnqueue(() => ApplySnapshot(snapshot));
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_subscribed && ReferenceEquals(snapshot, _client.LastSnapshot))
+            {
+                ApplySnapshot(snapshot);
+            }
+        });
 
     private void Client_ConnectionStateChanged(object? sender, string state) =>
         DispatcherQueue.TryEnqueue(async () =>
         {
-            SetLogAreaState(state);
-            InputDeviceButton.IsEnabled = _client.IsRunning && InputDeviceOptions.Count > 0;
-            if (_client.IsRunning)
+            if (!_subscribed || state != _client.ConnectionState) return;
+            UpdateConnectionState();
+            if (state == "运行中")
             {
                 await RefreshPolishModelAsync();
-            }
-            else
-            {
-                SetPolishModelEnabled(false);
             }
         });
 
@@ -122,11 +161,13 @@ public sealed partial class HomePage : Page
         DispatcherQueue.TryEnqueue(() => SetDailyInputCount(count));
 
     private void AudioPlayer_PlaybackStateChanged(object? sender, bool playing) =>
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            PlaybackIcon.Glyph = playing ? PauseGlyph : PlayGlyph;
-            ToolTipService.SetToolTip(PlaybackButton, playing ? "停止播放" : "播放最近录音");
-        });
+        DispatcherQueue.TryEnqueue(() => SetPlaybackState(playing));
+
+    private void SetPlaybackState(bool playing)
+    {
+        PlaybackIcon.Glyph = playing ? PauseGlyph : PlayGlyph;
+        ToolTipService.SetToolTip(PlaybackButton, playing ? "停止播放" : "播放最近录音");
+    }
 
     private void AudioPlayer_PlaybackFailed(object? sender, string message) =>
         DispatcherQueue.TryEnqueue(() =>
@@ -211,13 +252,20 @@ public sealed partial class HomePage : Page
         return null;
     }
 
-    private void SetLogAreaState(string state)
+    private void UpdateConnectionState()
     {
-        bool showLogs = state == "运行中";
-        LogHeader.Visibility = showLogs ? Visibility.Visible : Visibility.Collapsed;
-        LogList.Visibility = showLogs ? Visibility.Visible : Visibility.Collapsed;
-        LogStatusText.Text = state;
-        LogStatusText.Visibility = showLogs ? Visibility.Collapsed : Visibility.Visible;
+        string state = _client.ConnectionState;
+        LogStatusText.Text = state == "运行中" ? string.Empty : state;
+        ToolTipService.SetToolTip(LogStatusText, LogStatusText.Text);
+        if (_client.LastSnapshot is null)
+        {
+            SessionConstraintBox.IsEnabled = false;
+            InputDeviceButton.IsEnabled = false;
+            ModelComboBox.IsEnabled = false;
+            RealtimeToggle.IsEnabled = false;
+            RetryLatestButton.IsEnabled = false;
+            SetPolishModelEnabled(false);
+        }
     }
 
     private void ApplySnapshot(ServiceSnapshot snapshot)
@@ -229,20 +277,11 @@ public sealed partial class HomePage : Page
                 && !snapshot.Service.Transcribing;
 
             SyncInputDeviceOptions(snapshot.InputDevices);
-            string? activeModelKey = snapshot.ActiveModel?.Key;
-            if (_requestedModelKey == activeModelKey)
-            {
-                _requestedModelKey = null;
-            }
-            ApplyModelPickerSnapshot(snapshot.Models, _requestedModelKey ?? activeModelKey);
+            InputDeviceButton.IsEnabled = InputDeviceOptions.Count > 0;
+            ModelComboBox.IsEnabled = snapshot.Models.Count > 0;
+            ApplyModelPickerSnapshot(snapshot.Models, snapshot.ActiveModel?.Key);
             string? selectedInputId = snapshot.InputDevices.FirstOrDefault(item => item.Selected)?.Id;
-            if (_requestedInputDeviceId == selectedInputId)
-            {
-                _requestedInputDeviceId = null;
-            }
-            SelectInputDevice(
-                _requestedInputDeviceId ?? selectedInputId,
-                snapshot.ActiveInputDeviceName);
+            SelectInputDevice(selectedInputId, snapshot.ActiveInputDeviceName);
             ModelState? active = snapshot.ActiveModel;
             ApplyRealtimeToggleState(active);
             SetDailyInputCount(snapshot.DailyInputCount);
@@ -254,9 +293,9 @@ public sealed partial class HomePage : Page
             TranscriptionTtftText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.TranscriptionTtftMs);
             PolishTtftText.Text = FormatMilliseconds(snapshot.LatestRequestMetrics.PolishTtftMs);
 
+            SessionConstraintBox.IsEnabled = true;
             if (!_constraintDirty && SessionConstraintBox.FocusState == FocusState.Unfocused)
             {
-                _lastSnapshotConstraint = snapshot.SessionConstraint;
                 if (!string.Equals(
                         SessionConstraintBox.Text,
                         snapshot.SessionConstraint,
@@ -264,6 +303,7 @@ public sealed partial class HomePage : Page
                 {
                     SessionConstraintBox.Text = snapshot.SessionConstraint;
                 }
+                _lastSnapshotConstraint = SessionConstraintBox.Text;
                 bool hasConstraint = !string.IsNullOrWhiteSpace(snapshot.SessionConstraint);
                 SetConstraintState(hasConstraint ? "已生效" : "未设置", hasConstraint);
             }
@@ -293,19 +333,35 @@ public sealed partial class HomePage : Page
             return;
         }
         _constraintDirty = true;
-        SetConstraintState("待应用");
+        _constraintVersion++;
         _constraintTimer.Stop();
+        // Python slices Unicode code points, whereas MaxLength counts UTF-16 units.
+        if (SessionConstraintBox.Text.EnumerateRunes().Count() > 8000)
+        {
+            SetConstraintState("超过 8000 字");
+            return;
+        }
+        SetConstraintState("待应用");
         _constraintTimer.Start();
     }
 
     private async void ConstraintTimer_Tick(DispatcherQueueTimer sender, object args)
     {
+        int version = _constraintVersion;
+        string text = SessionConstraintBox.Text;
         try
         {
             SetConstraintState("正在应用…");
-            await _client.SetSessionConstraintAsync(SessionConstraintBox.Text);
+            var result = await _client.SetSessionConstraintAsync(text);
+            if (version != _constraintVersion || text != SessionConstraintBox.Text) return;
+            string? confirmed = result.GetProperty("session_constraint").GetString();
+            if (confirmed != text.Trim())
+            {
+                throw new InvalidDataException("任务指示与后端确认值不一致");
+            }
+            _lastSnapshotConstraint = text;
             _constraintDirty = false;
-            bool hasConstraint = !string.IsNullOrWhiteSpace(SessionConstraintBox.Text);
+            bool hasConstraint = !string.IsNullOrWhiteSpace(confirmed);
             SetConstraintState(hasConstraint ? "已生效" : "未设置", hasConstraint);
         }
         catch (Exception exception)
@@ -314,7 +370,10 @@ public sealed partial class HomePage : Page
                 "configuration.session_constraint_failed",
                 "应用会话约束失败",
                 exception);
-            SetConstraintState($"应用失败（事件 {eventId}）");
+            if (version == _constraintVersion && text == SessionConstraintBox.Text)
+            {
+                SetConstraintState($"应用失败（事件 {eventId}）");
+            }
         }
     }
 
@@ -401,20 +460,17 @@ public sealed partial class HomePage : Page
 
     private async Task RefreshPolishModelAsync()
     {
-        if (_polishModelRequestInFlight)
-        {
-            return;
-        }
-        if (!_client.IsRunning)
+        int version = ++_polishVersion;
+        if (!_client.IsRunning || _client.LastSnapshot is null)
         {
             SetPolishModelEnabled(false);
             return;
         }
 
-        SetPolishModelBusy(true);
         try
         {
             ConfigurationState configuration = await _client.GetConfigurationAsync();
+            if (version != _polishVersion) return;
             _currentPolishModel = configuration.LlmModel;
             SelectPolishModel(configuration.LlmModel);
         }
@@ -427,7 +483,7 @@ public sealed partial class HomePage : Page
         }
         finally
         {
-            SetPolishModelBusy(false);
+            if (version == _polishVersion) SetPolishModelEnabled(_client.LastSnapshot is not null);
         }
     }
 
@@ -436,19 +492,19 @@ public sealed partial class HomePage : Page
         SelectionChangedEventArgs e)
     {
         if (_synchronizingPolishModel
-            || _polishModelRequestInFlight
             || PolishModelComboBox.SelectedItem is not ComboBoxItem item
-            || item.Tag is not string requested
-            || string.Equals(requested, _currentPolishModel, StringComparison.Ordinal))
+            || item.Tag is not string requested)
         {
             return;
         }
 
-        string previous = _currentPolishModel;
-        SetPolishModelBusy(true);
+        int version = ++_polishVersion;
+        _pendingPolishModel = null;
+        _hasPendingPolishModel = false;
         try
         {
             string confirmed = await _client.SetLlmModelAsync(requested);
+            if (version != _polishVersion) return;
             _currentPolishModel = confirmed;
             SelectPolishModel(confirmed);
             _client.ReportLocalLog(
@@ -458,15 +514,15 @@ public sealed partial class HomePage : Page
         }
         catch (Exception exception)
         {
-            SelectPolishModel(previous);
             _client.ReportLocalException(
                 "configuration.polish_model_change_failed",
                 "切换润色模型失败",
                 exception);
-        }
-        finally
-        {
-            SetPolishModelBusy(false);
+            if (version == _polishVersion)
+            {
+                SelectPolishModel(_currentPolishModel);
+                await RefreshPolishModelAsync();
+            }
         }
     }
 
@@ -513,12 +569,6 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private void SetPolishModelBusy(bool busy)
-    {
-        _polishModelRequestInFlight = busy;
-        SetPolishModelEnabled(_client.IsRunning);
-    }
-
     private void SetPolishModelEnabled(bool enabled)
     {
         if (!enabled && PolishModelComboBox.IsDropDownOpen)
@@ -553,7 +603,6 @@ public sealed partial class HomePage : Page
             item.Click += InputDeviceMenuItem_Click;
             InputDeviceMenuFlyout.Items.Add(item);
         }
-        InputDeviceButton.IsEnabled = _client.IsRunning && InputDeviceOptions.Count > 0;
     }
 
     private void SelectInputDevice(string? id, string? activeName = null)
@@ -599,6 +648,8 @@ public sealed partial class HomePage : Page
 
     private void ClearLog()
     {
+        _client.ClearLogs();
+        _logVersion++;
         LogEntries.Clear();
         if (LogList.ItemsPanelRoot is ItemsStackPanel panel)
         {
@@ -655,31 +706,24 @@ public sealed partial class HomePage : Page
         {
             return;
         }
-        if (_client.LastSnapshot?.ActiveModel?.Key == model.Key)
-        {
-            return;
-        }
-        _requestedModelKey = model.Key;
+        // The previous snapshot can still name A during a user-initiated A → B → A.
+        // Submit each intent and let the post-command snapshot settle the selection.
+        int version = ++_modelVersion;
+        _pendingActiveModelKey = model.Key;
         try
         {
             await _client.SetActiveModelAsync(model);
         }
         catch (Exception exception)
         {
-            _requestedModelKey = null;
-            _applyingSnapshot = true;
-            try
-            {
-                SelectModel(_client.LastSnapshot?.ActiveModel?.Key);
-            }
-            finally
-            {
-                _applyingSnapshot = false;
-            }
             _client.ReportLocalException(
                 "configuration.model_switch_failed",
                 "切换模型失败",
                 exception);
+            if (version == _modelVersion && _client.LastSnapshot is { } snapshot)
+            {
+                ApplySnapshot(snapshot);
+            }
         }
     }
 
@@ -690,32 +734,21 @@ public sealed partial class HomePage : Page
         {
             return;
         }
-        string? selectedId = _client.LastSnapshot?.InputDevices.FirstOrDefault(item => item.Selected)?.Id;
-        if (selectedId == deviceId)
-        {
-            return;
-        }
-        _requestedInputDeviceId = deviceId;
+        int version = ++_inputVersion;
         try
         {
             await _client.SetInputDeviceAsync(deviceId);
         }
         catch (Exception exception)
         {
-            _requestedInputDeviceId = null;
-            _applyingSnapshot = true;
-            try
-            {
-                SelectInputDevice(selectedId, _client.LastSnapshot?.ActiveInputDeviceName);
-            }
-            finally
-            {
-                _applyingSnapshot = false;
-            }
             _client.ReportLocalException(
                 "configuration.input_device_switch_failed",
                 "切换输入设备失败",
                 exception);
+            if (version == _inputVersion && _client.LastSnapshot is { } snapshot)
+            {
+                ApplySnapshot(snapshot);
+            }
         }
     }
 
@@ -737,6 +770,10 @@ public sealed partial class HomePage : Page
                 "configuration.mode_switch_failed",
                 "切换音频模式失败",
                 exception);
+            if (_client.LastSnapshot is { } snapshot)
+            {
+                ApplySnapshot(snapshot);
+            }
         }
     }
 

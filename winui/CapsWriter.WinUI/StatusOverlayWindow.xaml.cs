@@ -57,6 +57,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
     private long _lastRenderTimestamp;
     private bool _isLevelRendering;
     private bool _isListeningVisible;
+    private long _visibleGenerationId;
     private bool _isStartingVisible;
     private string? _startingFeedbackId;
     private bool _isClipping;
@@ -208,7 +209,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         {
             bool queued = _dispatcher.TryEnqueue(() =>
             {
-                if (!_disposed)
+                if (!_disposed && _client.IsCurrentOverlayEvent(overlayEvent))
                 {
                     ApplyEvent(overlayEvent);
                 }
@@ -228,6 +229,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
                 overlayEvent = new StatusOverlayEvent
                 {
                     Action = overlayEvent.Action,
+                    GenerationId = overlayEvent.GenerationId,
                     Level = overlayEvent.Level,
                     PeakDb = pendingPeakDb,
                 };
@@ -258,13 +260,21 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             _pendingLevelEvent = null;
             _levelDispatchQueued = false;
         }
-        if (!_disposed && overlayEvent is not null)
+        if (!_disposed && overlayEvent is not null && _client.IsCurrentOverlayEvent(overlayEvent))
         {
             ApplyEvent(overlayEvent);
         }
     }
 
     public void ApplyExternalEvent(StatusOverlayEvent overlayEvent) => ApplyEvent(overlayEvent);
+
+    internal void ResetForStoppedBackend(long generationId)
+    {
+        if (!_disposed && _visibleGenerationId == generationId)
+        {
+            HideOverlay();
+        }
+    }
 
     public void ShowToast(string message, bool enabled)
     {
@@ -371,6 +381,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
             return;
         }
 
+        _visibleGenerationId = overlayEvent.GenerationId;
         string state = overlayEvent.State ?? "listening";
         string? feedbackId = state is "starting" or "listening" ? overlayEvent.FeedbackId : null;
         if (state == "listening"
@@ -414,11 +425,12 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         StatusPane.Background = stateBackground;
         AbandonPane.Background = stateBackground;
         _isListeningVisible = state == "listening";
+        IntPtr monitor = GetCursorMonitor();
         try
         {
             _screenGlow ??= new ScreenGlowOverlay(((App)Application.Current).LightingEffects);
             _screenGlow.SetStage(state);
-            _screenGlow.ShowAtCursor(feedbackId);
+            _screenGlow.ShowOnMonitor(monitor, feedbackId);
         }
         catch (Exception exception)
         {
@@ -437,7 +449,6 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
         _firstListeningTickFeedbackId = feedbackId;
         FeedbackTiming.Log(feedbackId, "overlay_timer_started");
         UpdateElapsed();
-        IntPtr monitor = GetCursorMonitor();
         if (TryGetWorkArea(monitor, out Rect workArea))
         {
             ShowOnDisplay(monitor, workArea, feedbackId);
@@ -525,6 +536,7 @@ public sealed partial class StatusOverlayWindow : Window, IDisposable
 
     private void HideOverlay()
     {
+        _visibleGenerationId = 0;
         _firstListeningRenderFeedbackId = null;
         _firstListeningTickFeedbackId = null;
         _screenGlow?.Hide();

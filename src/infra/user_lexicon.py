@@ -34,21 +34,27 @@ def _lexicon_path() -> Path:
     return _get_root_dir() / "config" / "user_lexicon.yaml"
 
 
-def load_words() -> list[str]:
-    """Return the list of user-defined words from ``config/user_lexicon.yaml``.
+def parse_words(source: str) -> tuple[str, ...]:
+    """Parse one coherent file snapshot, without falling back to cached words."""
+    data = yaml.safe_load(source)
+    if data is None:
+        return ()
+    if not isinstance(data, dict):
+        raise ValueError("lexicon root must be a mapping")
+    words = data.get("words")
+    if words is None:
+        return ()
+    if not isinstance(words, list):
+        raise ValueError("lexicon words must be a list")
+    return tuple(str(w).strip() for w in words if str(w).strip())
 
-    Returns an empty list when the file is missing, empty, or malformed.
-    """
+
+def load_words() -> list[str]:
+    """Load live words, retaining the last good list when a reload fails."""
     global _lexicon_cache, _lexicon_degraded
     path = _lexicon_path()
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        if not isinstance(data, dict):
-            raise ValueError("lexicon root must be a mapping")
-        words = data.get("words") or []
-        if not isinstance(words, list):
-            raise ValueError("lexicon words must be a list")
-        loaded = tuple(str(w).strip() for w in words if str(w).strip())
+        loaded = parse_words(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         # The lexicon is optional; absence is the normal empty default.
         loaded = ()

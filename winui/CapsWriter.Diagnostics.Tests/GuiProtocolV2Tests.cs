@@ -7,6 +7,15 @@ namespace CapsWriter.Diagnostics.Tests;
 
 public sealed class GuiProtocolV2Tests
 {
+    [Theory]
+    [InlineData("""{"type":"service_snapshot_error","error_type":"OSError","message":"文件忙"}""", "OSError）文件忙")]
+    [InlineData("""{"type":"service_snapshot_error","message":42}""", "未知错误")]
+    public void SnapshotFailureIsRecoverableEvenWithoutDetails(string frame, string expected)
+    {
+        using JsonDocument document = JsonDocument.Parse(frame);
+        Assert.Contains(expected, GuiProtocolV2.SnapshotError(document.RootElement));
+    }
+
     [Fact]
     public void ValidUnicodeLogEventSurvivesUtf8AndRetainsIdentity()
     {

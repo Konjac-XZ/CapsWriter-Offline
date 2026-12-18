@@ -447,13 +447,15 @@ async def main_mic():
                 current_text_segment=str(_logging_session.current_text_path.resolve()),
                 current_jsonl_segment="",
             )
+            snapshot_refresh = asyncio.Event()
             supervisor.start_critical(
-                "gui_command_loop", run_gui_command_loop(channels, graceful_shutdown)
+                "gui_command_loop",
+                run_gui_command_loop(channels, graceful_shutdown, snapshot_refresh),
             )
             supervisor.start_restartable(
                 "gui_snapshot_publisher",
                 lambda: publish_gui_snapshots(
-                    channels, logging_session=_logging_session
+                    channels, logging_session=_logging_session, refresh=snapshot_refresh
                 ),
             )
         if tsf_bridge.enabled:

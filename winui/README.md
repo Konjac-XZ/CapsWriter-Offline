@@ -76,7 +76,7 @@ package image assets all use the repository's canonical
 
 ## IPC contract
 
-Protocol version 1 uses one JSON object per line:
+Protocol version 2 uses one UTF-8 JSON object per line.
 
 - Python to WinUI: `CW_GUI:{...}`
 - WinUI to Python: `CW_COMMAND:{...}`
@@ -85,6 +85,20 @@ Every command includes `protocol_version`, `request_id`, and `command`.
 `command_result` returns the same request ID. Periodic `service_snapshot`
 events contain operational metadata but deliberately exclude API keys,
 reflection evidence text, current TSF text, and audio payloads.
+
+After changing the input device, model, input mode or task instruction, the
+backend publishes a fresh snapshot even if the final state matches the previous
+poll. A `service_snapshot_error` reports a failed read. WinUI keeps the backend
+running and waits for the next snapshot.
+
+The lexicon editor sends the `lexicon_revision` returned by `get_configuration`
+as `expected_revision` with `set_lexicon`. Each successful write returns the
+next revision. A null revision disables editing. A stale or missing revision
+cannot overwrite other changes. Deploy the shell and backend together.
+
+Bundled start and stop cues use the native mixer with `audio_cue.volume` in
+the range 0–100. A zero volume suppresses the cue. Custom files use the
+backend's ffplay path.
 
 The current command surface includes snapshots, the per-task temporary
 instruction, model/mode selection, ASR and LLM prompts, context switches,

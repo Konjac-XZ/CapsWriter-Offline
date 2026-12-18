@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using CapsWriter.Diagnostics;
+using CapsWriter_WinUI.Models;
 using Microsoft.UI.Dispatching;
 using Windows.Media;
 using Windows.Media.Core;
@@ -35,6 +36,8 @@ public sealed class BluetoothRemoteService : IDisposable
     private string? _activeDeviceId;
     private readonly BluetoothRemoteDeviceInventory _deviceInventory;
     private string? _allowedDeviceId;
+    private string? _keepAliveError;
+    private string? _mediaSessionError;
     private string? _silencePath;
     private BluetoothRemoteAction _playPauseAction;
     private BluetoothRemoteAction _nextAction;
@@ -51,7 +54,7 @@ public sealed class BluetoothRemoteService : IDisposable
 
     public bool IsActive => _controls is not null;
 
-    public string? LastError { get; private set; }
+    public string? LastError => _keepAliveError ?? _mediaSessionError;
 
     public BluetoothRemoteService()
     {
@@ -166,7 +169,7 @@ public sealed class BluetoothRemoteService : IDisposable
 
         _allowedDeviceId = allowedDeviceId;
         DisposePlayer();
-        LastError = null;
+        _mediaSessionError = null;
         if (allowedDeviceId is not null && KeepAliveEnabled)
         {
             _keepAlive.RequestRefresh();
@@ -249,7 +252,8 @@ public sealed class BluetoothRemoteService : IDisposable
             throw;
         }
         KeepAliveEnabled = enabled;
-        LastError = null;
+        _keepAliveError = null;
+        _mediaSessionError = null;
         SaveSetting(KeepAliveSetting, enabled);
         WinUiDiagnostics.Log(
             DiagnosticLevel.Debug,
@@ -285,6 +289,24 @@ public sealed class BluetoothRemoteService : IDisposable
 
     public static void RunSelfTest()
     {
+        if (ResolveKeepAlive(new(false, null, unchecked((int)0x80004005)), null)
+                != (null, "静音音频流不可用（0x80004005）")
+            || ResolveKeepAlive(new(true, "output", null), null) != (null, null)
+            || ResolveKeepAlive(new(true, "output", null), "remote") != ("output", null)
+            || ResolveKeepAlive(new(false, "output", null), "remote") != (null, null))
+        {
+            throw new InvalidOperationException("Keep-alive reporting or media session eligibility is invalid.");
+        }
+        if (InputDeviceState.TrayLabels([
+            new() { Name = "麦克风 (USB)" },
+            new() { Name = "麦克风 (Realtek)" },
+            new() { Name = "耳机 (Bluetooth)" },
+            new() { Name = "麦克风 (USB)" },
+        ]) is not ["麦克风 (USB)", "麦克风 (Realtek)", "耳机", "麦克风 (USB) #2"])
+        {
+            throw new InvalidOperationException("Tray microphone labels are ambiguous.");
+        }
+
         if (!IsHandled(SystemMediaTransportControlsButton.Play)
             || !IsHandled(SystemMediaTransportControlsButton.Pause)
             || !IsHandled(SystemMediaTransportControlsButton.Next)
@@ -339,43 +361,53 @@ public sealed class BluetoothRemoteService : IDisposable
         _dispatcherQueue.TryEnqueue(() => ApplyKeepAliveState(state));
     }
 
+    // WASAPI runs even when Bluetooth remote control is disabled. Only the
+    // media session depends on an allowed remote.
+    private static (string? PlayerDeviceId, string? Error) ResolveKeepAlive(
+        WasapiKeepAliveState state, string? allowedDeviceId)
+    {
+        if (state.ErrorCode is int code)
+        {
+            return (null, $"静音音频流不可用（0x{code:X8}）");
+        }
+        return (state.Eligible && allowedDeviceId is not null ? state.DeviceId : null, null);
+    }
+
     private void ApplyKeepAliveState(WasapiKeepAliveState state)
     {
-        if (_disposed || !KeepAliveEnabled || _allowedDeviceId is null)
+        if (_disposed || !KeepAliveEnabled)
         {
             return;
         }
 
         bool wasActive = IsActive;
         string? previousError = LastError;
-        LastError = null;
-        if (state.ErrorCode is int errorCode)
+        var (playerDeviceId, error) = ResolveKeepAlive(state, _allowedDeviceId);
+        if (state.ErrorCode is int errorCode && error != _keepAliveError)
         {
-            LastError = $"静音音频流不可用（0x{errorCode:X8}）";
-            if (LastError != previousError)
-            {
-                WinUiDiagnostics.Log(
-                    DiagnosticLevel.Warning,
-                    "bluetooth_remote.keep_alive_failed",
-                    "Unable to keep the default output active",
-                    new Dictionary<string, object?> { ["error_code"] = $"0x{errorCode:X8}" });
-            }
+            WinUiDiagnostics.Log(
+                DiagnosticLevel.Warning,
+                "bluetooth_remote.keep_alive_failed",
+                "Unable to keep the default output active",
+                new Dictionary<string, object?> { ["error_code"] = $"0x{errorCode:X8}" });
         }
+        _keepAliveError = error;
+        _mediaSessionError = null;
 
-        if (!state.Eligible || state.DeviceId is null)
+        if (playerDeviceId is null)
         {
             DisposePlayer();
         }
-        else if (_player is null || _activeDeviceId != state.DeviceId)
+        else if (_player is null || _activeDeviceId != playerDeviceId)
         {
             DisposePlayer();
             try
             {
-                CreatePlayer(state.DeviceId);
+                CreatePlayer(playerDeviceId);
             }
             catch (Exception exception)
             {
-                LastError = exception.Message;
+                _mediaSessionError = exception.Message;
                 WinUiDiagnostics.Log(
                     DiagnosticLevel.Warning,
                     "bluetooth_remote.media_session_failed",

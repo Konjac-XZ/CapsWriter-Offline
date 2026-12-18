@@ -62,13 +62,14 @@ internal sealed class ScreenGlowOverlay : IDisposable
         _lastPaletteTimestamp = 0;
     }
 
-    public void ShowAtCursor(string? feedbackId = null)
+    public void ShowAtCursor()
     {
-        if (_visible)
-        {
-            FeedbackTiming.Log(feedbackId, "glow_already_visible");
-            return;
-        }
+        GetCursorPos(out NativePoint cursor);
+        ShowOnMonitor(MonitorFromPoint(cursor, 2));
+    }
+
+    public void ShowOnMonitor(nint monitor, string? feedbackId = null)
+    {
         if (_disposed || !_settings.Current.Enabled)
         {
             if (feedbackId is not null)
@@ -81,8 +82,6 @@ internal sealed class ScreenGlowOverlay : IDisposable
             return;
         }
         long preparationStarted = feedbackId is null ? 0 : Stopwatch.GetTimestamp();
-        GetCursorPos(out NativePoint cursor);
-        nint monitor = MonitorFromPoint(cursor, 2);
         MonitorInfo info = new() { Size = Marshal.SizeOf<MonitorInfo>() };
         if (!GetMonitorInfo(monitor, ref info))
         {
@@ -92,6 +91,11 @@ internal sealed class ScreenGlowOverlay : IDisposable
         NativeRect bounds = info.Monitor;
         var layout = (monitor, bounds.Left, bounds.Top, bounds.Right, bounds.Bottom, dpi);
         bool reusedSurfaces = _surfaceLayout == layout;
+        if (_visible && reusedSurfaces)
+        {
+            FeedbackTiming.Log(feedbackId, "glow_already_visible");
+            return;
+        }
         if (!reusedSurfaces)
         {
             PrepareEdges(bounds, dpi);

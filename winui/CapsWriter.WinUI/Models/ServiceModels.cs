@@ -96,6 +96,9 @@ public sealed class ServiceState
 
 public sealed class AudioCueEvent
 {
+    [JsonPropertyName("volume")]
+    public int Volume { get; init; } = 100;
+
     [JsonPropertyName("cue")]
     public string Cue { get; init; } = string.Empty;
 
@@ -527,6 +530,9 @@ public sealed class ConfigurationState
 
     [JsonPropertyName("lexicon_text")]
     public string LexiconText { get; init; } = string.Empty;
+
+    [JsonPropertyName("lexicon_revision")]
+    public string? LexiconRevision { get; init; }
 }
 
 public sealed class LogEntry
@@ -678,6 +684,9 @@ public sealed class ContextSettingChangedEvent
 
 public sealed class StatusOverlayEvent
 {
+    [JsonIgnore]
+    internal long GenerationId { get; set; }
+
     [JsonPropertyName("action")]
     public string Action { get; init; } = string.Empty;
 

@@ -605,6 +605,66 @@ def test_command_loop_emits_correlated_result(channels, monkeypatch):
     assert events[1][1]["ok"] is True
 
 
+def test_device_change_wakes_snapshot_publisher(channels, monkeypatch):
+    monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")
+    monkeypatch.setattr(
+        service.sys,
+        "stdin",
+        io.StringIO(
+            'CW_COMMAND:{"protocol_version":2,"request_id":"dev",'
+            '"command":"set_input_device","device_id":"a"}\n'
+        ),
+    )
+    monkeypatch.setattr(recording, "set_input_device", lambda _device: [])
+    monkeypatch.setattr(service, "gui_event", lambda *args, **kwargs: None)
+    refresh = asyncio.Event()
+    with pytest.raises(RuntimeError, match="owner channel closed"):
+        asyncio.run(service.run_gui_command_loop(channels, snapshot_refresh=refresh))
+    assert refresh.is_set()
+
+
+def test_snapshot_refresh_republishes_unchanged_state_and_recovers(
+    channels, monkeypatch
+):
+    monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")
+    stable = {"device": "a"}
+    snapshots = iter([stable, stable, None, stable])
+
+    def build(_channels):
+        state = next(snapshots)
+        if state is None:
+            raise OSError("temporary")
+        return state
+
+    monkeypatch.setattr(runtime, "build_service_snapshot", build)
+
+    async def scenario():
+        refresh = asyncio.Event()
+        frames = asyncio.Queue()
+
+        def emit(event, **payload):
+            frames.put_nowait((event, payload))
+
+        monkeypatch.setattr(service, "gui_event", emit)
+        publisher = asyncio.create_task(
+            service.publish_gui_snapshots(channels, 0.5, refresh=refresh)
+        )
+        try:
+            frame = ("service_snapshot", {"snapshot": stable})
+            assert await frames.get() == frame
+            refresh.set()
+            assert await frames.get() == frame
+            refresh.set()
+            assert (await frames.get())[0] == "service_snapshot_error"
+            assert await frames.get() == frame
+        finally:
+            publisher.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await publisher
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
 def test_command_loop_rejects_unknown_protocol_version(channels, monkeypatch):
     events = []
     monkeypatch.setenv(service.GUI_PROTOCOL_ENV, "2")

@@ -63,12 +63,52 @@ def test_update_lexicon_editor_text_persists_one_entry_per_line(
     target = tmp_path / "user_lexicon.yaml"
     monkeypatch.setattr(lexicon, "_lexicon_path", lambda: target)
 
-    result = lexicon.update_lexicon_editor_text("CVE\n\n  MQTT  \n中文术语\n")
+    result = lexicon.update_lexicon_editor_text(
+        "CVE\n\n  MQTT  \n中文术语\n", expected_revision="missing"
+    )
 
-    assert result == {"entry_count": 3, "apply_mode": "next_recording"}
+    assert result["entry_count"] == 3
+    assert result["apply_mode"] == "next_recording"
+    assert lexicon.get_lexicon_editor_snapshot() == {
+        "lexicon_text": "CVE\nMQTT\n中文术语",
+        "lexicon_revision": result["lexicon_revision"],
+    }
     assert yaml.safe_load(target.read_text(encoding="utf-8")) == {
         "words": ["CVE", "MQTT", "中文术语"]
     }
+
+
+def test_lexicon_rejects_stale_or_missing_baseline(monkeypatch, tmp_path, channels):
+    from src.gui_api.commands.configuration import handle_set_lexicon
+
+    target = tmp_path / "user_lexicon.yaml"
+    monkeypatch.setattr(lexicon, "_lexicon_path", lambda: target)
+    target.write_text("words: [first]", encoding="utf-8")
+    revision = lexicon.get_lexicon_editor_snapshot()["lexicon_revision"]
+    target.write_text("words: [first, external]", encoding="utf-8")
+    with pytest.raises(ValueError, match="外部更改"):
+        asyncio.run(
+            handle_set_lexicon(
+                channels, {"text": "local", "expected_revision": revision}
+            )
+        )
+    with pytest.raises(ValueError, match="未读取"):
+        asyncio.run(handle_set_lexicon(channels, {"text": "local"}))
+    assert target.read_text(encoding="utf-8") == "words: [first, external]"
+    target.write_text("words: [", encoding="utf-8")
+    assert lexicon.get_lexicon_editor_snapshot()["lexicon_revision"] is None
+
+
+def test_asr_prompt_clear_reports_effective_default(monkeypatch):
+    provider = configuration.provider_manager
+    monkeypatch.setattr(provider, "active_provider", "example")
+    monkeypatch.setattr(provider, "get_provider_prompt", lambda: "default")
+    monkeypatch.setattr(
+        provider,
+        "update_provider_prompt",
+        lambda provider_id, prompt: provider_id == "example" and prompt is None,
+    )
+    assert configuration.update_asr_prompt("example", "  ")["asr_prompt"] == "default"
 
 
 def test_set_vision_context_enabled_preserves_other_settings(

@@ -38,7 +38,9 @@ async def _dispatch_command(
 
 
 async def run_gui_command_loop(
-    channels: DictationChannels, shutdown_event: asyncio.Event | None = None
+    channels: DictationChannels,
+    shutdown_event: asyncio.Event | None = None,
+    snapshot_refresh: asyncio.Event | None = None,
 ) -> None:
     if not gui_protocol_enabled():
         return
@@ -131,6 +133,14 @@ async def run_gui_command_loop(
                 ok=True,
                 result=result,
             )
+            if snapshot_refresh is not None and command in {
+                "set_input_device",
+                "set_active_model",
+                "set_model_mode",
+                "set_session_constraint",
+                "reload_providers",
+            }:
+                snapshot_refresh.set()
             log_event(
                 _LOGGER,
                 logging.DEBUG if command == "get_configuration" else "TRACE",
@@ -175,12 +185,19 @@ async def publish_gui_snapshots(
     interval_seconds: float = 1.0,
     *,
     logging_session: LoggingSession | None = None,
+    refresh: asyncio.Event | None = None,
 ) -> None:
     if not gui_protocol_enabled():
         return
     previous: dict[str, object] | None = None
     previous_health: dict[str, str] | None = None
+    if refresh is None:
+        refresh = asyncio.Event()
     while True:
+        # A rapid A -> B -> A may look unchanged between polls. Publish the
+        # authoritative state even then, without blocking the stdin owner.
+        force = refresh.is_set()
+        refresh.clear()
         if logging_session is not None:
             health = {
                 name: status.state for name, status in logging_session.health.items()
@@ -190,13 +207,20 @@ async def publish_gui_snapshots(
                 previous_health = health
         try:
             snapshot = await asyncio.to_thread(runtime.build_service_snapshot, channels)
-            if snapshot != previous:
+            if refresh.is_set():
+                # A command finished during the read. Rebuild before publishing.
+                continue
+            if force or snapshot != previous:
                 gui_event("service_snapshot", snapshot=snapshot)
                 previous = snapshot
         except Exception as exc:  # noqa: BLE001 - diagnostics must not stop the client
+            previous = None
             gui_event(
                 "service_snapshot_error",
                 error_type=type(exc).__name__,
                 message=str(exc),
             )
-        await asyncio.sleep(max(0.25, float(interval_seconds)))
+        try:
+            await asyncio.wait_for(refresh.wait(), max(0.25, float(interval_seconds)))
+        except TimeoutError:
+            pass

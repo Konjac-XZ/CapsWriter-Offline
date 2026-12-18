@@ -8,6 +8,7 @@
     xmlns:pages="using:CapsWriter_WinUI.Pages"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     Loaded="Page_Loaded"
+    NavigationCacheMode="Required"
     Unloaded="Page_Unloaded"
     mc:Ignorable="d">
 
@@ -46,301 +47,333 @@
             <KeyboardAccelerator Key="L" Modifiers="Control" Invoked="ClearLogAccelerator_Invoked" />
         </Grid.KeyboardAccelerators>
         <Grid.RowDefinitions>
-            <RowDefinition Height="240" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <Border
-            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-            BorderThickness="1"
-            CornerRadius="10">
-            <Grid>
+        <ScrollViewer x:Name="MonitorScroll" SizeChanged="Monitor_SizeChanged">
+            <Grid RowSpacing="10">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
-                <Grid x:Name="LogHeader" Height="40" Padding="14,4,10,4" VerticalAlignment="Center" ColumnSpacing="8" Visibility="Collapsed">
+                <Border
+                    x:Name="LogCard"
+                    Height="180"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="10">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <Grid Height="40" Padding="14,4,10,4" VerticalAlignment="Center" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid Height="24" VerticalAlignment="Center" ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon
+                                    VerticalAlignment="Center"
+                                    FontFamily="{StaticResource SymbolThemeFontFamily}"
+                                    FontSize="16"
+                                    Glyph="&#xE9D9;" />
+                                <TextBlock
+                                    Grid.Column="1"
+                                    VerticalAlignment="Center"
+                                    FontWeight="SemiBold"
+                                    LineHeight="20"
+                                    Text="运行日志" />
+                            </Grid>
+                            <TextBlock
+                                x:Name="LogStatusText"
+                                Grid.Column="1"
+                                VerticalAlignment="Center"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="正在启动…"
+                                TextTrimming="CharacterEllipsis" />
+                            <Button
+                                Grid.Column="2"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Center"
+                                Click="ClearLog_Click"
+                                Style="{StaticResource CompactIconButtonStyle}"
+                                ToolTipService.ToolTip="清空日志">
+                                <FontIcon
+                                    FontFamily="{StaticResource SymbolThemeFontFamily}"
+                                    FontSize="14"
+                                    Glyph="&#xE74D;" />
+                            </Button>
+                        </Grid>
+                        <ListView
+                            x:Name="LogList"
+                            Grid.Row="1"
+                            Padding="8,0,8,10"
+                            IsItemClickEnabled="False"
+                            ItemContainerTransitions="{x:Null}"
+                            ItemsSource="{x:Bind LogEntries, Mode=OneWay}"
+                            Loaded="LogList_Loaded"
+                            SelectionMode="None">
+                            <ListView.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <ItemsStackPanel ItemsUpdatingScrollMode="KeepLastItemInView" />
+                                </ItemsPanelTemplate>
+                            </ListView.ItemsPanel>
+                            <ListView.ItemContainerStyle>
+                                <Style TargetType="ListViewItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    <Setter Property="IsTabStop" Value="False" />
+                                    <Setter Property="MinHeight" Value="24" />
+                                    <Setter Property="Padding" Value="8,2" />
+                                </Style>
+                            </ListView.ItemContainerStyle>
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="models:LogEntry">
+                                    <Grid ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="72" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock
+                                            FontFamily="Cascadia Mono, Consolas"
+                                            FontSize="11"
+                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                            Text="{x:Bind DisplayTime}" />
+                                        <TextBlock
+                                            Grid.Column="1"
+                                            FontFamily="Cascadia Mono, Consolas"
+                                            FontSize="12"
+                                            Foreground="{x:Bind Foreground, Mode=OneTime}"
+                                            IsTextSelectionEnabled="True"
+                                            Text="{x:Bind Text}"
+                                            TextWrapping="Wrap" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </Grid>
+                </Border>
+
+                <Grid x:Name="DetailsGrid" Grid.Row="1" SizeChanged="Monitor_SizeChanged">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <Grid Height="24" VerticalAlignment="Center" ColumnSpacing="8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <FontIcon
-                            VerticalAlignment="Center"
-                            FontFamily="{StaticResource SymbolThemeFontFamily}"
-                            FontSize="16"
-                            Glyph="&#xE9D9;" />
-                        <TextBlock
-                            Grid.Column="1"
-                            VerticalAlignment="Center"
-                            FontWeight="SemiBold"
-                            LineHeight="20"
-                            Text="运行日志" />
-                    </Grid>
-                    <Button
-                        Grid.Column="2"
-                        HorizontalAlignment="Right"
-                        VerticalAlignment="Center"
-                        Click="ClearLog_Click"
-                        Style="{StaticResource CompactIconButtonStyle}"
-                        ToolTipService.ToolTip="清空日志">
-                        <FontIcon
-                            FontFamily="{StaticResource SymbolThemeFontFamily}"
-                            FontSize="14"
-                            Glyph="&#xE74D;" />
-                    </Button>
-                </Grid>
-                <ListView
-                    x:Name="LogList"
-                    Grid.Row="1"
-                    Padding="8,0,8,10"
-                    IsItemClickEnabled="False"
-                    ItemContainerTransitions="{x:Null}"
-                    ItemsSource="{x:Bind LogEntries, Mode=OneWay}"
-                    Loaded="LogList_Loaded"
-                    SelectionMode="None"
-                    Visibility="Collapsed">
-                    <ListView.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <ItemsStackPanel ItemsUpdatingScrollMode="KeepLastItemInView" />
-                        </ItemsPanelTemplate>
-                    </ListView.ItemsPanel>
-                    <ListView.ItemContainerStyle>
-                        <Style TargetType="ListViewItem">
-                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                            <Setter Property="IsTabStop" Value="False" />
-                            <Setter Property="MinHeight" Value="24" />
-                            <Setter Property="Padding" Value="8,2" />
-                        </Style>
-                    </ListView.ItemContainerStyle>
-                    <ListView.ItemTemplate>
-                        <DataTemplate x:DataType="models:LogEntry">
-                            <Grid ColumnSpacing="10">
+                    <Border
+                        Padding="14,10"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10">
+                        <Grid RowSpacing="7">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="72" />
+                                    <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock
-                                    FontFamily="Cascadia Mono, Consolas"
-                                    FontSize="11"
-                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                                    Text="{x:Bind DisplayTime}" />
-                                <TextBlock
-                                    Grid.Column="1"
-                                    FontFamily="Cascadia Mono, Consolas"
-                                    FontSize="12"
-                                    Foreground="{x:Bind Foreground, Mode=OneTime}"
-                                    IsTextSelectionEnabled="True"
-                                    Text="{x:Bind Text}"
-                                    TextWrapping="Wrap" />
+                                <TextBlock FontWeight="SemiBold" Text="当前任务临时指示" />
+                                <TextBlock x:Name="ConstraintStateText" Grid.Column="1" TextTrimming="CharacterEllipsis"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="等待连接" />
                             </Grid>
-                        </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
-                <TextBlock
-                    x:Name="LogStatusText"
-                    Grid.RowSpan="2"
-                    HorizontalAlignment="Center"
-                    VerticalAlignment="Center"
-                    FontSize="16"
-                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                    Text="正在启动…"
-                    TextAlignment="Center"
-                    TextWrapping="Wrap"
-                    Visibility="Visible" />
-            </Grid>
-        </Border>
-
-        <Grid Grid.Row="1" ColumnSpacing="10">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="2*" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <Border
-                Padding="14,10"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="1"
-                CornerRadius="10">
-                <Grid RowSpacing="7">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <TextBlock FontWeight="SemiBold" Text="当前任务临时指示" />
-                        <TextBlock x:Name="ConstraintStateText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="等待连接" />
-                    </StackPanel>
-                    <TextBox
-                        x:Name="SessionConstraintBox"
-                        Grid.Row="1"
-                        AcceptsReturn="True"
-                        TextChanged="SessionConstraintBox_TextChanged"
-                        TextWrapping="Wrap" />
+                            <TextBox
+                                x:Name="SessionConstraintBox"
+                                Grid.Row="1"
+                                AcceptsReturn="True"
+                                IsEnabled="False"
+                                MinHeight="96"
+                                MaxHeight="260"
+                                ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                TextChanged="SessionConstraintBox_TextChanged"
+                                TextWrapping="Wrap" />
+                        </Grid>
+                    </Border>
+                    <Border
+                        x:Name="StatusCard"
+                        Grid.Column="1"
+                        Width="242"
+                        Margin="10,0,0,0"
+                        Padding="14,10"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10">
+                        <StackPanel Spacing="9">
+                            <TextBlock FontWeight="SemiBold" Text="当前状态" />
+                            <Grid ColumnSpacing="12" RowSpacing="7">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="16" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="16" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日输入" />
+                                <TextBlock x:Name="DailyInputText" Grid.Column="1" Text="0 字" />
+                                <TextBlock Grid.Row="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日总时长" />
+                                <TextBlock x:Name="DailyDurationText" Grid.Row="1" Grid.Column="1" Text="0:00" />
+                                <TextBlock Grid.Row="2" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="裁剪后时长" />
+                                <TextBlock x:Name="DailySubmittedDurationText" Grid.Row="2" Grid.Column="1" Text="0:00" />
+                                <TextBlock Grid.Row="3" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日密度" />
+                                <TextBlock x:Name="DailyDensityText" Grid.Row="3" Grid.Column="1" Text="N/A" />
+                                <TextBlock Grid.Row="5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="麦克风" />
+                                <TextBlock x:Name="CurrentMicrophoneText" Grid.Row="5" Grid.Column="1" Text="等待连接" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                <TextBlock Grid.Row="6" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="最近平均电平" />
+                                <TextBlock x:Name="AverageLevelText" Grid.Row="6" Grid.Column="1" Text="N/A" />
+                                <TextBlock Grid.Row="7" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="最近峰值电平" />
+                                <TextBlock x:Name="PeakLevelText" Grid.Row="7" Grid.Column="1" Text="N/A" />
+                                <TextBlock Grid.Row="9" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="转录 TTFT" />
+                                <TextBlock x:Name="TranscriptionTtftText" Grid.Row="9" Grid.Column="1" Text="N/A" />
+                                <TextBlock Grid.Row="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="润色 TTFT" />
+                                <TextBlock x:Name="PolishTtftText" Grid.Row="10" Grid.Column="1" Text="N/A" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
                 </Grid>
-            </Border>
-            <Border
-                Grid.Column="1"
-                Padding="14,10"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="1"
-                CornerRadius="10">
-                <StackPanel Spacing="9">
-                    <TextBlock FontWeight="SemiBold" Text="当前状态" />
-                    <Grid ColumnSpacing="12" RowSpacing="7">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="16" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="16" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日输入" />
-                        <TextBlock x:Name="DailyInputText" Grid.Column="1" Text="0 字" />
-                        <TextBlock Grid.Row="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日总时长" />
-                        <TextBlock x:Name="DailyDurationText" Grid.Row="1" Grid.Column="1" Text="0:00" />
-                        <TextBlock Grid.Row="2" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="裁剪后时长" />
-                        <TextBlock x:Name="DailySubmittedDurationText" Grid.Row="2" Grid.Column="1" Text="0:00" />
-                        <TextBlock Grid.Row="3" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日密度" />
-                        <TextBlock x:Name="DailyDensityText" Grid.Row="3" Grid.Column="1" Text="N/A" />
-                        <TextBlock Grid.Row="5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="麦克风" />
-                        <TextBlock x:Name="CurrentMicrophoneText" Grid.Row="5" Grid.Column="1" Text="等待连接" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                        <TextBlock Grid.Row="6" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="最近平均电平" />
-                        <TextBlock x:Name="AverageLevelText" Grid.Row="6" Grid.Column="1" Text="N/A" />
-                        <TextBlock Grid.Row="7" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="最近峰值电平" />
-                        <TextBlock x:Name="PeakLevelText" Grid.Row="7" Grid.Column="1" Text="N/A" />
-                        <TextBlock Grid.Row="9" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="转录 TTFT" />
-                        <TextBlock x:Name="TranscriptionTtftText" Grid.Row="9" Grid.Column="1" Text="N/A" />
-                        <TextBlock Grid.Row="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="润色 TTFT" />
-                        <TextBlock x:Name="PolishTtftText" Grid.Row="10" Grid.Column="1" Text="N/A" />
-                    </Grid>
-                </StackPanel>
-            </Border>
-        </Grid>
+            </Grid>
+        </ScrollViewer>
 
-        <Grid Grid.Row="2" ColumnSpacing="8">
+        <Grid Grid.Row="1" SizeChanged="Toolbar_SizeChanged">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <ComboBox
-                x:Name="PolishModelComboBox"
-                HorizontalAlignment="Left"
-                Header="润色模型"
-                DropDownClosed="PolishModelComboBox_DropDownClosed"
-                IsEnabled="False"
-                PlaceholderText="选择润色模型"
-                SelectionChanged="PolishModelComboBox_SelectionChanged"
-                Width="180">
-                <ComboBoxItem Content="GPT 6 Luna" Tag="openai/gpt-6-luna" />
-                <ComboBoxItem Content="Claude Haiku 5.5" Tag="openai/claude-haiku-5-5" />
-                <ComboBoxItem Content="Gemini 3.5 Flash Lite" Tag="openai/gemini-3.5-flash-lite" />
-                <ComboBoxItem Content="DeepSeek Flash" Tag="openai/deepseek-flash" />
-                <ComboBoxItem Content="Qwen 3.8 Flash" Tag="openai/qwen3.8-flash" />
-                <ComboBoxItem Content="Qwen 3.6 Flash" Tag="openai/qwen3.6-flash" />
-                <ComboBoxItem Content="Seed 2.0 Lite" Tag="openai/doubao-seed-2-0-lite-260428" />
-                <ComboBoxItem Content="MiMo V2.6 Pro" Tag="openai/mimo-v2.6-pro" />
-                <ComboBoxItem Content="MiMo V2.6 Flash" Tag="openai/mimo-v2.6-flash" />
-                <ComboBoxItem Content="MiMo V2.5 Pro" Tag="openai/mimo-v2.5-pro" />
-                <ComboBoxItem Content="MiMo V2.5" Tag="openai/mimo-v2.5" />
-            </ComboBox>
-            <ComboBox
-                x:Name="ModelComboBox"
-                Grid.Column="1"
-                HorizontalAlignment="Left"
-                Header="转录模型"
-                DropDownClosed="ModelComboBox_DropDownClosed"
-                ItemTemplateSelector="{StaticResource ModelComboBoxTemplateSelector}"
-                PlaceholderText="选择转录模型"
-                SelectionChanged="ModelComboBox_SelectionChanged"
-                Width="180" />
-            <ToggleSwitch
-                x:Name="RealtimeToggle"
-                Grid.Column="2"
-                VerticalAlignment="Bottom"
-                Header="流式音频"
-                IsEnabled="False"
-                OffContent="文件"
-                OnContent="实时"
-                Toggled="RealtimeToggle_Toggled" />
-            <Button
-                x:Name="RetryLatestButton"
-                Grid.Column="4"
-                VerticalAlignment="Bottom"
-                Click="RetryLatest_Click"
-                Style="{StaticResource CompactIconButtonStyle}"
-                ToolTipService.ToolTip="重试最近录音">
-                <FontIcon
-                    FontFamily="{StaticResource SymbolThemeFontFamily}"
-                    FontSize="16"
-                    Glyph="&#xE72C;" />
-            </Button>
-            <Button
-                x:Name="PlaybackButton"
-                Grid.Column="5"
-                VerticalAlignment="Bottom"
-                Click="Playback_Click"
-                Style="{StaticResource CompactIconButtonStyle}"
-                ToolTipService.ToolTip="播放最近录音">
-                <FontIcon
-                    x:Name="PlaybackIcon"
-                    FontFamily="{StaticResource SymbolThemeFontFamily}"
-                    FontSize="16"
-                    Glyph="&#xE768;" />
-            </Button>
-            <Button
-                x:Name="CopyLatestResultButton"
-                Grid.Column="6"
-                VerticalAlignment="Bottom"
-                AutomationProperties.Name="复制最后结果"
-                Click="CopyLatestResult_Click"
-                Style="{StaticResource CompactIconButtonStyle}"
-                ToolTipService.ToolTip="复制最后结果">
-                <FontIcon
-                    FontFamily="{StaticResource SymbolThemeFontFamily}"
-                    FontSize="16"
-                    Glyph="&#xE8C8;" />
-            </Button>
-            <Button
-                x:Name="InputDeviceButton"
-                Grid.Column="7"
-                VerticalAlignment="Bottom"
-                AutomationProperties.Name="选择麦克风"
-                IsEnabled="False"
-                Style="{StaticResource CompactIconButtonStyle}"
-                ToolTipService.ToolTip="选择麦克风">
-                <Button.Flyout>
-                    <MenuFlyout x:Name="InputDeviceMenuFlyout" />
-                </Button.Flyout>
-                <FontIcon
-                    FontFamily="{StaticResource SymbolThemeFontFamily}"
-                    FontSize="16"
-                    Glyph="&#xE720;" />
-            </Button>
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <ComboBox
+                    x:Name="PolishModelComboBox"
+                    HorizontalAlignment="Stretch"
+                    Header="润色模型"
+                    DropDownClosed="PolishModelComboBox_DropDownClosed"
+                    IsEnabled="False"
+                    PlaceholderText="选择润色模型"
+                    SelectionChanged="PolishModelComboBox_SelectionChanged">
+                    <ComboBoxItem Content="GPT 6 Luna" Tag="openai/gpt-6-luna" />
+                    <ComboBoxItem Content="Claude Haiku 5.5" Tag="openai/claude-haiku-5-5" />
+                    <ComboBoxItem Content="Gemini 3.5 Flash Lite" Tag="openai/gemini-3.5-flash-lite" />
+                    <ComboBoxItem Content="DeepSeek Flash" Tag="openai/deepseek-flash" />
+                    <ComboBoxItem Content="Qwen 3.8 Flash" Tag="openai/qwen3.8-flash" />
+                    <ComboBoxItem Content="Qwen 3.6 Flash" Tag="openai/qwen3.6-flash" />
+                    <ComboBoxItem Content="Seed 2.0 Lite" Tag="openai/doubao-seed-2-0-lite-260428" />
+                    <ComboBoxItem Content="MiMo V2.6 Pro" Tag="openai/mimo-v2.6-pro" />
+                    <ComboBoxItem Content="MiMo V2.6 Flash" Tag="openai/mimo-v2.6-flash" />
+                    <ComboBoxItem Content="MiMo V2.5 Pro" Tag="openai/mimo-v2.5-pro" />
+                    <ComboBoxItem Content="MiMo V2.5" Tag="openai/mimo-v2.5" />
+                </ComboBox>
+                <ComboBox
+                    x:Name="ModelComboBox"
+                    IsEnabled="False"
+                    Grid.Column="1"
+                    HorizontalAlignment="Stretch"
+                    Header="转录模型"
+                    DropDownClosed="ModelComboBox_DropDownClosed"
+                    ItemTemplateSelector="{StaticResource ModelComboBoxTemplateSelector}"
+                    PlaceholderText="选择转录模型"
+                    SelectionChanged="ModelComboBox_SelectionChanged" />
+            </Grid>
+            <Grid x:Name="Actions" Grid.Column="1" Margin="8,0,0,0" ColumnSpacing="8">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <ToggleSwitch
+                    x:Name="RealtimeToggle"
+                    VerticalAlignment="Bottom"
+                    Header="流式音频"
+                    IsEnabled="False"
+                    OffContent="文件"
+                    OnContent="实时"
+                    Toggled="RealtimeToggle_Toggled" />
+                <StackPanel x:Name="ActionButtons" Grid.Column="1" Orientation="Horizontal"
+                            HorizontalAlignment="Right" VerticalAlignment="Bottom" Spacing="8">
+                    <Button
+                        x:Name="RetryLatestButton"
+                        IsEnabled="False"
+                        VerticalAlignment="Bottom"
+                        Click="RetryLatest_Click"
+                        Style="{StaticResource CompactIconButtonStyle}"
+                        ToolTipService.ToolTip="重试最近录音">
+                        <FontIcon
+                            FontFamily="{StaticResource SymbolThemeFontFamily}"
+                            FontSize="16"
+                            Glyph="&#xE72C;" />
+                    </Button>
+                    <Button
+                        x:Name="PlaybackButton"
+                        VerticalAlignment="Bottom"
+                        Click="Playback_Click"
+                        Style="{StaticResource CompactIconButtonStyle}"
+                        ToolTipService.ToolTip="播放最近录音">
+                        <FontIcon
+                            x:Name="PlaybackIcon"
+                            FontFamily="{StaticResource SymbolThemeFontFamily}"
+                            FontSize="16"
+                            Glyph="&#xE768;" />
+                    </Button>
+                    <Button
+                        x:Name="CopyLatestResultButton"
+                        VerticalAlignment="Bottom"
+                        AutomationProperties.Name="复制最后结果"
+                        Click="CopyLatestResult_Click"
+                        Style="{StaticResource CompactIconButtonStyle}"
+                        ToolTipService.ToolTip="复制最后结果">
+                        <FontIcon
+                            FontFamily="{StaticResource SymbolThemeFontFamily}"
+                            FontSize="16"
+                            Glyph="&#xE8C8;" />
+                    </Button>
+                    <Button
+                        x:Name="InputDeviceButton"
+                        VerticalAlignment="Bottom"
+                        AutomationProperties.Name="选择麦克风"
+                        IsEnabled="False"
+                        Style="{StaticResource CompactIconButtonStyle}"
+                        ToolTipService.ToolTip="选择麦克风">
+                        <Button.Flyout>
+                            <MenuFlyout x:Name="InputDeviceMenuFlyout" />
+                        </Button.Flyout>
+                        <FontIcon
+                            FontFamily="{StaticResource SymbolThemeFontFamily}"
+                            FontSize="16"
+                            Glyph="&#xE720;" />
+                    </Button>
+                </StackPanel>
+            </Grid>
         </Grid>
     </Grid>
 </Page>

@@ -12,6 +12,14 @@ public sealed record ParsedGuiLogEvent(
 
 public static class GuiProtocolV2
 {
+    public static string SnapshotError(JsonElement root)
+    {
+        string? Read(string key) =>
+            root.TryGetProperty(key, out JsonElement field) && field.ValueKind == JsonValueKind.String
+                ? field.GetString() : null;
+        return $"读取后端状态失败（{Read("error_type") ?? "未知错误"}）{Read("message")}";
+    }
+
     public static ParsedGuiLogEvent ParseLogEvent(JsonElement root)
     {
         string type = RequiredString(root, "type");

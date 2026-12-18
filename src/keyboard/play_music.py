@@ -56,10 +56,15 @@ import shutil
 import sys
 import logging
 import time
+import uuid
 from pathlib import Path
 
 
 _LOGGER = logging.getLogger("capswriter.keyboard.audio")
+_BUNDLED_RECORDING_SOUNDS = {
+    "start": {Path("assets/SpeechOn.mp3"), Path("assets/SpeechOn.wav")},
+    "stop": {Path("assets/SpeechOff.mp3"), Path("assets/SpeechOff.wav")},
+}
 
 
 def _candidate_project_roots() -> list[Path]:
@@ -123,18 +128,19 @@ def _native_gui_audio_enabled() -> bool:
     return os.getenv("CAPSWRITER_GUI_PROTOCOL", "").strip() == "2"
 
 
-def _emit_native_audio_cue(cue: str, *, feedback_id: str | None = None) -> bool:
+def _emit_native_audio_cue(
+    cue: str, *, feedback_id: str | None = None, volume: int = 100
+) -> None:
     """Let the Native UI play preloaded feedback audio when it owns the backend."""
-    if not _native_gui_audio_enabled():
-        return False
-
     from src.infra.gui_output import gui_event
 
-    if feedback_id:
-        gui_event("audio_cue", cue=cue, feedback_id=feedback_id, emitted_at=time.time())
-    else:
-        gui_event("audio_cue", cue=cue)
-    return True
+    gui_event(
+        "audio_cue",
+        cue=cue,
+        volume=volume,
+        feedback_id=feedback_id or f"audio-{cue}-{uuid.uuid4().hex}",
+        emitted_at=time.time(),
+    )
 
 
 def play_feedback_sound(
@@ -145,14 +151,30 @@ def play_feedback_sound(
     feedback_id: str | None = None,
 ) -> None:
     """Play a recording cue through the active UI's lowest-latency path."""
-    if _emit_native_audio_cue(cue, feedback_id=feedback_id):
+    if not _native_gui_audio_enabled():
+        play_music(file_path, volume_level)
         return
-    play_music(file_path, volume_level)
+    try:
+        volume = max(0, min(100, int(volume_level or "100")))
+    except ValueError:
+        _LOGGER.warning("无效提示音音量，跳过播放: %r", volume_level)
+        return
+    if volume == 0:
+        return
+
+    # Only the bundled sounds have predecoded counterparts in WinUI. Match
+    # the whole path so a user's own SpeechOn.mp3 is never mistaken for one.
+    bundled = _BUNDLED_RECORDING_SOUNDS.get(cue)
+    if bundled is not None and file_path != Path() and file_path not in bundled:
+        play_music(file_path, str(volume))
+        return
+    _emit_native_audio_cue(cue, feedback_id=feedback_id, volume=volume)
 
 
 def play_completion_sound() -> None:
     """Play the bundled completion sound without blocking result delivery."""
-    if _emit_native_audio_cue("success"):
+    if _native_gui_audio_enabled():
+        _emit_native_audio_cue("success")
         return
 
     sound_file = _resolve_audio_file(Path("assets/bubble.wav"))
@@ -173,12 +195,17 @@ def play_completion_sound() -> None:
     play_music(sound_file, "100")
 
 
-def play_music(file_path: Path, volume_level: str = "50"):
-    """
-    调用ffplay播放WAV文件，并指定音量，且不显示控制台窗口，并在播放完毕后自动退出。
-    """
-    import subprocess
+def play_music(file_path: Path, volume_level: str = "50") -> None:
+    """Resolve custom paths and start ffplay off the recording worker."""
     import threading
+
+    threading.Thread(
+        target=_launch_ffplay, args=(file_path, volume_level), daemon=True
+    ).start()
+
+
+def _launch_ffplay(file_path: Path, volume_level: str) -> None:
+    import subprocess
 
     resolved_file = _resolve_audio_file(file_path)
     ffplay_exe = _resolve_ffplay_exe()
@@ -207,14 +234,9 @@ def play_music(file_path: Path, volume_level: str = "50"):
     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startupinfo.wShowWindow = subprocess.SW_HIDE
     try:
-        # Start the ffplay process in a separate thread to avoid blocking the main script.
-        threading.Thread(
-            target=lambda: subprocess.Popen(
-                command,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                startupinfo=startupinfo,
-            )
-        ).start()
+        subprocess.Popen(
+            command, creationflags=subprocess.CREATE_NO_WINDOW, startupinfo=startupinfo
+        )
     except FileNotFoundError:
         _LOGGER.warning("ffplay.exe 未找到，改为系统提示音")
         _fallback_beep()

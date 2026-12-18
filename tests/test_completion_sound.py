@@ -1,5 +1,8 @@
 import sys
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from src.keyboard import play_music
 
@@ -39,15 +42,46 @@ def test_native_gui_feedback_emits_cue_without_starting_player(monkeypatch):
         ),
     )
 
+    play_music.play_feedback_sound("start", Path("assets/SpeechOn.mp3"), "31")
+    play_music.play_feedback_sound("stop", Path("assets/SpeechOff.mp3"), "73")
     play_music.play_feedback_sound(
-        "start", play_music.Path("assets/SpeechOn.mp3"), "100"
+        "cancel", Path("assets/SpeechDisambiguation.wav"), "100"
     )
     play_music.play_completion_sound()
+    play_music.play_completion_sound()
 
-    assert events == [
-        ("audio_cue", {"cue": "start"}),
-        ("audio_cue", {"cue": "success"}),
+    expected = ["start", "stop", "cancel", "success", "success"]
+    assert [(kind, data["cue"]) for kind, data in events] == [
+        ("audio_cue", cue) for cue in expected
     ]
+    assert len({data["feedback_id"] for _, data in events}) == len(expected)
+    assert all(data["feedback_id"] and data["emitted_at"] > 0 for _, data in events)
+    assert [data["volume"] for _, data in events] == [31, 73, 100, 100, 100]
+
+
+@pytest.mark.parametrize("cue, name", [("start", "SpeechOn.mp3"), ("stop", "tone.wav")])
+def test_native_feedback_honors_custom_files(monkeypatch, tmp_path, cue, name):
+    calls = []
+    path = tmp_path / name
+    monkeypatch.setenv("CAPSWRITER_GUI_PROTOCOL", "2")
+    monkeypatch.setattr(
+        "src.infra.gui_output.gui_event", lambda *_a, **_kw: pytest.fail()
+    )
+    monkeypatch.setattr(play_music, "play_music", lambda *args: calls.append(args))
+
+    play_music.play_feedback_sound(cue, path, "46")
+
+    assert calls == [(path, "46")]
+
+
+@pytest.mark.parametrize("path", ["assets/SpeechOn.wav", "custom.wav"])
+def test_native_feedback_zero_volume_is_silent(monkeypatch, path):
+    monkeypatch.setenv("CAPSWRITER_GUI_PROTOCOL", "2")
+    monkeypatch.setattr(
+        "src.infra.gui_output.gui_event", lambda *_a, **_kw: pytest.fail()
+    )
+    monkeypatch.setattr(play_music, "play_music", lambda *_a, **_kw: pytest.fail())
+    play_music.play_feedback_sound("start", Path(path), "0")
 
 
 def test_standalone_backend_feedback_keeps_existing_player(monkeypatch, tmp_path):

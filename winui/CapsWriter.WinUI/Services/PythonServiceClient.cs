@@ -49,6 +49,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public event EventHandler<LogEntry>? LogReceived;
     public event EventHandler<ServiceSnapshot>? SnapshotReceived;
     public event EventHandler<StatusOverlayEvent>? StatusOverlayReceived;
+    internal event EventHandler<long>? BackendStopped;
     public event EventHandler<AudioCueEvent>? AudioCueReceived;
     public event EventHandler<int>? DailyInputCountChanged;
     public event EventHandler<ContextSettingChangedEvent>? ContextSettingChanged;
@@ -57,10 +58,10 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public event EventHandler<ServiceHealthEvent>? ServiceHealthChanged;
     public event EventHandler<TranscriptionFailureEvent>? TranscriptionFailed;
 
-    public ServiceSnapshot? LastSnapshot { get; private set; }
+    public ServiceSnapshot? LastSnapshot => _generation?.Snapshot;
     internal IReadOnlyList<InputDeviceState> CurrentInputDevices => _generation?.InputDevices ?? [];
     public string ConnectionState => Volatile.Read(ref _connectionState);
-    public bool IsRunning => _generation is { Process.HasExited: false };
+    public bool IsRunning => _generation is { StopStarted: 0, Process.HasExited: false };
     public bool TranslationShortcutEnabled => _generation?.TranslationShortcutEnabled == true;
     public string PreferredGuiLogLevel => _preferredGuiLogLevel;
     public string PreferredFileLogLevel => _preferredFileLogLevel;
@@ -78,6 +79,11 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public IReadOnlyList<LogEntry> RecentLogs =>
         _logs.Where(entry => IsGuiLogEnabled(entry.Level)).ToArray();
+
+    public void ClearLogs() => _logs.Clear();
+
+    internal bool IsCurrentOverlayEvent(StatusOverlayEvent entry) =>
+        _generation is { StopStarted: 0 } current && current.Id == entry.GenerationId;
 
     public bool IsGuiLogEnabled(string level) => GuiLogFilter.IsEnabled(level, _preferredGuiLogLevel);
 
@@ -138,7 +144,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         await _ownerLock.WaitAsync(cancellationToken);
         try
         {
-            if (IsRunning || _disposed || _manualStop)
+            if (_generation is not null || _disposed || _manualStop)
             {
                 return;
             }
@@ -235,9 +241,15 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public async Task ToggleRecordingAsync(
         string shortcut,
         string? feedbackId = null,
-        CancellationToken cancellationToken = default) =>
-        await SendCommandAsync(
+        CancellationToken cancellationToken = default)
+    {
+        JsonElement result = await SendCommandAsync(
             "toggle_recording", new { shortcut, feedback_id = feedbackId }, cancellationToken, feedbackId);
+        if (!result.GetProperty("accepted").GetBoolean())
+        {
+            throw new InvalidOperationException($"后端未启用录音热键 {shortcut}");
+        }
+    }
 
     public async Task<string> GetLogLevelAsync(CancellationToken cancellationToken = default)
     {
@@ -586,8 +598,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         CancellationToken cancellationToken = default) =>
         SendCommandAsync("set_context_setting", new { name, enabled }, cancellationToken);
 
-    public Task<JsonElement> SetLexiconAsync(string text, CancellationToken cancellationToken = default) =>
-        SendCommandAsync("set_lexicon", new { text }, cancellationToken);
+    public Task<JsonElement> SetLexiconAsync(
+        string text, string expectedRevision, CancellationToken cancellationToken = default) =>
+        SendCommandAsync("set_lexicon", new { text, expected_revision = expectedRevision }, cancellationToken);
 
     public Task<JsonElement> SetModelModeAsync(
         ModelState model,
@@ -633,11 +646,19 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public async Task RestartAsync(CancellationToken cancellationToken = default)
     {
-        SetConnectionState("正在重启 Python 后端…");
+        if (_manualStop || _disposed) return;
         _manualStop = true;
-        _restartFailureCount = 0;
-        await StopCurrentGenerationAsync(graceful: true, cancellationToken);
-        _manualStop = false;
+        try
+        {
+            _restartFailureCount = 0;
+            Task stopping = StopCurrentGenerationAsync(graceful: true, cancellationToken);
+            SetConnectionState("正在重启 Python 后端…");
+            await stopping;
+        }
+        finally
+        {
+            _manualStop = false;
+        }
         await StartGenerationAsync(cancellationToken);
     }
 
@@ -650,7 +671,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         string? feedbackId = command == "toggle_recording" ? diagnosticRequestId : null;
         FeedbackTiming.Log(feedbackId, "command.started");
         Generation? generation = _generation;
-        if (generation is null || generation.Process.HasExited)
+        if (generation is null || generation.StopStarted != 0 || generation.Process.HasExited)
         {
             throw new InvalidOperationException("Python 后端尚未运行");
         }
@@ -729,13 +750,16 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         }
         try
         {
-            JsonElement result = await completion.Task.ConfigureAwait(false);
+            // A manual restart can kill a blocked backend before it acknowledges
+            // already flushed commands. Its replacement cannot complete them.
+            JsonElement result = await completion.Task.WaitAsync(generation.Token).ConfigureAwait(false);
             FeedbackTiming.Log(feedbackId, "command.acknowledged");
             if (traceTiming) LogTiming("completed");
             return result;
         }
         catch
         {
+            _pending.TryRemove(requestId, out _);
             if (traceTiming) LogTiming("failed");
             throw;
         }
@@ -788,9 +812,10 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                 {
                     return;
                 }
-                if (!IsCurrent(generation))
+                if (!IsCurrent(generation) || generation.StopStarted != 0)
                 {
-                    return;
+                    // Drain the pipe during graceful shutdown without delivering stale frames.
+                    continue;
                 }
                 RouteOutputLine(generation, line);
             }
@@ -950,11 +975,20 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                         ServiceSnapshot? snapshot = snapshotElement.Deserialize<ServiceSnapshot>();
                         if (snapshot is not null)
                         {
+                            generation.LastSnapshotError = null;
                             generation.InputDevices = snapshot.InputDevices;
-                            LastSnapshot = snapshot;
+                            generation.Snapshot = snapshot;
                             SnapshotReceived?.Invoke(this, snapshot);
                             SetConnectionState("运行中");
                         }
+                    }
+                    break;
+                case "service_snapshot_error":
+                    string summary = GuiProtocolV2.SnapshotError(root);
+                    if (generation.LastSnapshotError != summary)
+                    {
+                        generation.LastSnapshotError = summary;
+                        ReportLocalLog(summary, "WARNING", "backend.snapshot_failed");
                     }
                     break;
                 case "command_result":
@@ -964,6 +998,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                     StatusOverlayEvent? overlayEvent = root.Deserialize<StatusOverlayEvent>();
                     if (overlayEvent is not null)
                     {
+                        overlayEvent.GenerationId = generation.Id;
                         if (overlayEvent.FeedbackId is not null)
                         {
                             FeedbackTiming.LogReceived(
@@ -1445,8 +1480,28 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref generation.StopStarted, 1) != 0)
         {
+            await generation.Stopped.Task;
             return;
         }
+        try
+        {
+            if (IsCurrent(generation))
+            {
+                generation.Snapshot = null;
+                generation.InputDevices = null;
+                BackendStopped?.Invoke(this, generation.Id);
+            }
+            await FinishStopAsync(generation, graceful, cancellationToken);
+        }
+        finally
+        {
+            generation.Stopped.TrySetResult();
+        }
+    }
+
+    private async Task FinishStopAsync(
+        Generation generation, bool graceful, CancellationToken cancellationToken)
+    {
         if (graceful && !generation.Process.HasExited)
         {
             try
@@ -1478,7 +1533,7 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             try
             {
                 generation.Process.Kill(entireProcessTree: true);
-                await generation.Process.WaitForExitAsync(cancellationToken);
+                await generation.Process.WaitForExitAsync(CancellationToken.None);
             }
             catch (InvalidOperationException)
             {
@@ -1558,8 +1613,11 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         public Task? StandardErrorTask { get; set; }
         public Task? ExitTask { get; set; }
         public Task? OwnerTask { get; set; }
+        public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public long HelloUtcTicks;
         public volatile IReadOnlyList<InputDeviceState>? InputDevices;
+        public volatile ServiceSnapshot? Snapshot;
+        public string? LastSnapshotError;
         public volatile bool TranslationShortcutEnabled;
         public int FailureHandled;
         public int StopStarted;

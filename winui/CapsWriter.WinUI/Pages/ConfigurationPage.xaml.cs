@@ -26,15 +26,20 @@ public sealed partial class ConfigurationPage : Page
     private string _savedLlmPrompt = string.Empty;
     private string _savedTranslationPrompt = string.Empty;
     private string _savedLexicon = string.Empty;
+    private string? _lexiconRevision;
+    private string? _pendingAsrDefault;
+    private bool _configurationReady;
+    private bool _applyingToggle;
     private bool _loading;
     private bool _loadingHistory;
-    private bool _subscribed;
+    private CancellationTokenSource? _pageLifetime;
 
     public ObservableCollection<string> PolishHistoryItems { get; } = [];
 
     public ConfigurationPage()
     {
         InitializeComponent();
+        SetConfigurationReady(false);
         _client = ((App)Application.Current).ServiceClient;
         _asrPromptSaveTimer = CreateAutoSaveTimer(AsrPromptSaveTimer_Tick);
         _llmPromptSaveTimer = CreateAutoSaveTimer(LlmPromptSaveTimer_Tick);
@@ -59,26 +64,46 @@ public sealed partial class ConfigurationPage : Page
 
     private async void Page_Loaded(object sender, RoutedEventArgs e)
     {
-        if (!_subscribed)
+        if (_pageLifetime is not null)
         {
-            _client.ContextSettingChanged += Client_ContextSettingChanged;
-            _subscribed = true;
+            return;
         }
+        _pageLifetime = new();
+        _client.ContextSettingChanged += Client_ContextSettingChanged;
+        _client.ConnectionStateChanged += Client_ConnectionStateChanged;
+        _historyRefreshTimer.Start();
         await LoadConfigurationAsync();
         await RefreshPolishHistoryAsync();
-        _historyRefreshTimer.Start();
     }
 
     private void Page_Unloaded(object sender, RoutedEventArgs e)
     {
         _historyRefreshTimer.Stop();
-        if (!_subscribed)
-        {
-            return;
-        }
         _client.ContextSettingChanged -= Client_ContextSettingChanged;
-        _subscribed = false;
+        _client.ConnectionStateChanged -= Client_ConnectionStateChanged;
+        _pageLifetime?.Cancel();
+        _pageLifetime?.Dispose();
+        _pageLifetime = null;
     }
+
+    private void SetConfigurationReady(bool ready)
+    {
+        _configurationReady = ready;
+        AsrPromptBox.IsEnabled = ready && !string.IsNullOrWhiteSpace(_providerId);
+        LlmPromptBox.IsEnabled = TranslationPromptBox.IsEnabled = ready;
+        LexiconBox.IsEnabled = ready && !string.IsNullOrEmpty(_lexiconRevision);
+        HistoryToggle.IsEnabled = TextboxToggle.IsEnabled = TextboxStateToggle.IsEnabled =
+            VscodeWorkspaceToggle.IsEnabled = VisionToggle.IsEnabled = ready;
+    }
+
+    private void Client_ConnectionStateChanged(object? sender, string state) =>
+        DispatcherQueue.TryEnqueue(async () =>
+        {
+            if (!_configurationReady && _client.IsRunning)
+            {
+                await LoadConfigurationAsync();
+            }
+        });
 
     private void Client_ContextSettingChanged(object? sender, ContextSettingChangedEvent change)
     {
@@ -88,9 +113,10 @@ public sealed partial class ConfigurationPage : Page
         }
         DispatcherQueue.TryEnqueue(() =>
         {
-            _loading = true;
+            if (!_configurationReady || _pageLifetime is null) return;
+            _applyingToggle = true;
             TextboxToggle.IsOn = change.Enabled;
-            _loading = false;
+            _applyingToggle = false;
             ShowStatus(
                 change.Enabled ? "热键已启用当前文本框上下文" : "热键已关闭当前文本框上下文",
                 InfoBarSeverity.Informational);
@@ -99,6 +125,8 @@ public sealed partial class ConfigurationPage : Page
 
     private async Task LoadConfigurationAsync()
     {
+        if (_loading || _pageLifetime is null) return;
+        CancellationToken token = _pageLifetime.Token;
         string requestId = Guid.NewGuid().ToString("N");
         Stopwatch timing = Stopwatch.StartNew();
         double previousMs = 0;
@@ -122,12 +150,25 @@ public sealed partial class ConfigurationPage : Page
         {
             LogStage("started");
             _loading = true;
+            SetConfigurationReady(false);
             StopEditorSaveTimers();
             ShowStatus("正在读取配置…", InfoBarSeverity.Informational, true);
             LogStage("requesting");
-            ConfigurationState state = await _client.GetConfigurationAsync(diagnosticRequestId: requestId);
+            // Finish queued saves before reading the baseline for the next edit.
+            await _configurationSaveLock.WaitAsync(token);
+            ConfigurationState state;
+            try
+            {
+                state = await _client.GetConfigurationAsync(token, requestId);
+            }
+            finally
+            {
+                _configurationSaveLock.Release();
+            }
+            token.ThrowIfCancellationRequested();
             LogStage("response_deserialized");
             _providerId = state.ProviderId;
+            _pendingAsrDefault = null;
             AsrPromptTitle.Text = "ASR Prompt";
             AsrPromptBox.Text = state.AsrPrompt;
             LogStage("asr_prompt_applied");
@@ -140,6 +181,7 @@ public sealed partial class ConfigurationPage : Page
             TextboxStateToggle.IsOn = state.ActiveTextboxStateEnabled;
             VscodeWorkspaceToggle.IsOn = state.VscodeWorkspaceContextEnabled;
             VisionToggle.IsOn = state.VisionContextEnabled;
+            _lexiconRevision = state.LexiconRevision;
             LexiconBox.Text = state.LexiconText;
             LogStage("toggles_and_lexicon_applied");
             // TextBox can normalize multiline text (notably line endings). Use the
@@ -149,8 +191,19 @@ public sealed partial class ConfigurationPage : Page
             _savedLlmPrompt = LlmPromptBox.Text;
             _savedTranslationPrompt = TranslationPromptBox.Text;
             _savedLexicon = LexiconBox.Text;
-            StatusBar.IsOpen = false;
+            SetConfigurationReady(true);
+            if (LexiconBox.IsEnabled)
+            {
+                StatusBar.IsOpen = false;
+            }
+            else
+            {
+                ShowStatus("读取用户词库失败，请检查文件后重新加载", InfoBarSeverity.Error);
+            }
             LogStage("completed");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
         catch (Exception exception)
         {
@@ -196,7 +249,7 @@ public sealed partial class ConfigurationPage : Page
         DispatcherQueueTimer timer)
     {
         timer.Stop();
-        if (_loading || textBox.Text == savedText)
+        if (!_configurationReady || textBox.Text == savedText)
         {
             return;
         }
@@ -205,7 +258,7 @@ public sealed partial class ConfigurationPage : Page
 
     private void RestartAutoSaveTimer(DispatcherQueueTimer timer)
     {
-        if (_loading)
+        if (!_configurationReady)
         {
             return;
         }
@@ -306,7 +359,7 @@ public sealed partial class ConfigurationPage : Page
 
     private async void EditableTextBox_LostFocus(object sender, RoutedEventArgs e)
     {
-        if (_loading || sender is not TextBox textBox)
+        if (!_configurationReady || sender is not TextBox textBox)
         {
             return;
         }
@@ -350,16 +403,18 @@ public sealed partial class ConfigurationPage : Page
 
     private async Task RefreshPolishHistoryAsync()
     {
-        if (_loadingHistory)
+        if (_loadingHistory || _pageLifetime is null || !_client.IsRunning)
         {
             return;
         }
         _loadingHistory = true;
+        CancellationToken token = _pageLifetime.Token;
         try
         {
-            IReadOnlyList<string> items = (await _client.GetPolishHistoryAsync())
+            IReadOnlyList<string> items = (await _client.GetPolishHistoryAsync(token))
                 .Reverse()
                 .ToArray();
+            if (token.IsCancellationRequested) return;
             if (!PolishHistoryItems.SequenceEqual(items))
             {
                 PolishHistoryItems.Clear();
@@ -377,6 +432,9 @@ public sealed partial class ConfigurationPage : Page
                 ? Visibility.Collapsed
                 : Visibility.Visible;
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
         catch
         {
             if (PolishHistoryItems.Count == 0)
@@ -392,11 +450,29 @@ public sealed partial class ConfigurationPage : Page
         }
     }
 
+    private void RestoreAsrDefaultIfUnfocused()
+    {
+        if (_pendingAsrDefault is not { } effective
+            || AsrPromptBox.FocusState != FocusState.Unfocused
+            || AsrPromptBox.Text != _savedAsrPrompt)
+        {
+            return;
+        }
+        // A pause between deleting the old prompt and typing its replacement
+        // must not insert the default text under the caret.
+        _pendingAsrDefault = null;
+        AsrPromptBox.Text = effective;
+        _savedAsrPrompt = AsrPromptBox.Text;
+        _asrPromptSaveTimer.Stop();
+    }
+
     private async Task SaveAsrPromptAsync()
     {
+        if (!_configurationReady) return;
         string text = AsrPromptBox.Text;
         if (text == _savedAsrPrompt)
         {
+            RestoreAsrDefaultIfUnfocused();
             return;
         }
         if (string.IsNullOrWhiteSpace(_providerId))
@@ -407,13 +483,18 @@ public sealed partial class ConfigurationPage : Page
         await _configurationSaveLock.WaitAsync();
         try
         {
-            if (text == _savedAsrPrompt)
+            if (text == _savedAsrPrompt || text != AsrPromptBox.Text)
             {
                 return;
             }
-            await _client.SetAsrPromptAsync(_providerId, text);
+            var result = await _client.SetAsrPromptAsync(_providerId, text);
             _savedAsrPrompt = text;
-            ShowStatus("ASR Prompt 已自动保存", InfoBarSeverity.Success);
+            _pendingAsrDefault = string.IsNullOrWhiteSpace(text)
+                ? result.GetProperty("asr_prompt").GetString()
+                : null;
+            ShowStatus(_pendingAsrDefault is null ? "ASR Prompt 已自动保存" : "ASR Prompt 已恢复默认值",
+                InfoBarSeverity.Success);
+            RestoreAsrDefaultIfUnfocused();
         }
         catch (Exception exception)
         {
@@ -426,7 +507,7 @@ public sealed partial class ConfigurationPage : Page
         finally
         {
             _configurationSaveLock.Release();
-            if (text != AsrPromptBox.Text)
+            if (text != AsrPromptBox.Text && AsrPromptBox.Text != _savedAsrPrompt)
             {
                 RestartAutoSaveTimer(_asrPromptSaveTimer);
             }
@@ -436,14 +517,14 @@ public sealed partial class ConfigurationPage : Page
     private async Task SaveLlmPromptAsync()
     {
         string text = LlmPromptBox.Text;
-        if (text == _savedLlmPrompt)
+        if (!_configurationReady || text == _savedLlmPrompt)
         {
             return;
         }
         await _configurationSaveLock.WaitAsync();
         try
         {
-            if (text == _savedLlmPrompt)
+            if (text == _savedLlmPrompt || text != LlmPromptBox.Text)
             {
                 return;
             }
@@ -472,14 +553,14 @@ public sealed partial class ConfigurationPage : Page
     private async Task SaveTranslationPromptAsync()
     {
         string text = TranslationPromptBox.Text;
-        if (text == _savedTranslationPrompt)
+        if (!_configurationReady || text == _savedTranslationPrompt)
         {
             return;
         }
         await _configurationSaveLock.WaitAsync();
         try
         {
-            if (text == _savedTranslationPrompt)
+            if (text == _savedTranslationPrompt || text != TranslationPromptBox.Text)
             {
                 return;
             }
@@ -507,7 +588,7 @@ public sealed partial class ConfigurationPage : Page
 
     private async void ContextToggle_Toggled(object sender, RoutedEventArgs e)
     {
-        if (_loading || sender is not ToggleSwitch toggle)
+        if (!_configurationReady || _applyingToggle || sender is not ToggleSwitch toggle)
         {
             return;
         }
@@ -537,9 +618,6 @@ public sealed partial class ConfigurationPage : Page
                 throw new InvalidDataException("Python 后端未返回有效的配置读回值");
             }
             bool persisted = value.GetBoolean();
-            _loading = true;
-            toggle.IsOn = persisted;
-            _loading = false;
             if (persisted != requested)
             {
                 throw new InvalidDataException(
@@ -557,13 +635,17 @@ public sealed partial class ConfigurationPage : Page
         }
         catch (Exception exception)
         {
-            _loading = false;
             string eventId = _client.ReportLocalException(
                 "configuration.context_apply_failed",
                 $"上下文设置失败：{name}={requested}",
                 exception);
             ShowStatus($"保存上下文设置失败（事件 {eventId}）", InfoBarSeverity.Error);
-            await LoadConfigurationAsync();
+            if (_configurationReady && toggle.IsOn == requested)
+            {
+                _applyingToggle = true;
+                toggle.IsOn = !requested;
+                _applyingToggle = false;
+            }
         }
     }
 
@@ -580,18 +662,20 @@ public sealed partial class ConfigurationPage : Page
     private async Task SaveLexiconAsync()
     {
         string text = LexiconBox.Text;
-        if (text == _savedLexicon)
+        if (!_configurationReady || text == _savedLexicon)
         {
             return;
         }
         await _configurationSaveLock.WaitAsync();
         try
         {
-            if (text == _savedLexicon)
+            if (text == _savedLexicon || text != LexiconBox.Text || string.IsNullOrEmpty(_lexiconRevision))
             {
                 return;
             }
-            System.Text.Json.JsonElement result = await _client.SetLexiconAsync(text);
+            var result = await _client.SetLexiconAsync(text, _lexiconRevision);
+            _lexiconRevision = result.GetProperty("lexicon_revision").GetString()
+                ?? throw new InvalidDataException("用户词库版本缺失");
             int count = result.TryGetProperty("entry_count", out System.Text.Json.JsonElement value)
                 ? value.GetInt32()
                 : 0;
@@ -604,7 +688,7 @@ public sealed partial class ConfigurationPage : Page
                 "configuration.lexicon_save_failed",
                 "保存用户词库失败",
                 exception);
-            ShowStatus($"保存用户词库失败（事件 {eventId}）", InfoBarSeverity.Error);
+            ShowStatus($"保存用户词库失败：{exception.Message}（事件 {eventId}）", InfoBarSeverity.Error);
         }
         finally
         {

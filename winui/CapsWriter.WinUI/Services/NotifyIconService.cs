@@ -260,12 +260,13 @@ internal sealed class NotifyIconService : IDisposable
     private static void AppendInputDeviceSection(IntPtr menu, IReadOnlyList<InputDeviceState> devices)
     {
         AppendMenu(menu, MfString | MfGrayed, 0, "麦克风");
+        string[] labels = InputDeviceState.TrayLabels(devices);
         for (int index = 0; index < devices.Count; index++)
         {
             InputDeviceState device = devices[index];
             uint flags = MfString | (device.Selected ? MfChecked : 0);
             AppendMenu(menu, flags, FirstInputDeviceCommand + (uint)index,
-                device.DisplayName.Replace("&", "&&", StringComparison.Ordinal));
+                labels[index].Replace("&", "&&", StringComparison.Ordinal));
         }
     }
 

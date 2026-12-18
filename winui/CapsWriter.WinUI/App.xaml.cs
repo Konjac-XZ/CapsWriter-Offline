@@ -53,6 +53,7 @@ public partial class App : Application
         mainWindow.Activate();
         mainWindow.InitializeDesktopServices();
         ServiceClient.StatusOverlayReceived += ServiceClient_StatusOverlayReceived;
+        ServiceClient.BackendStopped += ServiceClient_BackendStopped;
         ServiceClient.AudioCueReceived += ServiceClient_AudioCueReceived;
         BluetoothRemote.KeepAliveEnabledChanged += BluetoothRemote_KeepAliveEnabledChanged;
         try
@@ -114,7 +115,7 @@ public partial class App : Application
         bool queued = _mainDispatcherQueue?.TryEnqueue(() =>
         {
             FeedbackTiming.Log(overlayEvent.FeedbackId, "overlay.first_dispatch_entered");
-            if (_isShuttingDown)
+            if (_isShuttingDown || !ServiceClient.IsCurrentOverlayEvent(overlayEvent))
             {
                 return;
             }
@@ -132,11 +133,14 @@ public partial class App : Application
         }
     }
 
+    private void ServiceClient_BackendStopped(object? sender, long generationId) =>
+        _mainDispatcherQueue?.TryEnqueue(() => _statusOverlay?.ResetForStoppedBackend(generationId));
+
     private void ServiceClient_AudioCueReceived(
         object? sender,
         Models.AudioCueEvent audioCueEvent)
     {
-        if (!_feedbackSoundPlayer.TryPlay(audioCueEvent.Cue, audioCueEvent.FeedbackId))
+        if (!_feedbackSoundPlayer.TryPlay(audioCueEvent.Cue, audioCueEvent.FeedbackId, audioCueEvent.Volume))
         {
             ServiceClient.ReportLocalLog(
                 $"无法播放原生提示音：{audioCueEvent.Cue}",
@@ -203,6 +207,7 @@ public partial class App : Application
     {
         _isShuttingDown = true;
         ServiceClient.StatusOverlayReceived -= ServiceClient_StatusOverlayReceived;
+        ServiceClient.BackendStopped -= ServiceClient_BackendStopped;
         ServiceClient.AudioCueReceived -= ServiceClient_AudioCueReceived;
         BluetoothRemote.KeepAliveEnabledChanged -= BluetoothRemote_KeepAliveEnabledChanged;
         Interlocked.Exchange(ref _statusOverlay, null)?.Dispose();

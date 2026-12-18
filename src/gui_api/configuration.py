@@ -30,7 +30,7 @@ from src.polish.vision_context import (
 )
 from src.provider.provider_config import provider_manager
 
-from .lexicon import get_lexicon_editor_text
+from .lexicon import get_lexicon_editor_snapshot
 
 
 _LOGGER = logging.getLogger("capswriter.gui_api.configuration")
@@ -81,7 +81,7 @@ def _read_configuration_snapshot() -> dict[str, object]:
         "active_textbox_state_enabled": get_active_textbox_state_enabled(default=False),
         "vscode_workspace_context_enabled": get_vscode_workspace_context_enabled(),
         "vision_context_enabled": is_vision_context_enabled(),
-        "lexicon_text": get_lexicon_editor_text(),
+        **get_lexicon_editor_snapshot(),
     }
 
 
@@ -99,7 +99,15 @@ def update_asr_prompt(provider_id: str, text: str) -> dict[str, object]:
         prompt=text if text.strip() else None,
     ):
         raise OSError("failed to persist the ASR prompt")
-    return {"provider_id": provider_id, "apply_mode": "next_recording"}
+    return {
+        "provider_id": provider_id,
+        "asr_prompt": (
+            provider_manager.get_provider_prompt()
+            if provider_id == provider_manager.active_provider
+            else text
+        ),
+        "apply_mode": "next_recording",
+    }
 
 
 def update_llm_prompt(text: str) -> dict[str, object]:

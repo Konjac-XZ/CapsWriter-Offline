@@ -151,7 +151,11 @@ async def handle_set_context_setting(
 
 
 async def handle_set_lexicon(_channels: DictationChannels, payload: Payload) -> object:
+    revision = payload.get("expected_revision")
+    if not isinstance(revision, str):
+        raise ValueError("未读取用户词库，请重新加载")
     return await asyncio.to_thread(
         update_lexicon_editor_text,
         str(payload.get("text", "")),
+        expected_revision=revision,
     )

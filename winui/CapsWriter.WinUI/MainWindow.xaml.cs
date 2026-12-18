@@ -38,8 +38,7 @@ public sealed partial class MainWindow : Window
     private bool _f14WasDown;
     private bool _f15WasDown;
     private bool _f16WasDown;
-    private long _lastFunctionKeyToggleTimestamp;
-    private long _lastF16ToggleTimestamp;
+    private readonly Dictionary<int, long> _lastToggleByKey = [];
 
     public MainWindow()
     {
@@ -84,8 +83,9 @@ public sealed partial class MainWindow : Window
     {
         DisplayArea area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
         Windows.Graphics.RectInt32 workArea = area.WorkArea;
-        int width = Math.Min(720, workArea.Width - 24);
-        int height = Math.Min(640, workArea.Height - 24);
+        double scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+        int width = Math.Min((int)Math.Round(720 * scale), workArea.Width - 24);
+        int height = Math.Min((int)Math.Round(640 * scale), workArea.Height - 24);
         AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(
             workArea.X + workArea.Width - width - 12,
             workArea.Y + workArea.Height - height - 12,
@@ -282,21 +282,13 @@ public sealed partial class MainWindow : Window
     private void ToggleFunctionKey(int id, string name, bool fromPoll)
     {
         long now = Environment.TickCount64;
-        long previous = id == F16HotkeyId
-            ? _lastF16ToggleTimestamp
-            : _lastFunctionKeyToggleTimestamp;
-        if (now - previous < 200)
+        // The polling fallback and WM_HOTKEY can report the same keypress.
+        // Switching keep-alive must not suppress a different recording key.
+        if (_lastToggleByKey.TryGetValue(id, out long previous) && now - previous < 200)
         {
             return;
         }
-        if (id == F16HotkeyId)
-        {
-            _lastF16ToggleTimestamp = now;
-        }
-        else
-        {
-            _lastFunctionKeyToggleTimestamp = now;
-        }
+        _lastToggleByKey[id] = now;
         DateTimeOffset observedAt = DateTimeOffset.UtcNow;
         double observedMonotonicMs = Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency);
         string? feedbackId = id == F15HotkeyId || id == F16HotkeyId
@@ -332,19 +324,32 @@ public sealed partial class MainWindow : Window
         }
         else if (id == F15HotkeyId)
         {
-            _ = ((App)Application.Current).ServiceClient.ToggleRecordingAsync("f15", feedbackId);
+            _ = ToggleRecordingAsync("f15", feedbackId);
         }
         else if (id == F16HotkeyId)
         {
             PythonServiceClient client = ((App)Application.Current).ServiceClient;
             if (client.TranslationShortcutEnabled)
             {
-                _ = client.ToggleRecordingAsync("f16", feedbackId);
+                _ = ToggleRecordingAsync("f16", feedbackId);
             }
             else
             {
                 ShowWindow();
             }
+        }
+    }
+
+    private static async Task ToggleRecordingAsync(string shortcut, string? feedbackId)
+    {
+        PythonServiceClient client = ((App)Application.Current).ServiceClient;
+        try
+        {
+            await client.ToggleRecordingAsync(shortcut, feedbackId);
+        }
+        catch (Exception exception)
+        {
+            client.ReportLocalException("keyboard.toggle_failed", $"录音热键 {shortcut} 执行失败", exception);
         }
     }
 
@@ -451,6 +456,9 @@ public sealed partial class MainWindow : Window
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate IntPtr WindowProcedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
 
     private static IntPtr SetWindowLongPointer(IntPtr window, int index, IntPtr value) =>
         IntPtr.Size == 8
