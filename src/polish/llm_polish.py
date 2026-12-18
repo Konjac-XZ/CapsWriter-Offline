@@ -6,8 +6,11 @@ import asyncio
 import inspect
 import logging
 import re
+import tempfile
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, cast
 
 import yaml
@@ -28,6 +31,7 @@ from src.polish.request_context import (
 from src.polish.translation_service import execute_translation
 
 _LOGGER = logging.getLogger("capswriter.polish.llm")
+_MODEL_WRITE_LOCK = threading.Lock()
 
 DEFAULT_TRANSLATION_PROMPT = (
     "Translate the polished transcript into the other language. If it is predominantly "
@@ -91,21 +95,42 @@ def get_polish_model_name() -> str:
     return model.strip() if isinstance(model, str) else ""
 
 
-def update_polish_model_name(model_name: str) -> bool:
-    model_name = model_name.strip()
-    if not _is_litellm_model_name(model_name):
-        return False
+def get_translation_model_name() -> str:
+    """Return the saved override. An empty string follows the polish model."""
+    model = _cfg().get("translation_model", "")
+    return model.strip() if isinstance(model, str) else ""
 
+
+def update_polish_model_name(model_name: str) -> bool:
+    return _update_model_name("model", model_name)
+
+
+def update_translation_model_name(model_name: str) -> bool:
+    return _update_model_name("translation_model", model_name)
+
+
+def _update_model_name(key: str, model_name: str) -> bool:
+    model_name = model_name.strip()
+    if model_name:
+        if not _is_litellm_model_name(model_name) or model_name.endswith("/"):
+            return False
+    elif key != "translation_model":
+        return False
+    with _MODEL_WRITE_LOCK:
+        return _save_model_name(key, model_name)
+
+
+def _save_model_name(key: str, model_name: str) -> bool:
     config_path = config_cache.get_polish_config_path()
     try:
-        original = config_path.read_text(encoding="utf-8")
-        data = yaml.safe_load(original) or {}
+        original = config_path.read_bytes().decode("utf-8")
+        data = yaml.safe_load(original)
     except Exception as exc:
         log_exception(
             _LOGGER,
             "ERROR",
             "polish.config_update_read_failed",
-            "更新润色模型前读取配置失败",
+            "更新后处理模型前读取配置失败",
             exc,
             config_file=config_path.name,
         )
@@ -122,13 +147,17 @@ def update_polish_model_name(model_name: str) -> bool:
         return False
 
     lines = original.splitlines(keepends=True)
-    model_pattern = re.compile(r"^model\s*:")
-    replacement = f"model: {model_name}"
+    model_pattern = re.compile(rf"^{key}\s*:")
+    value = (
+        model_name if model_name and not model_name.endswith(":") else f"'{model_name}'"
+    )
+    replacement = f"{key}: {value}"
     for index, line in enumerate(lines):
         content = line.rstrip("\r\n")
         if model_pattern.match(content):
             newline = line[len(content) :]
-            lines[index] = replacement + newline
+            comment = re.search(r"\s+#.*$", content)
+            lines[index] = replacement + (comment.group() if comment else "") + newline
             break
     else:
         newline = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
@@ -144,20 +173,32 @@ def update_polish_model_name(model_name: str) -> bool:
         )
         lines.insert(insert_at, replacement + newline)
 
+    temporary: Path | None = None
     try:
-        config_path.write_text("".join(lines), encoding="utf-8")
+        updated = "".join(lines)
+        if yaml.safe_load(updated) != {**data, key: model_name}:
+            raise ValueError("model update would change unrelated settings")
+        with tempfile.NamedTemporaryFile(
+            dir=config_path.parent, suffix=".tmp", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(updated.encode("utf-8"))
+        temporary.replace(config_path)
     except Exception as exc:
         log_exception(
             _LOGGER,
             "ERROR",
             "polish.config_update_write_failed",
-            "写入润色模型失败",
+            "写入后处理模型失败",
             exc,
             config_file=config_path.name,
         )
         return False
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
-    return reload_polish_config() and get_polish_model_name() == model_name
+    return reload_polish_config() and _cfg().get(key) == model_name
 
 
 def _is_litellm_model_name(model_name: object) -> bool:
@@ -227,7 +268,7 @@ async def translate_text(
     """Translate a polished result without adding polishing context or postprocessors."""
     cfg = _cfg()
     prompt = get_translation_prompt_text().strip()
-    model = get_polish_model_name()
+    model = get_translation_model_name() or get_polish_model_name()
     if not prompt or not _is_litellm_model_name(model):
         raise RuntimeError("translation LLM is not configured")
 
@@ -282,7 +323,7 @@ async def polish_text(
         except Exception:
             pass
 
-    # Context capture may have started before a diagnostics-page model switch.
+    # Context capture may have started before a model switch in Settings.
     # Resolve the model again at request time so the next LLM request uses the
     # newly persisted setting without restarting the backend.
     live_model = get_polish_model_name()

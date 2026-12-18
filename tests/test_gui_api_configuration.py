@@ -209,10 +209,8 @@ def test_context_setting_rejects_readback_mismatch(monkeypatch, caplog):
     assert "requested=True persisted=False" in caplog.text
 
 
-def test_native_gui_updates_polish_model_without_reformatting_config(
-    monkeypatch,
-    tmp_path: Path,
-):
+@pytest.fixture
+def model_config(monkeypatch, tmp_path: Path) -> Path:
     config_path = tmp_path / "polish.yaml"
     config_path.write_text(
         "# keep this comment\nenabled: true\n"
@@ -224,10 +222,73 @@ def test_native_gui_updates_polish_model_without_reformatting_config(
     monkeypatch.setattr(config_cache, "_polish_config_mtime", None)
     monkeypatch.setattr(config_cache, "_polish_config_has_last_known_good", False)
     monkeypatch.setattr(config_cache, "_polish_config_degraded", False)
+    return config_path
 
+
+def test_native_gui_updates_polish_model_without_reformatting_config(model_config):
     result = configuration.update_llm_model("openai/mimo-v2.5")
 
     assert result == {"model": "openai/mimo-v2.5", "apply_mode": "immediate"}
-    assert config_path.read_text(encoding="utf-8") == (
+    assert model_config.read_text(encoding="utf-8") == (
         "# keep this comment\nenabled: true\nmodel: openai/mimo-v2.5\nprompt: keep me\n"
     )
+
+
+def test_translation_model_override_round_trips_independently(model_config, channels):
+    from src.gui_api import service
+
+    def set_model(command, model):
+        result = asyncio.run(
+            service._dispatch_command(channels, command, {"model": model})
+        )
+        assert result == {"model": model.strip(), "apply_mode": "immediate"}
+
+    assert configuration.get_configuration_snapshot()["translation_model"] == ""
+    set_model("set_translation_model", " openai/mimo-v2.5-pro ")
+    set_model("set_llm_model", "openai/new-model")
+    assert config_cache.reload_polish_config()
+    snapshot = configuration.get_configuration_snapshot()
+    assert snapshot["translation_model"] == "openai/mimo-v2.5-pro"
+    assert snapshot["llm_model"] == "openai/new-model"
+    set_model("set_translation_model", "openrouter/example/translator")
+    assert llm_polish.get_polish_model_name() == "openai/new-model"
+    assert llm_polish.get_translation_model_name() == "openrouter/example/translator"
+    set_model("set_translation_model", "")
+    data = yaml.safe_load(model_config.read_text(encoding="utf-8"))
+    assert data["translation_model"] == ""
+    assert data["model"] == "openai/new-model"
+    assert data["prompt"] == "keep me"
+    assert configuration.get_configuration_snapshot()["translation_model"] == ""
+
+
+@pytest.mark.parametrize("model", ["bad-name", "openai/", "openai/model\nmodel: bad"])
+def test_invalid_translation_model_preserves_config(model_config, model):
+    original = model_config.read_bytes()
+    assert not llm_polish.update_translation_model_name(model)
+    assert model_config.read_bytes() == original
+
+
+def test_translation_model_write_preserves_nested_keys_and_comments(model_config):
+    original = (
+        b"provider: litellm\r\nmodel: openai/my-model  # polish\r\n"
+        b"translation_model: openai/old  # translation\r\n"
+        b"nested:\r\n  translation_model: openai/old\r\n"
+    )
+    model_config.write_bytes(original)
+    assert llm_polish.update_translation_model_name("openai/new")
+    assert model_config.read_bytes() == original.replace(
+        b"openai/old", b"openai/new", 1
+    )
+
+
+def test_translation_write_failure_keeps_previous_settings(model_config, monkeypatch):
+    original = model_config.read_bytes()
+
+    def fail_replace(*_args):
+        raise OSError("write blocked")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="failed to persist"):
+        configuration.update_translation_model("openai/test")
+    assert model_config.read_bytes() == original
+    assert llm_polish.get_translation_model_name() == ""

@@ -41,6 +41,7 @@ def test_translation_request_uses_only_prompt_and_source(monkeypatch, polish_ena
 
     assert result == "Hello"
     assert streamed == ["Hello"]
+    assert requests[0].model == "openai/example"
     assert requests[0].messages == [
         {"role": "system", "content": "Translate the transcript."},
         {

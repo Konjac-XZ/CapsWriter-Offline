@@ -36,13 +36,15 @@ def test_rules_keep_order_and_only_explicit_true_strips_punctuation():
 
 
 @pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize("override", ["", "openai/translator"])
 def test_translation_applies_foreground_profile_and_closes_private_client(
-    monkeypatch, failure
+    monkeypatch, failure, override
 ):
     calls = []
-    model = "openai/example"
+    model = override or "openai/example"
     cfg = {
-        "model": model,
+        "model": "openai/example",
+        "translation_model": override,
         "temperature": "0.25",
         "max_output_tokens": "321",
         "timeout": 17,
@@ -80,6 +82,7 @@ def test_translation_applies_foreground_profile_and_closes_private_client(
         assert asyncio.run(llm_polish.translate_text("source")) == "ok"
 
     config, request, closed = calls
+    assert llm_polish.get_polish_model_name() == "openai/example"
     assert config.base_url == "https://example.invalid"
     assert config.timeout_s == 17
     assert "api_base" not in config.options

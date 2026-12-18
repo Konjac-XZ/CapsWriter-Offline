@@ -1,6 +1,13 @@
 # Polish model request profiles
 
-`config/polish/polish.yaml` selects the LiteLLM model. Model-specific request
+Choose the two LiteLLM models in `设置` → `后处理模型` or edit the top-level
+fields in `config/polish/polish.yaml`. Polishing uses `model`. Translation uses
+`translation_model` when set. An empty or missing value selects `跟随润色模型`
+and follows future changes to `model`. Choosing a specific translation model
+keeps it fixed even if it currently matches the polishing model.
+
+Both steps share the endpoint and credentials. Each applies the `foreground`
+profile for its own model and uses its own prompt. Model-specific request
 options belong under `litellm.model_profiles`, keyed by the complete LiteLLM
 model ID. Add the following entries to existing configurations to preserve the
 current Qwen, MiMo, DeepSeek, and Doubao behavior:

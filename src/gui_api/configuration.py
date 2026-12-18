@@ -18,10 +18,12 @@ from src.polish.context_settings import (
 from src.polish.llm_polish import (
     get_polish_model_name,
     get_polish_prompt_text,
+    get_translation_model_name,
     get_translation_prompt_text,
     is_llm_polish_enabled,
     update_polish_model_name,
     update_polish_prompt_text,
+    update_translation_model_name,
     update_translation_prompt_text,
 )
 from src.polish.vision_context import (
@@ -74,6 +76,7 @@ def _read_configuration_snapshot() -> dict[str, object]:
         "llm_prompt": get_polish_prompt_text(),
         "translation_prompt": get_translation_prompt_text(),
         "llm_model": get_polish_model_name(),
+        "translation_model": get_translation_model_name(),
         "llm_enabled": is_llm_polish_enabled(),
         **postprocessing_snapshot(),
         "history_context_enabled": get_history_context_enabled(default=False),
@@ -131,6 +134,16 @@ def update_llm_model(model: str) -> dict[str, object]:
     confirmed = get_polish_model_name()
     if confirmed != requested:
         raise OSError("LLM model readback mismatch")
+    return {"model": confirmed, "apply_mode": "immediate"}
+
+
+def update_translation_model(model: str) -> dict[str, object]:
+    requested = model.strip()
+    if not update_translation_model_name(requested):
+        raise OSError("failed to persist the translation model")
+    confirmed = get_translation_model_name()
+    if confirmed != requested:
+        raise OSError("translation model readback mismatch")
     return {"model": confirmed, "apply_mode": "immediate"}
 
 

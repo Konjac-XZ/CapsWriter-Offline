@@ -53,6 +53,7 @@ COMMANDS = build_registry(
         ("set_llm_prompt", configuration.handle_set_llm_prompt),
         ("set_translation_prompt", configuration.handle_set_translation_prompt),
         ("set_llm_model", configuration.handle_set_llm_model),
+        ("set_translation_model", configuration.handle_set_translation_model),
         ("set_context_setting", configuration.handle_set_context_setting),
         ("set_lexicon", configuration.handle_set_lexicon),
         ("get_learned_rules", personalization.handle_get_learned_rules),

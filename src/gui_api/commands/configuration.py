@@ -9,6 +9,7 @@ from src.gui_api.configuration import (
     update_context_setting,
     update_llm_model,
     update_llm_prompt,
+    update_translation_model,
 )
 from src.gui_api.lexicon import update_lexicon_editor_text
 from src.gui_api.protocol import Payload
@@ -117,6 +118,15 @@ async def handle_set_llm_model(
         update_llm_model,
         str(payload.get("model", "")),
     )
+
+
+async def handle_set_translation_model(
+    _channels: DictationChannels, payload: Payload
+) -> object:
+    model = payload.get("model")
+    if not isinstance(model, str):
+        raise ValueError("model must be a string")
+    return await asyncio.to_thread(update_translation_model, model)
 
 
 async def handle_set_context_setting(

@@ -41,6 +41,7 @@ V2_COMMANDS = frozenset(
         "set_llm_prompt",
         "set_translation_prompt",
         "set_llm_model",
+        "set_translation_model",
         "set_context_setting",
         "set_lexicon",
         "set_active_model",
@@ -83,6 +84,8 @@ def test_playback_aliases_have_identical_responses(
             "avoid_values and keywords must be arrays",
         ),
         ("set_learned_rule_reviewed", {"reviewed": 1}, "reviewed must be a boolean"),
+        ("set_translation_model", {"model": None}, "model must be a string"),
+        ("set_translation_model", {}, "model must be a string"),
         (
             "set_active_model",
             {"provider_id": " ", "model_id": "model"},
