@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 import numpy as np
+import pytest
 import yaml
 
 from src.provider.domain import (
@@ -402,6 +403,60 @@ def test_gpt_live_transcribe_uses_realtime_transcription_session(
     assert result.transport["emitted_deltas"] is True
     assert emitted[0].text == "Hello"
     assert fake_websocket.closed is True
+
+
+def test_replay_spills_without_dropping_samples_and_releases_after_one_use(monkeypatch):
+    monkeypatch.setattr(openai_ws, "_REPLAY_RAM_BYTES", 8)
+
+    async def exercise():
+        session = openai_ws.OpenAIStreamingSession("replay", 1.0)
+        session._chunk_bytes = 7
+        sent = []
+
+        async def start():
+            pass
+
+        async def send(frame):
+            sent.append(frame)
+
+        monkeypatch.setattr(session, "start", start)
+        monkeypatch.setattr(session, "_send_frame", send)
+        data = bytes(range(256)) * 600
+        await session._append_pcm(data[:8])
+        await session._append_pcm(data[8:])
+        assert session._audio_history.name is not None
+        sent.clear()
+        await session._restart_and_replay()
+        assert b"".join(sent) == data
+        assert session._audio_history.closed
+        await session._append_pcm(b"next")
+        assert session._history_bytes == len(data)
+
+    asyncio.run(exercise())
+
+
+def test_replay_deadline_covers_the_whole_transfer(monkeypatch):
+    monkeypatch.setattr(openai_ws, "get_timeout_seconds", lambda: 0.1)
+
+    async def exercise():
+        session = openai_ws.OpenAIStreamingSession("replay", 1.0)
+        session._chunk_bytes = 4
+        session._audio_history.write(b"1234" * 20)
+        session._history_bytes = 80
+
+        async def start():
+            pass
+
+        async def slow_send(frame):
+            await asyncio.sleep(0.03)
+
+        monkeypatch.setattr(session, "start", start)
+        monkeypatch.setattr(session, "_send_frame", slow_send)
+        with pytest.raises(TimeoutError):
+            await session._restart_and_replay()
+        assert session._audio_history.closed
+
+    asyncio.run(exercise())
 
 
 def test_gpt_live_transcribe_reconnects_and_replays_transient_failure(

@@ -89,9 +89,11 @@ def _execute(
         finish_task()
 
 
-def toggle_recording(mode: RecordingMode, *, feedback_id: str | None = None) -> None:
-    """Native hotkeys arrive as an edge, evaluated on the COM worker."""
-    action = keys.toggle(capturing=controller.channels.capture.active)
+def toggle_recording(
+    mode: RecordingMode, *, target_active: bool, feedback_id: str | None = None
+) -> None:
+    """Apply the state planned by the native command loop on the COM worker."""
+    action = RecordingAction.START if target_active else RecordingAction.FINISH
     _execute(action, mode, feedback_id=feedback_id)
 
 

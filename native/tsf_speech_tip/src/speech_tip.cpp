@@ -85,6 +85,7 @@ constexpr UINT_PTR kDispatchRetryTimer = 4;
 
 struct BoundEdit : ReceivedFrame {
     Microsoft::WRL::ComPtr<ITfContext> target;
+    std::intptr_t document = 0;
 };
 constexpr UINT_PTR kEditSessionWatchdogTimer = 1;
 constexpr UINT_PTR kScintillaTrackingTimer = 2;
@@ -323,6 +324,39 @@ private:
     std::uint64_t request_id_;
 };
 
+// Independent reference count: a host keeping the sink alive must neither
+// retain the service nor call into a later activation. No COM calls in events.
+class ThreadFocusSink final : public ITfThreadMgrEventSink {
+public:
+    ThreadFocusSink() noexcept { ++g_object_count; }
+    STDMETHODIMP QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (iid != IID_IUnknown && iid != IID_ITfThreadMgrEventSink) return E_NOINTERFACE;
+        *object = static_cast<ITfThreadMgrEventSink*>(this);
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        const ULONG count = --refs_;
+        if (!count) delete this;
+        return count;
+    }
+    STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
+    STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
+    STDMETHODIMP OnSetFocus(ITfDocumentMgr* current, ITfDocumentMgr* previous) override {
+        if (current != previous) generation.Changed();
+        return S_OK;
+    }
+    STDMETHODIMP OnPushContext(ITfContext*) override { generation.Changed(); return S_OK; }
+    STDMETHODIMP OnPopContext(ITfContext*) override { generation.Changed(); return S_OK; }
+    caps_writer::tsf::FocusGeneration generation;
+private:
+    ~ThreadFocusSink() { --g_object_count; }
+    std::atomic<ULONG> refs_{1};
+};
+
 class TextService final
     : public ITfTextInputProcessorEx,
       public ITfCompositionSink,
@@ -478,12 +512,9 @@ public:
             activation_thread_id_ = 0;
             return result;
         }
-        {
-            std::scoped_lock lock(foreground_hooks_mutex_);
-            foreground_hooks_[foreground_hook_] = this;
-        }
         const auto cleanup_failed_activation = [this]() noexcept {
             UnregisterForegroundHook();
+            focus_sink_.Reset();
             if (pipe_wake_event_ != nullptr) {
                 CloseHandle(pipe_wake_event_);
                 pipe_wake_event_ = nullptr;
@@ -497,6 +528,22 @@ public:
             activation_thread_id_ = 0;
         };
         try {
+            focus_sink_.Attach(new ThreadFocusSink());
+            // Both extra signals are optional. Some hosts expose no TSF
+            // events, others switch documents without changing the HWND.
+            Microsoft::WRL::ComPtr<ITfSource> source;
+            if (SUCCEEDED(thread_manager_->QueryInterface(IID_PPV_ARGS(&source))) && source &&
+                SUCCEEDED(source->AdviseSink(IID_ITfThreadMgrEventSink,
+                    focus_sink_.Get(), &focus_cookie_))) {
+                focus_source_ = std::move(source);
+            }
+            focus_hook_ = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, nullptr,
+                &TextService::ForegroundEventProc, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+            {
+                std::scoped_lock lock(foreground_hooks_mutex_);
+                foreground_hooks_[foreground_hook_] = this;
+                if (focus_hook_) foreground_hooks_[focus_hook_] = this;
+            }
             pipe_thread_ = std::thread([this] { PipeThreadMain(); });
         } catch (const std::bad_alloc& exception) {
             const HRESULT result =
@@ -569,6 +616,7 @@ public:
         if (pipe_thread_.joinable()) {
             pipe_thread_.join();
         }
+        focus_sink_.Reset();
         pipe_stop_event_.reset();
         if (pipe_wake_event_ != nullptr) {
             CloseHandle(pipe_wake_event_);
@@ -761,6 +809,12 @@ public:
                 tracked_range_, read_cookie, &observed_after_inspection);
         }
         std::wstring text = std::move(observed_after_inspection);
+        if (observed_after_result == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)) {
+            SendTrackingDiagnostic(tracked_session_, tracked_revision_, Status::InvalidFrame,
+                                   L"tracking_stopped range_too_large");
+            ClearTrackedTextState();
+            return S_OK;
+        }
         if (FAILED(observed_after_result)) {
             SendTrackingDiagnostic(
                 tracked_session_,
@@ -895,11 +949,12 @@ public:
         if (!edit_watchdog_.IsCurrent(request_id)) {
             return S_FALSE;
         }
-        if (static_cast<Operation>(frame.header.operation) == Operation::Begin &&
+        if (caps_writer::tsf::BindsFocus(frame.header) &&
             (!inbox_.IsCurrent(outstanding_generation_) ||
-             !BeginTargetCurrent(context, outstanding_focus_))) {
+             !BeginTargetCurrent(context, outstanding_focus_, outstanding_document_) ||
+             !focus_sink_ || !focus_sink_->generation.Allows(frame.header, outstanding_focus_generation_))) {
             if (outstanding_generation_ == dispatch_generation_) {
-                SendAck(frame, Status::NoContext);
+                SendAck(frame, caps_writer::tsf::LostEditTarget(frame.header));
             }
             return S_FALSE;
         }
@@ -1004,7 +1059,7 @@ private:
 
     static void CALLBACK ForegroundEventProc(
         HWINEVENTHOOK hook,
-        DWORD /*event*/,
+        DWORD event,
         HWND /*window*/,
         LONG /*object_id*/,
         LONG /*child_id*/,
@@ -1014,6 +1069,8 @@ private:
         const auto found = foreground_hooks_.find(hook);
         if (found != foreground_hooks_.end() &&
             found->second->pipe_wake_event_ != nullptr) {
+            found->second->focus_sink_->generation.Changed();
+            if (event == EVENT_OBJECT_FOCUS) return;
             SetEvent(found->second->pipe_wake_event_);
             if (found->second->dispatch_window_ != nullptr) {
                 PostMessageW(
@@ -1032,9 +1089,17 @@ private:
         {
             std::scoped_lock lock(foreground_hooks_mutex_);
             foreground_hooks_.erase(foreground_hook_);
+            if (focus_hook_) foreground_hooks_.erase(focus_hook_);
         }
         UnhookWinEvent(foreground_hook_);
         foreground_hook_ = nullptr;
+        if (focus_hook_) UnhookWinEvent(focus_hook_);
+        focus_hook_ = nullptr;
+        if (focus_source_) {
+            focus_source_->UnadviseSink(focus_cookie_);
+            focus_source_.Reset();
+        }
+        focus_cookie_ = TF_INVALID_COOKIE;
     }
 
     void InitializeDisplayAttributes() noexcept {
@@ -1387,6 +1452,8 @@ private:
     }
 
     void ResetEditSessionRecovery() noexcept {
+        reservation_ = {};
+        reserved_target_.Reset();
         DisarmEditSessionTimer();
         edit_watchdog_.Reset();
         outstanding_frame_.reset();
@@ -1422,6 +1489,8 @@ private:
         for (unsigned i = 0; i < 32; ++i) {
             auto delivery = inbox_.Take();
             if (delivery.disconnected) {
+                reservation_ = {};
+                reserved_target_.Reset();
                 dispatch_generation_ = delivery.generation;
                 edit_queue_.DiscardPending();
                 pipe_recovery_.Request();
@@ -1437,15 +1506,30 @@ private:
         ScheduleDispatch(kPipeFrameMessage);
     }
 
-    bool BeginTargetCurrent(ITfContext* target, HWND focus) const {
+    std::intptr_t FocusedDocument() const {
+        HWND editor = scintilla_adapter_enabled_ ? caps_writer::tsf::FocusedScintillaWindow() : nullptr;
+        return editor ? SendMessageW(editor, caps_writer::tsf::kSciGetDocPointer, 0, 0) : 0;
+    }
+
+    bool BeginTargetCurrent(ITfContext* target, HWND focus, std::intptr_t document) const {
         ITfContext* current = GetFocusedContext();
         const bool same = target && SameComIdentity(target, current);
         SafeRelease(current);
-        return caps_writer::tsf::CanBeginAtFocus(focus, GetFocus(), IsForegroundProcess(), same);
+        return caps_writer::tsf::CanBeginAtFocus(focus, GetFocus(), IsForegroundProcess(), same)
+            && document == FocusedDocument();
     }
 
     void QueueEdit(BoundEdit frame) {
         const auto operation = static_cast<Operation>(frame.header.operation);
+        const bool reserve = caps_writer::tsf::ReservesBegin(frame.header);
+        if (reserve) {
+            reservation_.Start(frame.header, frame.focus_generation);
+            reserved_target_.Reset();
+        }
+        if (!focus_sink_->generation.Allows(frame.header, frame.focus_generation)) {
+            SendAck(frame, caps_writer::tsf::LostEditTarget(frame.header));
+            return;
+        }
         if (operation == Operation::Ping) {
             SendAck(frame, Status::Applied);
             return;
@@ -1468,6 +1552,22 @@ private:
             SendAck(frame, Status::IgnoredNotForeground);
             return;
         }
+        if (reserve) {
+            frame.target.Attach(GetFocusedContext());
+            frame.document = FocusedDocument();
+            if (!frame.focus || frame.focus != GetFocus() ||
+                !focus_sink_->generation.Allows(frame.header, frame.focus_generation)) {
+                SendAck(frame, caps_writer::tsf::LostEditTarget(frame.header));
+                return;
+            }
+            if (!frame.target) {
+                SendAck(frame, Status::NoContext);
+                return;
+            }
+            reserved_focus_ = frame.focus;
+            reserved_document_ = frame.document;
+            reserved_target_ = frame.target;
+        }
         if (scintilla_adapter_enabled_ &&
             operation == Operation::QueryContext &&
             TryHandleScintillaContextQuery(frame)) {
@@ -1481,8 +1581,22 @@ private:
         }
 
         if (operation == Operation::Begin) {
-            frame.target.Attach(GetFocusedContext());
-            if (!frame.target || frame.focus != GetFocus()) {
+            if (reservation_.Required()) {
+                if (!reservation_.Consume(frame.header, frame.focus_generation)) {
+                    SendAck(frame, Status::NoContext);
+                    return;
+                }
+                frame.target = std::move(reserved_target_);
+                frame.document = reserved_document_;
+                if (frame.focus != reserved_focus_) {
+                    SendAck(frame, Status::NoContext);
+                    return;
+                }
+            } else {
+                frame.target.Attach(GetFocusedContext());
+                frame.document = FocusedDocument();
+            }
+            if (!frame.target || !frame.focus || frame.focus != GetFocus()) {
                 SendAck(frame, Status::NoContext);
                 return;
             }
@@ -1536,17 +1650,18 @@ private:
                 }
                 context = tracked_context_;
                 context->AddRef();
-            } else if (operation == Operation::QueryContext &&
-                composition_ != nullptr && context_ != nullptr) {
-                context = context_;
-                context->AddRef();
-            } else if (operation == Operation::Begin) {
-                if (!BeginTargetCurrent(frame.target.Get(), frame.focus)) {
-                    SendAck(frame, Status::NoContext);
+            } else if (caps_writer::tsf::BindsFocus(frame.header)) {
+                if (!BeginTargetCurrent(frame.target.Get(), frame.focus, frame.document) ||
+                    !focus_sink_->generation.Allows(frame.header, frame.focus_generation)) {
+                    SendAck(frame, caps_writer::tsf::LostEditTarget(frame.header));
                     edit_queue_.Complete();
                     continue;
                 }
                 context = frame.target.Detach();
+            } else if (operation == Operation::QueryContext &&
+                composition_ != nullptr && context_ != nullptr) {
+                context = context_;
+                context->AddRef();
             } else if (operation == Operation::QueryContext) {
                 context = GetFocusedContext();
                 if (context == nullptr) {
@@ -1567,6 +1682,8 @@ private:
 
             Frame request_frame{frame.header, {}};
             outstanding_focus_ = frame.focus;
+            outstanding_focus_generation_ = frame.focus_generation;
+            outstanding_document_ = frame.document;
             outstanding_generation_ = dispatch_generation_;
             const std::uint64_t request_id = edit_watchdog_.Begin();
             auto* edit_session = new (std::nothrow) EditSession(
@@ -1630,7 +1747,10 @@ private:
             return Status::NoContext;
         }
         std::wstring original_selection_text;
-        result = ReadRangeText(selection.range, edit_cookie, &original_selection_text);
+        // This copy is required to roll back a cancelled composition. It must
+        // never be truncated by the optional tracking or diagnostic budgets.
+        result = ReadRangeTextLimited(selection.range, edit_cookie,
+            original_selection_text.max_size(), &original_selection_text);
         ITfContextComposition* context_composition = nullptr;
         if (SUCCEEDED(result)) {
             result = context->QueryInterface(IID_PPV_ARGS(&context_composition));
@@ -1718,11 +1838,9 @@ private:
         composition->GetRange(&range);
         ITfRange* tracked_range = nullptr;
         std::wstring committed_text;
-        if (range != nullptr) {
-            if (SUCCEEDED(ReadRangeText(range, edit_cookie, &committed_text))) {
-                range->Clone(&tracked_range);
-            }
-        }
+        const bool track = range != nullptr &&
+            SUCCEEDED(ReadRangeText(range, edit_cookie, &committed_text));
+        if (track) range->Clone(&tracked_range);
         const HWND scintilla_window = scintilla_adapter_enabled_
             ? caps_writer::tsf::FocusedScintillaWindow()
             : nullptr;
@@ -1743,8 +1861,8 @@ private:
             std::chrono::steady_clock::now() - end_started);
         composition->Release();
         std::wstring text_after_end;
-        const HRESULT read_after_end_result = range == nullptr
-            ? E_POINTER
+        const HRESULT read_after_end_result = !track
+            ? E_PENDING
             : ReadRangeText(range, edit_cookie, &text_after_end);
         SendTrackingDiagnostic(
             frame.header.session_id,
@@ -1757,7 +1875,10 @@ private:
                 L" text=\"" + EscapeDiagnosticText(text_after_end) + L"\"");
         if (SUCCEEDED(result)) {
             ClearDisplayAttribute(context, range, edit_cookie);
-            if (scintilla_window != nullptr) {
+            if (!track) {
+                SendTrackingDiagnostic(frame.header.session_id, frame.header.revision,
+                    Status::EditSessionFailed, L"tracking_skipped range_too_large_or_unavailable");
+            } else if (scintilla_window != nullptr) {
                 StartScintillaTracking(
                     scintilla_window,
                     frame.header.session_id,
@@ -2051,7 +2172,7 @@ private:
         if (composition_ != nullptr && context == context_) {
             result = composition_->GetRange(&range);
             selection_style = original_selection_style_;
-            selection_text = original_selection_text_;
+            selection_text = original_selection_text_.substr(0, kContextSelectionCharacters);
         } else {
             TF_SELECTION selection{};
             ULONG fetched = 0;
@@ -2087,6 +2208,9 @@ private:
             }
         }
 
+        if (!selection_text.empty() && IS_HIGH_SURROGATE(selection_text.back())) {
+            selection_text.pop_back();
+        }
         std::wstring prefix;
         std::wstring suffix;
         result = ReadSurroundingText(
@@ -2112,34 +2236,19 @@ private:
         ITfRange* source,
         TfEditCookie edit_cookie,
         std::wstring* text) {
-        if (source == nullptr || text == nullptr) {
-            return E_INVALIDARG;
+        constexpr auto limit = caps_writer::tsf::kTrackingCharacters;
+        const HRESULT result = ReadRangeTextLimited(source, edit_cookie, limit + 1, text);
+        if (SUCCEEDED(result) && text->size() > limit) {
+            text->clear();
+            return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
         }
-        ITfRange* reader = nullptr;
-        HRESULT result = source->Clone(&reader);
-        if (FAILED(result) || reader == nullptr) {
-            return FAILED(result) ? result : E_FAIL;
-        }
-        constexpr ULONG kBufferCharacters = 1024;
-        wchar_t buffer[kBufferCharacters];
-        while (SUCCEEDED(result)) {
-            ULONG fetched = 0;
-            result = reader->GetText(
-                edit_cookie,
-                TF_TF_MOVESTART,
-                buffer,
-                kBufferCharacters,
-                &fetched);
-            if (FAILED(result) || fetched == 0) {
-                break;
-            }
-            text->append(buffer, fetched);
-        }
-        reader->Release();
         return result;
     }
 
     static std::wstring EscapeDiagnosticText(const std::wstring& text) {
+        if (text.size() > 64 * 1024) {
+            return L"<large range: " + std::to_wstring(text.size()) + L" UTF-16 units>";
+        }
         std::wstring escaped;
         escaped.reserve(text.size());
         for (const wchar_t character : text) {
@@ -2423,6 +2532,10 @@ private:
                 suffix);
         }
         SafeRelease(after);
+        // The TSF range limit counts UTF-16 units. Never split a supplementary
+        // character at the outer edges of a context window.
+        if (!prefix->empty() && IS_LOW_SURROGATE(prefix->front())) prefix->erase(0, 1);
+        if (!suffix->empty() && IS_HIGH_SURROGATE(suffix->back())) suffix->pop_back();
         return result;
     }
 
@@ -3661,7 +3774,8 @@ private:
             Operation::TrackingDiagnostic);
         event.header.revision = revision;
         event.header.session_id = session_id;
-        event.text = detail;
+        event.text = detail.size() <= caps_writer::tsf::kMaxTextBytes / sizeof(wchar_t)
+            ? detail : L"oversize diagnostic chars=" + std::to_wstring(detail.size());
         event.header.text_bytes = static_cast<std::uint32_t>(
             event.text.size() * sizeof(wchar_t));
         event.header.status = static_cast<std::uint32_t>(status);
@@ -3920,6 +4034,11 @@ private:
                     (frame.header.text_bytes % sizeof(wchar_t)) != 0) {
                     break;
                 }
+                if (caps_writer::tsf::BindsFocus(frame.header)) {
+                    frame.focus_generation = focus_sink_->generation.Current();
+                    GUITHREADINFO info{sizeof(GUITHREADINFO)};
+                    if (GetGUIThreadInfo(activation_thread_id_, &info)) frame.focus = info.hwndFocus;
+                }
                 if (frame.header.text_bytes > 0) {
                     frame.text.resize(frame.header.text_bytes / sizeof(wchar_t));
                     if (!ReadExactWithWake(
@@ -3929,10 +4048,6 @@ private:
                         frame.header.text_bytes)) {
                         break;
                     }
-                }
-                if (static_cast<Operation>(frame.header.operation) == Operation::Begin) {
-                    GUITHREADINFO info{sizeof(GUITHREADINFO)};
-                    if (GetGUIThreadInfo(activation_thread_id_, &info)) frame.focus = info.hwndFocus;
                 }
                 bool wake = false;
                 std::optional<ReceivedFrame> stale;
@@ -4035,6 +4150,7 @@ private:
             frame.text.assign(json.begin(), json.end());
             frame.header.text_bytes = static_cast<std::uint32_t>(
                 frame.text.size() * sizeof(wchar_t));
+            if (!caps_writer::tsf::FitsWire(frame)) return true;
             // A timed-out partial diagnostic corrupts framing. Reconnect before
             // sending anything else, even though diagnostics are optional.
             return caps_writer::tsf::WritePipeExact(
@@ -4051,6 +4167,10 @@ private:
         const Frame& request,
         Status status,
         const std::wstring& response_text = {}) {
+        if (caps_writer::tsf::ReservesBegin(request.header) &&
+            reservation_.Finish(request.header, status) && status != Status::Applied) {
+            reserved_target_.Reset();
+        }
         if (!connected_.load()) {
             return;
         }
@@ -4158,6 +4278,10 @@ private:
     caps_writer::tsf::PipeHandle pipe_stop_event_{nullptr};
     HANDLE pipe_wake_event_ = nullptr;
     HWINEVENTHOOK foreground_hook_ = nullptr;
+    HWINEVENTHOOK focus_hook_ = nullptr;
+    Microsoft::WRL::ComPtr<ThreadFocusSink> focus_sink_;
+    Microsoft::WRL::ComPtr<ITfSource> focus_source_;
+    DWORD focus_cookie_ = TF_INVALID_COOKIE;
     std::mutex outgoing_mutex_;
     std::deque<Frame> outgoing_;
 
@@ -4171,6 +4295,12 @@ private:
     std::uint64_t dispatch_generation_ = 0;
     std::uint64_t outstanding_generation_ = 0;
     HWND outstanding_focus_ = nullptr;
+    std::uint64_t outstanding_focus_generation_ = 0;
+    std::intptr_t outstanding_document_ = 0;
+    caps_writer::tsf::BeginReservation reservation_;
+    HWND reserved_focus_ = nullptr;
+    std::intptr_t reserved_document_ = 0;
+    Microsoft::WRL::ComPtr<ITfContext> reserved_target_;
     caps_writer::tsf::PendingEdits<BoundEdit> edit_queue_;
     caps_writer::tsf::EditSessionWatchdogState edit_watchdog_;
     std::optional<Frame> outstanding_frame_;

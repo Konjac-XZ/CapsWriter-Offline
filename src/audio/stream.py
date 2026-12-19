@@ -53,6 +53,10 @@ def _find_wasapi_input(name: str) -> dict[str, Any]:
     raise sd.PortAudioError(f"找不到所选输入设备的 WASAPI 端点：{name}")
 
 
+class _NoInputEndpoint(RuntimeError):
+    """The active Windows capture catalog is empty, e.g. a headset is unplugged."""
+
+
 class InputDevice:
     """Own the prepared PortAudio stream across many foreground recordings.
 
@@ -211,16 +215,21 @@ class InputDevice:
             return self.snapshot()
 
     def _resolve_input(self, enumerator) -> tuple[str, str]:
+        if not self._input_devices:
+            # Do not erase the selected microphone during temporary removal
+            # when there is no other active endpoint to fall back to.
+            raise _NoInputEndpoint("系统当前没有可用录音设备")
         preferred = self._preferred_input()
         if not preferred:
             return get_default_input(enumerator)
         for endpoint_id, name in self._input_devices:
             if endpoint_id == preferred:
                 return endpoint_id, name
+        fallback = get_default_input(enumerator)
         set_app_state(INPUT_DEVICE_STATE_KEY, "")
         self._preferred_endpoint_id = ""
         _LOGGER.warning("所选输入设备已丢失，已回落到系统默认")
-        return get_default_input(enumerator)
+        return fallback
 
     def _apply_capture_state(self) -> None:
         stream = self.stream
@@ -305,7 +314,8 @@ class InputDevice:
         enumerator = None
         notifications = None
         registered = False
-        failed = False
+        last_failure = None
+        attempts = 0
         retry_delay = 0.5
         try:
             enumerator = AudioUtilities.GetDeviceEnumerator()
@@ -321,27 +331,41 @@ class InputDevice:
                 self._wake.clear()
                 try:
                     self.reconcile(enumerator)
-                    if failed:
-                        _LOGGER.info("输入设备已恢复：%s", self._device_name)
-                    failed = False
+                    if last_failure:
+                        _LOGGER.info(
+                            "输入设备已恢复：%s，重试 %d 次",
+                            self._device_name,
+                            attempts,
+                        )
+                    last_failure = None
+                    attempts = 0
                     retry_delay = 0.5
                     # Keep the stream watchdog during a recording and poll if
                     # endpoint notifications could not be registered.
                     delay = 5.0 if self.capture.active or not registered else None
-                except Exception:
+                except Exception as exc:
                     try:
                         self.close()
                     except Exception:
                         _LOGGER.debug("关闭失效输入流失败", exc_info=True)
-                    if not failed:
+                    missing = isinstance(exc, _NoInputEndpoint)
+                    signature = (type(exc), str(exc))
+                    attempts += 1
+                    if signature != last_failure:
                         _LOGGER.warning(
-                            "输入设备暂不可用，保留录音并等待恢复", exc_info=True
+                            "输入设备暂不可用，保留录音并等待恢复：%s",
+                            exc,
+                            exc_info=not missing,
                         )
-                    else:
-                        _LOGGER.debug("重试输入设备", exc_info=True)
-                    failed = True
-                    delay = retry_delay
-                    retry_delay = min(5.0, retry_delay * 2)
+                        retry_delay = 0.5
+                    elif attempts % 12 == 0:
+                        _LOGGER.debug("输入设备已重试 %d 次：%s", attempts, exc)
+                    last_failure = signature
+                    # Device notifications and recording hotkeys wake us
+                    # immediately. Keep fast polling when they cannot do so.
+                    idle = missing and registered and not self.capture.active
+                    delay = min(retry_delay, 30.0 if idle else 5.0)
+                    retry_delay = delay * 2
                 if self._shutdown.is_set():
                     break
                 if self._wake.wait(delay):

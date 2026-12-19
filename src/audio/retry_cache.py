@@ -397,6 +397,7 @@ def _analyze_mp3_levels(path: Path) -> tuple[float, float] | None:
         [
             ffmpeg,
             "-hide_banner",
+            "-nostats",
             "-nostdin",
             "-i",
             str(path),
@@ -408,6 +409,7 @@ def _analyze_mp3_levels(path: Path) -> tuple[float, float] | None:
             "null",
             "-",
         ],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,

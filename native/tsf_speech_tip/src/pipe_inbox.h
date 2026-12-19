@@ -8,6 +8,7 @@ namespace caps_writer::tsf {
 
 struct ReceivedFrame : Frame {
     HWND focus = nullptr;
+    std::uint64_t focus_generation = 0;
 };
 
 // The window message carries only a wake-up. A disconnect invalidates all

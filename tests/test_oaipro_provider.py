@@ -2,13 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import ExitStack
 import io
 import json
+import mmap
+import shutil
+import tempfile
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 import wave
 
 import numpy as np
+import pytest
+
+from src.audio.pcm import pcm16, resample_audio
 
 from src.provider.domain import (
     FailureCode,
@@ -148,8 +156,11 @@ def test_provider_registration_alias_and_execution_plan() -> None:
     }
 
 
-def test_local_catalog_has_two_single_mode_oaipro_models() -> None:
-    manager = ProviderManager()
+def test_catalog_has_two_single_mode_oaipro_models(tmp_path: Path) -> None:
+    manager = ProviderManager(
+        Path(__file__).parent / "fixtures" / "providers",
+        state_path=tmp_path / "state.yaml",
+    )
     models = {
         item["ref"].key: item for item in manager.list_models(include_hidden=True)
     }
@@ -471,6 +482,73 @@ def _wav_bytes(*, sample_rate: int = 48_000, channels: int = 2) -> bytes:
     return output.getvalue()
 
 
+@pytest.mark.parametrize("channels", [1, 2])
+def test_piped_wav_unknown_lengths_end_on_the_last_complete_frame(
+    monkeypatch, channels
+):
+    source = _wav_bytes(channels=channels)
+    pipe = bytearray(source)
+    pipe[4:8] = pipe[40:44] = b"\xff" * 4
+    # Exercise both a full block followed by EOF and a partial final block.
+    for size in (1200 * channels, 1501 * channels):
+        monkeypatch.setattr(transport, "_BLOCK_SIZE", size)
+        expected = asyncio.run(transport.prepare_audio_payload(source))
+        assert asyncio.run(transport.prepare_audio_payload(bytes(pipe))) == expected
+        assert len(expected) == 4800
+    for truncated in (source[:-4], bytes(pipe[:-1])):
+        with pytest.raises(transport.AudioPreparationError, match="帧不完整"):
+            asyncio.run(transport.prepare_audio_payload(truncated))
+
+
+@pytest.mark.parametrize("width,rate", [(1, 16000), (2, 44100), (3, 48000), (4, 24000)])
+def test_wav_blocks_share_resampler_and_preserve_pcm(monkeypatch, width, rate):
+    raw = np.random.default_rng(11).bytes(131073 * width * 2)
+    source = io.BytesIO()
+    with wave.open(source, "wb") as wav:
+        wav.setparams((2, width, rate, 0, "NONE", "not compressed"))
+        wav.writeframes(raw)
+    mono = transport._decode_pcm_samples(raw, width).reshape(-1, 2).mean(axis=1)
+    expected = pcm16(resample_audio(mono, rate, 24000))
+    reads = []
+    original = wave.Wave_read.readframes
+
+    def readframes(self, count):
+        reads.append(count)
+        return original(self, count)
+
+    monkeypatch.setattr(wave.Wave_read, "readframes", readframes)
+    monkeypatch.setattr(transport, "_PCM_MEMORY_LIMIT", 1024)
+    with ExitStack() as stack:
+        pcm = asyncio.run(transport._prepare_pcm(source.getvalue(), stack))
+        assert isinstance(pcm, mmap.mmap)
+        assert pcm[:] == expected
+    assert pcm.closed
+    assert len(reads) > 1 and max(reads) <= 32768
+    public = asyncio.run(
+        transport.prepare_audio_payload(source.getvalue(), "audio/wav")
+    )
+    assert isinstance(public, bytes) and public == expected
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires local FFmpeg")
+def test_ffmpeg_decodes_to_spool_instead_of_stdout_pipe(monkeypatch):
+    source = _wav_bytes(sample_rate=24000, channels=1)
+    # Feed legal WAV through the FFmpeg path to compare PCM without MP3 loss.
+    expected = source[44:]
+    original = asyncio.create_subprocess_exec
+    monkeypatch.setattr(transport, "_BLOCK_SIZE", 512)
+
+    async def spawn(*args, **kwargs):
+        assert kwargs["stdout"] is output
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    with tempfile.SpooledTemporaryFile(max_size=128, mode="w+b") as output:
+        asyncio.run(transport._prepare_with_ffmpeg(source, output))
+        output.seek(0)
+        assert output.read() == expected
+
+
 def test_wav_file_upload_becomes_24khz_mono_pcm_and_uses_same_ws_turn(
     monkeypatch,
 ) -> None:
@@ -525,8 +603,8 @@ def test_invalid_file_fails_before_connect(monkeypatch) -> None:
         connected = True
         raise AssertionError("must not connect")
 
-    async def fail_decode(payload: bytes) -> bytes:
-        del payload
+    async def fail_decode(payload: bytes, output) -> None:
+        del payload, output
         raise transport.AudioPreparationError("unsupported payload")
 
     monkeypatch.setattr(transport.websockets, "connect", connect)

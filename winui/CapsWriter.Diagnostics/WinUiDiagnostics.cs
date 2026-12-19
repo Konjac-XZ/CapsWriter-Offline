@@ -4,6 +4,7 @@ public static class WinUiDiagnostics
 {
     private static readonly object Gate = new();
     private static DiagnosticLogSession? _session;
+    private static bool _closed;
 
     public static DiagnosticLogSession? Session => Volatile.Read(ref _session);
 
@@ -11,6 +12,7 @@ public static class WinUiDiagnostics
     {
         lock (Gate)
         {
+            ObjectDisposedException.ThrowIf(_closed, typeof(WinUiDiagnostics));
             return _session ??= DiagnosticLogSession.Create("winui");
         }
     }
@@ -56,10 +58,16 @@ public static class WinUiDiagnostics
 
     public static void Shutdown()
     {
+        DiagnosticLogSession? session;
         lock (Gate)
         {
-            _session?.Dispose();
+            _closed = true;
+            session = _session;
             _session = null;
         }
+        // Normally this drains the queue and closes the session. A permanently
+        // stalled disk must not keep the desktop process alive indefinitely.
+        if (session is not null && !Task.Run(session.Dispose).Wait(TimeSpan.FromSeconds(3)))
+            System.Diagnostics.Debug.WriteLine("Diagnostic writer did not drain before process exit.");
     }
 }

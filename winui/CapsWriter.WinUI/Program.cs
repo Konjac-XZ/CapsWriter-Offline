@@ -114,6 +114,8 @@ public static class Program
                 eventName,
                 "Unhandled WinUI exception",
                 exception: exception);
+            // A terminating AppDomain may never reach Main's finally block.
+            WinUiDiagnostics.Session?.FlushAsync().Wait(TimeSpan.FromSeconds(1));
         }
         catch
         {

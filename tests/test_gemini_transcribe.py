@@ -31,7 +31,7 @@ from src.transcribe.providers import GeminiProvider
 
 
 def _model(tmp_path: Path):
-    config_dir = Path(__file__).resolve().parents[1] / "config" / "providers"
+    config_dir = Path(__file__).parent / "fixtures" / "providers"
     manager = ProviderManager(config_dir, state_path=tmp_path / "state.yaml")
     assert ModelRef("gemini", "gemini-3.5-transcribe") in {
         item["ref"] for item in manager.list_models()
@@ -99,7 +99,7 @@ def test_custom_gemini_catalog_keeps_its_declared_models_and_visibility(
     ] == ["default"]
 
 
-def test_local_gemini_transcribe_model_uses_its_configured_settings(
+def test_gemini_transcribe_model_uses_its_configured_settings(
     tmp_path,
 ) -> None:
     resolved = _model(tmp_path)

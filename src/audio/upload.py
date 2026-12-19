@@ -52,7 +52,7 @@ class FileUpload:
 
 
 async def encode_audio(audio: np.ndarray) -> EncodedAudio:
-    processed, sample_rate = preprocess_audio(audio)
+    processed, sample_rate = await asyncio.to_thread(preprocess_audio, audio)
     buffer, mime, elapsed, rate, channels = await make_audio_payload(
         processed, sample_rate
     )

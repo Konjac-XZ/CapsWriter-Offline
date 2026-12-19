@@ -75,6 +75,57 @@ void TestReceiveBudgetAndDisconnect() {
 }
 
 void TestFocusBinding() {
+    using namespace caps_writer::tsf;
+    BeginReservation reservation;
+    FrameHeader query{};
+    query.operation = static_cast<std::uint16_t>(Operation::QueryContext);
+    Check(!ReservesBegin(query), "context reads cannot reserve BEGIN");
+    Check(LostEditTarget(query) == Status::NoContext, "legacy query changed");
+    query.status = 1;
+    Check(ReservesBegin(query), "preview did not request a reservation");
+    Check(LostEditTarget(query) == Status::EditSessionFailed,
+        "lost reserved context could trigger keyboard fallback");
+    FrameHeader begin{};
+    begin.operation = static_cast<std::uint16_t>(Operation::Begin);
+    Check(LostEditTarget(begin) == Status::NoContext,
+        "a rejected BEGIN must not claim uncertain composition ownership");
+    FocusGeneration focus;
+    const auto original = focus.Current();
+    Check(reservation.Consume(begin, original), "legacy v1 broker rejected");
+    reservation.Start(query, original);
+    Check(!reservation.Consume(begin, original), "BEGIN before ACK accepted");
+    reservation.Finish(query, Status::Applied);
+    Check(reservation.Consume(begin, original), "matching preview rejected");
+    Check(!reservation.Consume(begin, original), "reservation replayed");
+    reservation.Start(query, original);
+    reservation.Finish(query, Status::Applied);
+    focus.Changed(); // A -> B
+    focus.Changed(); // B -> A with identical HWND and context
+    Check(!reservation.Consume(begin, focus.Current()), "returned focus reused old query");
+    Check(!reservation.Consume(begin, original), "stale BEGIN revived consumed query");
+    Check(!focus.Allows(query, original), "delayed reserved query crossed focus change");
+    const auto next = focus.Current();
+    reservation.Start(query, next);
+    reservation.Finish(query, Status::Applied);
+    Check(reservation.Consume(begin, next) && focus.Allows(begin, next),
+          "freshly reserved BEGIN rejected");
+    focus.Changed();
+    focus.Changed();
+    Check(!focus.Allows(begin, next), "already dispatched BEGIN survived focus round trip");
+    auto read = query;
+    read.status = 0;
+    Check(focus.Allows(read, next), "ordinary query incorrectly invalidated");
+    auto cancel = begin;
+    cancel.operation = static_cast<std::uint16_t>(Operation::Cancel);
+    Check(focus.Allows(cancel, next), "rollback incorrectly invalidated");
+    reservation.Start(query, focus.Current());
+    reservation.Finish(query, Status::Applied);
+    FrameHeader newer = query;
+    newer.session_id[0] = 4;
+    reservation.Start(newer, focus.Current());
+    reservation.Finish(newer, Status::NoContext);
+    reservation.Finish(query, Status::Applied);
+    Check(!reservation.Consume(begin, focus.Current()), "old reservation reused on query failure");
     using caps_writer::tsf::CanBeginAtFocus;
     HWND first = reinterpret_cast<HWND>(static_cast<UINT_PTR>(1));
     HWND second = reinterpret_cast<HWND>(static_cast<UINT_PTR>(2));

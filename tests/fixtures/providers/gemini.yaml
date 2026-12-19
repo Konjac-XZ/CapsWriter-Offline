@@ -1,0 +1,12 @@
+name: Gemini
+type: gemini
+settings:
+  base_url: https://generativelanguage.googleapis.com
+models:
+  gemini-3.5-transcribe:
+    modes: [file_upload]
+    settings:
+      api_surface: interactions
+      interactions_timeout_seconds: 300
+      transcription_mode: smart
+      custom_vocabulary_limit: 100

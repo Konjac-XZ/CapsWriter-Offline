@@ -76,5 +76,18 @@ int main() {
     Check(EnqueueOutgoing(queue, ack, 2) == EnqueueResult::Restart,
           "control overflow must trigger recovery");
     Check(queue.size() == 2, "control overflow grew the queue");
+    queue.clear();
+    diagnostic.text.assign(kMaxTextBytes / sizeof(wchar_t), L'\\');
+    diagnostic.header.text_bytes = kMaxTextBytes;
+    Check(FitsWire(diagnostic), "maximum valid text rejected");
+    EnqueueOutgoing(queue, diagnostic, 256);
+    EnqueueOutgoing(queue, diagnostic, 256);
+    EnqueueOutgoing(queue, diagnostic, 256);
+    Check(queue.size() == 2, "byte budget exceeded");
+    diagnostic.text.push_back(L'x');
+    diagnostic.header.text_bytes += sizeof(wchar_t);
+    Check(EnqueueOutgoing(queue, diagnostic, 256) == EnqueueResult::Dropped,
+          "oversize diagnostic broke the stream");
+    Check(EnqueueOutgoing(queue, ack, 256) == EnqueueResult::Added, "ACK blocked by byte budget");
     return 0;
 }

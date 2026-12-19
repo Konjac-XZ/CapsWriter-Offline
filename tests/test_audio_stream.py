@@ -490,6 +490,45 @@ def test_closed_event_loop_cannot_take_down_stream_on_status_warning():
     assert not audio._device.capture.first_audio_seen
 
 
+@pytest.mark.parametrize("registered", [True, False])
+def test_empty_capture_catalog_backs_off_without_losing_selected_device(
+    monkeypatch, caplog, input_device, registered
+):
+    enumerator = Mock()
+    if not registered:
+        enumerator.RegisterEndpointNotificationCallback.side_effect = OSError
+    monkeypatch.setattr(audio.AudioUtilities, "GetDeviceEnumerator", lambda: enumerator)
+    monkeypatch.setattr(audio.comtypes, "CoInitializeEx", lambda _: None)
+    monkeypatch.setattr(audio.comtypes, "CoUninitialize", lambda: None)
+    input_device._preferred_endpoint_id = "new"
+    get_default = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(audio, "get_default_input", get_default)
+    persisted = Mock()
+    monkeypatch.setattr(audio, "set_app_state", persisted)
+    devices = []
+    monkeypatch.setattr(audio, "list_input_devices", lambda _: list(devices))
+    waits = []
+
+    def wait(delay):
+        if devices:
+            assert input_device.stream is not None
+            input_device._shutdown.set()
+        else:
+            waits.append(delay)
+            if len(waits) == 8:
+                devices.append(("new", "Wireless Mic Rx"))
+        return False
+
+    monkeypatch.setattr(input_device._wake, "wait", wait)
+    input_device._watch()
+    assert waits == [0.5, 1.0, 2.0, 4.0] + ([8, 16, 30, 30] if registered else [5] * 4)
+    assert input_device._preferred_endpoint_id == "new"
+    persisted.assert_not_called()
+    get_default.assert_not_called()
+    warnings = [r for r in caplog.records if "暂不可用" in r.message]
+    assert len(warnings) == 1 and not warnings[0].exc_info
+
+
 def test_no_device_retries_preserve_recording_and_unregister_on_exit(
     monkeypatch, caplog, input_device: audio.InputDevice
 ) -> None:

@@ -21,6 +21,7 @@ public sealed partial class ConfigurationPage : Page
     private readonly DispatcherQueueTimer _lexiconSaveTimer;
     private readonly DispatcherQueueTimer _historyRefreshTimer;
     private readonly SemaphoreSlim _configurationSaveLock = new(1, 1);
+    private readonly HashSet<TextBox> _unconfirmed = [];
     private string? _providerId;
     private string _savedAsrPrompt = string.Empty;
     private string _savedLlmPrompt = string.Empty;
@@ -186,13 +187,18 @@ public sealed partial class ConfigurationPage : Page
             token.ThrowIfCancellationRequested();
             if (generation != _client.ReadyGenerationId) return;
             LogStage("response_deserialized");
-            bool reconnect = _loadedGeneration != 0 && generation != _loadedGeneration;
+            // A reload can overtake an autosave queued behind another field.
+            // Read the drafts after in-flight writes have updated their baselines,
+            // before assigning any incoming text, even on the same generation.
+            bool hasBaseline = _loadedGeneration != 0;
             string? previousProvider = _providerId;
             string? previousRevision = _lexiconRevision;
-            ConfigurationDraft asr = new(_savedAsrPrompt, AsrPromptBox.Text);
-            ConfigurationDraft llm = new(_savedLlmPrompt, LlmPromptBox.Text);
-            ConfigurationDraft translation = new(_savedTranslationPrompt, TranslationPromptBox.Text);
-            ConfigurationDraft lexicon = new(_savedLexicon, LexiconBox.Text);
+            ConfigurationDraft Capture(string baseline, TextBox editor) =>
+                new(baseline, editor.Text, _unconfirmed.Contains(editor));
+            ConfigurationDraft asr = Capture(_savedAsrPrompt, AsrPromptBox);
+            ConfigurationDraft llm = Capture(_savedLlmPrompt, LlmPromptBox);
+            ConfigurationDraft translation = Capture(_savedTranslationPrompt, TranslationPromptBox);
+            ConfigurationDraft lexicon = Capture(_savedLexicon, LexiconBox);
             _providerId = state.ProviderId;
             _pendingAsrDefault = null;
             AsrPromptTitle.Text = "ASR Prompt";
@@ -218,8 +224,9 @@ public sealed partial class ConfigurationPage : Page
             _savedTranslationPrompt = TranslationPromptBox.Text;
             _savedLexicon = LexiconBox.Text;
             _loadedGeneration = generation;
+            _unconfirmed.Clear();
             SetConfigurationReady(true);
-            if (reconnect)
+            if (hasBaseline)
             {
                 RestoreDraft(asr, AsrPromptBox, _asrPromptSaveTimer, $"ASR Prompt ({previousProvider})",
                     previousProvider == _providerId);
@@ -553,6 +560,7 @@ public sealed partial class ConfigurationPage : Page
             }
             var result = await _client.SetAsrPromptAsync(_providerId, text);
             _savedAsrPrompt = text;
+            _unconfirmed.Remove(AsrPromptBox);
             _pendingAsrDefault = string.IsNullOrWhiteSpace(text)
                 ? result.GetProperty("asr_prompt").GetString()
                 : null;
@@ -562,6 +570,7 @@ public sealed partial class ConfigurationPage : Page
         }
         catch (Exception exception)
         {
+            _unconfirmed.Add(AsrPromptBox);
             string eventId = _client.ReportLocalException(
                 "configuration.asr_prompt_save_failed",
                 "保存 ASR Prompt 失败",
@@ -596,10 +605,12 @@ public sealed partial class ConfigurationPage : Page
             }
             await _client.SetLlmPromptAsync(text);
             _savedLlmPrompt = text;
+            _unconfirmed.Remove(LlmPromptBox);
             ShowStatus("LLM Prompt 已自动保存", InfoBarSeverity.Success);
         }
         catch (Exception exception)
         {
+            _unconfirmed.Add(LlmPromptBox);
             string eventId = _client.ReportLocalException(
                 "configuration.llm_prompt_save_failed",
                 "保存 LLM Prompt 失败",
@@ -634,10 +645,12 @@ public sealed partial class ConfigurationPage : Page
             }
             await _client.SetTranslationPromptAsync(text);
             _savedTranslationPrompt = text;
+            _unconfirmed.Remove(TranslationPromptBox);
             ShowStatus("LLM Translation Prompt 已自动保存", InfoBarSeverity.Success);
         }
         catch (Exception exception)
         {
+            _unconfirmed.Add(TranslationPromptBox);
             string eventId = _client.ReportLocalException(
                 "configuration.translation_prompt_save_failed",
                 "保存 LLM Translation Prompt 失败",
@@ -710,6 +723,13 @@ public sealed partial class ConfigurationPage : Page
                 "configuration.context_apply_failed",
                 $"上下文设置失败：{name}={requested}",
                 exception);
+            if (exception is TimeoutException)
+            {
+                // A timed-out write may still be applied. The ordered read is
+                // authoritative and reload preserves any concurrent text edits.
+                await LoadConfigurationAsync();
+                return;
+            }
             ShowStatus($"保存上下文设置失败（事件 {eventId}）", InfoBarSeverity.Error);
             if (ConfigurationReady && toggle.IsOn == requested)
             {
@@ -753,10 +773,12 @@ public sealed partial class ConfigurationPage : Page
                 ? value.GetInt32()
                 : 0;
             _savedLexicon = text;
+            _unconfirmed.Remove(LexiconBox);
             ShowStatus($"用户词库已自动保存，共 {count} 条", InfoBarSeverity.Success);
         }
         catch (Exception exception)
         {
+            _unconfirmed.Add(LexiconBox);
             string eventId = _client.ReportLocalException(
                 "configuration.lexicon_save_failed",
                 "保存用户词库失败",

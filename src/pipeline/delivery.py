@@ -9,6 +9,7 @@ from typing import Protocol
 
 from src.infra.runtime_logging import log_event, log_exception
 from src.pipeline.dictation import DeliveryOutcome, DictationTask, Phase
+from src.pipeline.type_result import PartialInputError
 
 logger = logging.getLogger("capswriter.pipeline.delivery")
 
@@ -107,6 +108,9 @@ class TextDeliveryService:
                 if job.cancelled:
                     return DeliveryOutcome.CANCELLED
                 return DeliveryOutcome.TARGET_CHANGED
+        except PartialInputError:
+            # Never retry a partial keystroke sequence, even on cancellation.
+            return DeliveryOutcome.FAILED
         except Exception as exc:
             log_exception(
                 logger,

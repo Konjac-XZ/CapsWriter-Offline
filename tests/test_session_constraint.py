@@ -203,7 +203,7 @@ def test_configured_draft_rename_rule_attaches_instruction_and_strips_punctuatio
 ):
     import yaml
 
-    config_path = Path(__file__).resolve().parents[1] / "config/polish/polish.yaml"
+    config_path = Path(__file__).parent / "fixtures" / "polish.yaml"
     rules = yaml.safe_load(config_path.read_text(encoding="utf-8"))["context_rules"]
     state = ActiveTextBoxState(
         source="uia",

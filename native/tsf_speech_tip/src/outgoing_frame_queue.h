@@ -10,6 +10,13 @@
 namespace caps_writer::tsf {
 
 inline constexpr std::uint32_t kCurrentTrackingSnapshotStatus = 1;
+inline constexpr std::size_t kOutgoingBytes = 8 * 1024 * 1024;
+inline constexpr std::size_t kTrackingCharacters = 256 * 1024;
+
+inline bool FitsWire(const Frame& frame) noexcept {
+    return frame.text.size() <= kMaxTextBytes / sizeof(wchar_t) &&
+        frame.header.text_bytes == frame.text.size() * sizeof(wchar_t);
+}
 
 enum class EnqueueResult { Added, Replaced, Dropped, Restart };
 
@@ -29,6 +36,9 @@ inline EnqueueResult EnqueueOutgoing(
     std::deque<Frame>& outgoing,
     Frame frame,
     std::size_t maximum_frames) {
+    if (!FitsWire(frame)) {
+        return DeliveryPriority(frame) == 2 ? EnqueueResult::Restart : EnqueueResult::Dropped;
+    }
     const bool is_current =
         frame.header.operation ==
             static_cast<std::uint16_t>(Operation::TrackingSnapshot) &&
@@ -50,7 +60,11 @@ inline EnqueueResult EnqueueOutgoing(
         }
     }
 
-    if (outgoing.size() >= maximum_frames) {
+    std::size_t bytes = frame.header.text_bytes;
+    if (bytes) {
+        for (const auto& item : outgoing) bytes += item.header.text_bytes;
+    }
+    while (outgoing.size() >= maximum_frames || bytes > kOutgoingBytes) {
         const auto candidate = std::min_element(
             outgoing.begin(), outgoing.end(), [](const Frame& left, const Frame& right) {
                 return DeliveryPriority(left) < DeliveryPriority(right);
@@ -60,6 +74,7 @@ inline EnqueueResult EnqueueOutgoing(
             DeliveryPriority(*candidate) > priority) {
             return priority == 2 ? EnqueueResult::Restart : EnqueueResult::Dropped;
         }
+        if (bytes) bytes -= candidate->header.text_bytes;
         outgoing.erase(candidate);
     }
     outgoing.push_back(std::move(frame));

@@ -32,7 +32,7 @@ from src.provider.provider_settings import (
     get_str as ps_get_str,
 )
 from src.audio.pcm import StreamingPCM16
-from src.transcribe.streaming import StreamingTranscriptionSession
+from src.transcribe.streaming import StreamingTranscriptionSession, send_frame
 
 if TYPE_CHECKING:
     from src.provider.domain import StreamingTranscriptionRequest, TranscriptionRequest
@@ -550,7 +550,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
         provider_options = _provider_options(self._extensions, include_delay=True)
         if provider_options:
             start_frame["providerOptions"] = provider_options
-        await self._websocket.send(_json_message(start_frame))
+        await send_frame(self._websocket, _json_message(start_frame))
         self._receiver = asyncio.create_task(
             self._receive_events(),
             name=f"vercel_ai_gateway_recv:{self.task_id}",
@@ -575,7 +575,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
             return
         for offset in range(0, len(frame), _MAX_AUDIO_FRAME_BYTES):
             part = frame[offset : offset + _MAX_AUDIO_FRAME_BYTES]
-            await self._websocket.send(part)
+            await send_frame(self._websocket, part)
             self._audio_bytes_sent += len(part)
 
     async def _receive_events(self) -> str:
@@ -658,7 +658,7 @@ class VercelAIStreamingSession(StreamingTranscriptionSession):
             if self._audio_buffer:
                 await self._send_frame(bytes(self._audio_buffer))
                 self._audio_buffer.clear()
-            await self._websocket.send(_json_message({"type": _AUDIO_DONE}))
+            await send_frame(self._websocket, _json_message({"type": _AUDIO_DONE}))
             timeout = max(
                 1,
                 min(120, ps_get_int("realtime_timeout_seconds", default=30) or 30),

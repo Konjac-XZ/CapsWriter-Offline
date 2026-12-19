@@ -33,7 +33,7 @@ from src.provider.provider_settings import (
 )
 from src.transcribe.bytedance.request_extensions import merge_projection_delta
 from src.transcribe.contracts import PreparedRequestExtensions
-from src.transcribe.streaming import StreamingTranscriptionSession
+from src.transcribe.streaming import StreamingTranscriptionSession, send_frame
 
 _DEFAULT_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
 _DEFAULT_RESOURCE_ID = "volc.seedasr.sauc.duration"
@@ -358,8 +358,9 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
                 response_headers.get("X-Tt-Logid") if response_headers else None
             )
             self.t_submit = time.time()
-            await self._websocket.send(
-                build_full_request(build_request_payload(extensions=self._extensions))
+            await send_frame(
+                self._websocket,
+                build_full_request(build_request_payload(extensions=self._extensions)),
             )
             self._receiver = asyncio.create_task(
                 _receive_responses(self._websocket, self._handle_text),
@@ -386,7 +387,7 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
     async def _send_frame(self, frame: bytes) -> None:
         if self._websocket is None or not frame:
             return
-        await self._websocket.send(build_audio_request(frame))
+        await send_frame(self._websocket, build_audio_request(frame))
         self._audio_bytes_sent += len(frame)
 
     async def _handle_text(self, text: str) -> None:
@@ -417,7 +418,7 @@ class ByteDanceStreamingSession(StreamingTranscriptionSession):
             if self._audio_buffer:
                 await self._send_frame(bytes(self._audio_buffer))
                 self._audio_buffer.clear()
-            await self._websocket.send(build_audio_request(b"", final=True))
+            await send_frame(self._websocket, build_audio_request(b"", final=True))
             text, sequence = await asyncio.wait_for(
                 self._receiver, timeout=get_timeout_seconds()
             )

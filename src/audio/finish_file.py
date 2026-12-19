@@ -14,7 +14,7 @@ def finish_file(file: Union[Popen, wave.Wave_write]):
             returncode = file.wait(timeout=30)
         except TimeoutExpired:
             file.kill()
-            file.wait()
+            file.wait(timeout=2)
             raise RuntimeError(
                 "Audio encoder did not finish within 30 seconds"
             ) from None

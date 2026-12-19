@@ -9,6 +9,7 @@ from time import monotonic
 import clipman
 
 from src.audio.rename_audio import rename_audio
+from src.pipeline.channels import TranscriptQueue
 from src.infra.async_submission import cancel_background, wait_for_completion
 from src.infra.config import config as Config
 from src.pipeline.dictation import DictationSession
@@ -256,6 +257,7 @@ async def _consume_results(
     results: asyncio.Queue[TranscriptionEvent],
 ) -> None:
     tsf_bridge = get_tsf_speech_tip_bridge()
+    previewed_task: str | None = None
     while True:
         event: TranscriptionEvent = await results.get()
         record = None
@@ -266,8 +268,14 @@ async def _consume_results(
                 logger.debug("Ignoring late dictation event task_id=%s", event.task_id)
                 continue
             if isinstance(event, TranscriptionRevisionEvent):
+                if isinstance(results, TranscriptQueue) and results.superseded(
+                    event, first=previewed_task != event.task_id
+                ):
+                    continue
                 await _handle_revision(tsf_bridge, event, job)
+                previewed_task = event.task_id
                 continue
+            previewed_task = None
             try:
                 if isinstance(event, TranscriptionFinalEvent):
                     processing = await _handle_final(tsf_bridge, event, job)

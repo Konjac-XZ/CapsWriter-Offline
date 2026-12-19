@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Threading.Channels;
 using CapsWriter.Diagnostics;
 using Vortice.Multimedia;
 using Vortice.XAudio2;
@@ -12,8 +11,7 @@ public sealed class FeedbackSoundPlayer : IDisposable
     private readonly Dictionary<string, Sound> _sounds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<IXAudio2SourceVoice, Request> _active = new();
     // Serialize engine operations only. Never wait for a sound to finish before starting another.
-    private readonly Channel<Action> _commands = Channel.CreateUnbounded<Action>(
-        new UnboundedChannelOptions { SingleReader = true });
+    private readonly FeedbackQueue _commands = new();
     private IXAudio2? _engine;
     private IXAudio2MasteringVoice? _output;
 
@@ -58,11 +56,11 @@ public sealed class FeedbackSoundPlayer : IDisposable
             return false;
         }
         request.Log("audio.queued");
-        if (_commands.Writer.TryWrite(() => Play(request, sound)))
+        if (_commands.TryPlay(() => Play(request, sound)))
         {
             return true;
         }
-        request.Log("audio.dropped", "disposed");
+        request.Log("audio.dropped", _commands.Closed ? "disposed" : "queue_full");
         return false;
     }
 
@@ -77,14 +75,20 @@ public sealed class FeedbackSoundPlayer : IDisposable
                 Reset("initialization_failed");
                 WinUiDiagnostics.Log(DiagnosticLevel.Warning, "audio.init_failed", error.ToString());
             }
-            await foreach (var command in _commands.Reader.ReadAllAsync().ConfigureAwait(false))
+            await _commands.RunAsync(() =>
             {
-                command();
-            }
+                WinUiDiagnostics.Log(DiagnosticLevel.Warning, "audio.callback_overflow",
+                    "Resetting the mixer to release voices after callback overflow");
+                Reset("callback_overflow");
+            }).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            WinUiDiagnostics.Log(DiagnosticLevel.Error, "audio.worker_failed", error.ToString());
         }
         finally
         {
-            _commands.Writer.TryComplete();
+            _commands.Close();
             Reset("disposed");
             foreach (var sound in _sounds.Values)
             {
@@ -97,7 +101,7 @@ public sealed class FeedbackSoundPlayer : IDisposable
     {
         if (_output is not null) return;
         var engine = _engine = XAudio2.XAudio2Create();
-        engine.CriticalError += (_, error) => _commands.Writer.TryWrite(() =>
+        engine.CriticalError += (_, error) => _commands.Notify(() =>
         {
             if (_engine != engine) return;
             WinUiDiagnostics.Log(DiagnosticLevel.Error, "audio.device_failed", $"XAudio2: {error}");
@@ -111,7 +115,13 @@ public sealed class FeedbackSoundPlayer : IDisposable
         IXAudio2SourceVoice? voice = null;
         try
         {
+            if (_active.Count >= 16)
+            {
+                request.Log("audio.dropped", "voice_limit");
+                return;
+            }
             EnsureOutput();
+            if (_commands.Closed) return;
             // Device wake can stall initialization. Don't replay obsolete feedback in a burst.
             if (Stopwatch.GetElapsedTime(request.EnqueuedAt) > TimeSpan.FromMilliseconds(500))
             {
@@ -142,7 +152,7 @@ public sealed class FeedbackSoundPlayer : IDisposable
     private void Post(IXAudio2SourceVoice voice, string stage, string? reason = null)
     {
         long timestamp = Stopwatch.GetTimestamp();
-        _commands.Writer.TryWrite(() =>
+        _commands.Notify(() =>
         {
             if (!_active.TryGetValue(voice, out var request)) return;
             request.Log(stage, reason, timestamp);
@@ -158,8 +168,8 @@ public sealed class FeedbackSoundPlayer : IDisposable
     private void Release(IXAudio2SourceVoice voice)
     {
         _active.Remove(voice);
-        voice.DestroyVoice();
-        voice.Dispose();
+        try { voice.DestroyVoice(); }
+        finally { voice.Dispose(); }
     }
 
     private void Reset(string reason)
@@ -167,7 +177,11 @@ public sealed class FeedbackSoundPlayer : IDisposable
         foreach (var voice in _active.Keys.ToArray())
         {
             _active[voice].Log("audio.interrupted", reason);
-            Release(voice);
+            try { Release(voice); }
+            catch (Exception error)
+            {
+                WinUiDiagnostics.Log(DiagnosticLevel.Warning, "audio.voice_release_failed", error.ToString());
+            }
         }
         _output?.DestroyVoice();
         _output?.Dispose();
@@ -176,7 +190,7 @@ public sealed class FeedbackSoundPlayer : IDisposable
         _engine = null;
     }
 
-    public void Dispose() => _commands.Writer.TryComplete();
+    public void Dispose() => _commands.Close();
 
     private sealed record Sound(WaveFormat Format, AudioBuffer Buffer);
 

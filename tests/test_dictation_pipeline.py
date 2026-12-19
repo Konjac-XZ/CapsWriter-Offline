@@ -29,6 +29,39 @@ def final(task_id, text, mode=RecordingMode.POLISH):
     )
 
 
+@pytest.mark.parametrize("late_ack", [False, True])
+def test_burst_preview_binds_target_and_commits_once_without_polish(
+    channels, monkeypatch, late_ack
+):
+    async def run():
+        async with DictationHarness(monkeypatch, channels, polish=False) as h:
+            job = h.session.claim(RecordingMode.POLISH)
+            assert job is not None
+            job.start_recognition()
+            h.session.finish_sender(job)
+            h.delivery.preview.pause()
+            for i in range(1000):
+                h.queue.put_nowait(
+                    TranscriptionRevisionEvent(
+                        job.task_id,
+                        revision=TranscriptionRevision(
+                            str(i), RevisionStability.REVISABLE
+                        ),
+                    )
+                )
+                if not i and late_ack:
+                    await h.delivery.preview.wait()
+            h.queue.put_nowait(final(job.task_id, "confirmed"))
+            assert h.queue.qsize() <= 5
+            h.delivery.preview.resume()
+            await asyncio.wait_for(h.queue.join(), 2)
+            assert h.delivery.revisions == [(job.task_id, "0")]
+            assert h.delivery.commits == [(job.task_id, "confirmed")]
+            assert h.history == ["confirmed"]
+
+    asyncio.run(run())
+
+
 def test_cancel_capture_drains_audio_boundary_before_next_dictation(
     channels, monkeypatch
 ):

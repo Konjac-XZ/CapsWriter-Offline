@@ -4,8 +4,49 @@ import numpy as np
 import pytest
 
 from src.audio import silence
+from src.audio.pcm import mono_chunks, mono_float32, resample_audio
 from src.audio.silence import DetectionStatus
 from src.audio.silence_model import model_path
+
+
+@pytest.mark.parametrize("rate", [16000, 32000, 44100, 48000])
+def test_streaming_vad_preserves_samples_and_frame_boundaries(rate):
+    audio = np.random.default_rng(42).standard_normal((223_791, 2), dtype=np.float32)
+    audio[0, 0] = np.nan
+    audio.flags.writeable = False
+    expected = resample_audio(mono_float32(audio), rate, 16000)
+    frames = np.stack(list(silence._vad_frames(mono_chunks(audio, rate, 16000))))
+    assert frames.shape[1] == silence.FRAME_SAMPLES
+    samples = frames.ravel()
+    np.testing.assert_allclose(samples[: len(expected)], expected, atol=1e-6)
+    assert not np.any(samples[len(expected) :])
+
+
+def test_large_compaction_spills_only_retained_samples(monkeypatch):
+    monkeypatch.setattr(silence, "_PCM_RAM_LIMIT", 64)
+    data = np.arange(300000, dtype=np.float32).reshape(-1, 2)
+    kept = ((5, 70006), (140000, 150000))
+    result = silence._compact(data, kept)
+    assert not result.flags.writeable
+    np.testing.assert_array_equal(
+        result, np.concatenate((data[5:70006], data[140000:]))
+    )
+
+
+def test_failed_trim_spool_falls_back_to_full_recording(monkeypatch):
+    monkeypatch.setattr(silence, "_PCM_RAM_LIMIT", 64)
+    monkeypatch.setattr(silence, "speech_probabilities", lambda _: [0.9])
+    monkeypatch.setattr(
+        silence, "speech_ranges", lambda *_: [(0, 16000), (64000, 96000)]
+    )
+    monkeypatch.setattr(
+        silence.tempfile, "TemporaryFile", Mock(side_effect=OSError("disk full"))
+    )
+    data = np.ones(96000, dtype=np.float32)
+    result = silence.prepare_audio(data, 16000, trim_enabled=True)
+    assert result.audio is data
+    assert result.status is DetectionStatus.UNAVAILABLE
+    assert result.retained_ranges == ((0, len(data)),)
 
 
 @pytest.mark.parametrize(

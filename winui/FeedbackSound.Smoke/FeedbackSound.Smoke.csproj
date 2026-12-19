@@ -8,6 +8,7 @@
   <ItemGroup>
     <PackageReference Include="Vortice.XAudio2" Version="3.9.0" />
     <Compile Include="../CapsWriter.WinUI/Services/FeedbackSoundPlayer.cs" />
+    <Compile Include="../CapsWriter.WinUI/Services/FeedbackQueue.cs" />
     <Content Include="../../assets/*.wav" Link="Assets/Feedback/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -7,6 +7,7 @@ import logging
 import platform
 import queue
 import threading
+import time
 import uuid
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -37,6 +38,9 @@ FILE_FLAG_OVERLAPPED = 0x40000000
 WAIT_OBJECT_0 = 0
 WAIT_FAILED = 0xFFFFFFFF
 INFINITE = 0xFFFFFFFF
+HELLO_TIMEOUT = 2.0
+WRITE_TIMEOUT = 2.0
+MAX_QUEUED_BYTES = 8 * 1024 * 1024
 PIPE_UNLIMITED_INSTANCES = 255
 PIPE_ACCESS_DUPLEX = 0x00000003
 PIPE_TYPE_BYTE = 0x00000000
@@ -52,6 +56,12 @@ SDDL_REVISION_1 = 1
 
 _LOGGER = logging.getLogger("capswriter.tsf.pipe")
 _VSCODE_COMPANION_KIND = "vscode-companion/1"
+
+
+def _remaining_ms(deadline: float | None) -> int:
+    if deadline is None:
+        return INFINITE
+    return max(0, int((deadline - time.monotonic()) * 1000))
 
 
 def _is_vscode_monaco_editor(state: ActiveTextBoxState | None) -> bool:
@@ -99,10 +109,12 @@ class _PipeClient:
     process_id: int = 0
     process_name: str | None = None
     client_kind: str = "tsf"
-    outgoing: queue.Queue[tuple[Frame, bytes] | None] = field(
+    outgoing: queue.Queue[tuple[Frame, bytes, float]] = field(
         default_factory=lambda: queue.Queue(maxsize=256)
     )
     queue_lock: threading.Lock = field(default_factory=threading.Lock)
+    queued_bytes: int = 0
+    closing: threading.Event = field(default_factory=threading.Event)
     outgoing_event: int = 0
     stop_event: int = 0
     service_thread: threading.Thread | None = None
@@ -144,6 +156,7 @@ class WindowsNamedPipeBroker:
         self._accept_lock = threading.Lock()
         self._pending_accept: int | None = None
         self._clients: dict[int, _PipeClient] = {}
+        self._handshaking: dict[int, _PipeClient] = {}
         # Public client_handle values are connection ids, never reusable OS
         # HANDLEs. Keep the sequence across stop/start of this broker instance.
         self._connection_ids = itertools.count(1)
@@ -239,7 +252,7 @@ class WindowsNamedPipeBroker:
             if not self._accept_thread.is_alive():
                 self._accept_thread = None
         with self._clients_lock:
-            clients = list(self._clients.values())
+            clients = [*self._clients.values(), *self._handshaking.values()]
         for client in clients:
             self._remove_client(client.connection_id)
         for client in clients:
@@ -268,6 +281,7 @@ class WindowsNamedPipeBroker:
         client_kind: str | None = None,
     ) -> BrokerReply | None:
         loop = self._loop or asyncio.get_running_loop()
+        deadline = time.monotonic() + timeout
         key = (frame.session_id, frame.revision, int(frame.operation))
         future: asyncio.Future[BrokerReply | None] = loop.create_future()
         encoded = encode_frame(frame)
@@ -289,16 +303,47 @@ class WindowsNamedPipeBroker:
         sent = 0
         for client in clients:
             try:
-                self._enqueue_frame(client, frame, encoded)
-                sent += 1
+                if self._enqueue_frame(client, frame, encoded, deadline=deadline):
+                    sent += 1
             except queue.Full:
                 self._remove_client(client.connection_id)
         if sent == 0:
             self._remove_pending(key, pending)
             return None
         try:
-            return await asyncio.wait_for(future, timeout=timeout)
+            reply = await asyncio.wait_for(future, timeout=deadline - time.monotonic())
+            if (
+                client_handle is not None
+                and frame.operation == Operation.CANCEL
+                and reply is not None
+                and reply.frame.status != Status.APPLIED
+            ):
+                # INACTIVE_SESSION can mean COMMIT already succeeded. Do not
+                # infer rollback or retry the same dead session indefinitely.
+                # Reconnection runs the TIP's composition recovery barrier.
+                self._remove_client(client_handle)
+            return reply
+        except asyncio.CancelledError:
+            if frame.operation in (
+                Operation.BEGIN,
+                Operation.REVISE,
+                Operation.COMMIT,
+                Operation.CANCEL,
+            ):
+                # The caller withdrew a mutation. Closing the pinned connection
+                # prevents it from draining later without an owner.
+                for client in clients:
+                    self._remove_client(client.connection_id)
+            raise
         except TimeoutError:
+            # BEGIN/REVISE can still be rolled back by a higher revision.
+            # After a terminal mutation the host may have ended the session
+            # already, leaving no way to obtain a definitive rollback ACK.
+            if client_handle is not None and frame.operation in (
+                Operation.COMMIT,
+                Operation.CANCEL,
+            ):
+                self._remove_client(client_handle)
             return None
         finally:
             self._remove_pending(key, pending)
@@ -411,8 +456,8 @@ class WindowsNamedPipeBroker:
         sent = 0
         for client in clients:
             try:
-                self._enqueue_frame(client, frame, encoded, coalesce_revisions=True)
-                sent += 1
+                if self._enqueue_frame(client, frame, encoded, coalesce_revisions=True):
+                    sent += 1
             except queue.Full:
                 self._remove_client(client.connection_id)
         return sent
@@ -424,9 +469,15 @@ class WindowsNamedPipeBroker:
         encoded: bytes,
         *,
         coalesce_revisions: bool = False,
-    ) -> None:
+        deadline: float | None = None,
+    ) -> bool:
+        expires = time.monotonic() + WRITE_TIMEOUT
+        if deadline is not None:
+            expires = min(expires, deadline)
         with client.queue_lock:
-            retained: list[tuple[Frame, bytes] | None] = []
+            if client.closing.is_set():
+                return False
+            retained: list[tuple[Frame, bytes, float]] = []
             if coalesce_revisions and frame.operation == int(Operation.REVISE):
                 while True:
                     try:
@@ -434,17 +485,24 @@ class WindowsNamedPipeBroker:
                     except queue.Empty:
                         break
                     if (
-                        queued is not None
-                        and queued[0].operation == int(Operation.REVISE)
+                        queued[0].operation == int(Operation.REVISE)
                         and queued[0].session_id == frame.session_id
                     ):
+                        client.queued_bytes -= len(queued[1])
                         continue
                     retained.append(queued)
             for queued in retained:
                 client.outgoing.put_nowait(queued)
-            client.outgoing.put_nowait((frame, encoded))
+            if client.queued_bytes + len(encoded) > MAX_QUEUED_BYTES:
+                raise queue.Full
+            client.outgoing.put_nowait((frame, encoded, expires))
+            client.queued_bytes += len(encoded)
         if client.outgoing_event:
-            self._kernel32.SetEvent(client.outgoing_event)
+            with self._clients_lock:
+                if self._clients.get(client.connection_id) is not client:
+                    return False
+                self._kernel32.SetEvent(client.outgoing_event)
+        return True
 
     def _configure_winapi(self) -> None:
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -707,9 +765,6 @@ class WindowsNamedPipeBroker:
                     outgoing_event=int(outgoing_event),
                     stop_event=int(stop_event),
                 )
-                with self._clients_lock:
-                    self._clients[client.connection_id] = client
-                self._notify_client_change()
                 service_thread = threading.Thread(
                     target=self._service_client,
                     args=(client,),
@@ -717,7 +772,16 @@ class WindowsNamedPipeBroker:
                     daemon=True,
                 )
                 client.service_thread = service_thread
-                service_thread.start()
+                with self._clients_lock:
+                    self._handshaking[client.connection_id] = client
+                try:
+                    service_thread.start()
+                except Exception:
+                    self._remove_client(client.connection_id)
+                    self._kernel32.CloseHandle(client.handle)
+                    self._kernel32.CloseHandle(client.outgoing_event)
+                    self._kernel32.CloseHandle(client.stop_event)
+                    raise
             except Exception as exc:
                 self._startup_error = exc
                 self._ready.set()
@@ -737,23 +801,53 @@ class WindowsNamedPipeBroker:
             self._kernel32.CloseHandle(client.stop_event)
             return
         try:
-            while not self._stop.is_set():
+            deadline = time.monotonic() + HELLO_TIMEOUT
+            while not self._stop.is_set() and not client.closing.is_set():
+                # A continuous stream of synchronous reads never enters the
+                # overlapped wait where the outgoing wake normally fires.
+                if not client.outgoing.empty() and not self._flush_outgoing(
+                    client, write_event
+                ):
+                    return
                 header = self._read_exact_event(
-                    client, HEADER.size, read_event, write_event
+                    client, HEADER.size, read_event, write_event, deadline
                 )
                 if header is None:
                     return
                 _op, _session, _revision, text_size, _status = decode_header(header)
+                if deadline is not None and (
+                    _op != Operation.HELLO
+                    or _session.int
+                    or _revision
+                    or not _status
+                    or text_size > 128
+                ):
+                    return
                 payload = self._read_exact_event(
-                    client, text_size, read_event, write_event
+                    client, text_size, read_event, write_event, deadline
                 )
                 if payload is None:
                     return
                 frame = decode_frame(header, payload)
                 if frame.operation == int(Operation.HELLO):
+                    if deadline is None or frame.text not in (
+                        "",
+                        "tsf",
+                        _VSCODE_COMPANION_KIND,
+                    ):
+                        return
                     client.process_id = int(frame.status)
                     client.process_name = self._safe_process_name(client.process_id)
                     client.client_kind = frame.text or "tsf"
+                    with self._clients_lock:
+                        if (
+                            self._handshaking.pop(client.connection_id, None)
+                            is not client
+                        ):
+                            return
+                        self._clients[client.connection_id] = client
+                    deadline = None
+                    self._notify_client_change()
                     trace(
                         _LOGGER,
                         "TIP connected pid=%d process=%s kind=%s handle=%d connection=%d clients=%d",
@@ -916,6 +1010,14 @@ class WindowsNamedPipeBroker:
     def _remove_client(self, handle: int) -> None:
         with self._clients_lock:
             client = self._clients.pop(handle, None)
+            if client is None:
+                client = self._handshaking.pop(handle, None)
+            # The service thread must pass this lock before closing either
+            # event. Never signal a handle after unregistering its owner.
+            if client is not None:
+                client.closing.set()
+                if client.stop_event:
+                    self._kernel32.SetEvent(client.stop_event)
         if client is not None:
             self._notify_client_change()
             trace(
@@ -925,14 +1027,6 @@ class WindowsNamedPipeBroker:
                 client.handle,
                 client.connection_id,
             )
-            try:
-                client.outgoing.put_nowait(None)
-            except queue.Full:
-                pass
-            if client.outgoing_event:
-                self._kernel32.SetEvent(client.outgoing_event)
-            if client.stop_event:
-                self._kernel32.SetEvent(client.stop_event)
             self._resolve_disconnect(handle)
 
     def _notify_client_change(self) -> None:
@@ -969,9 +1063,12 @@ class WindowsNamedPipeBroker:
         size: int,
         read_event: int,
         write_event: int,
+        deadline: float | None = None,
     ) -> bytes | None:
         result = bytearray()
         while len(result) < size:
+            if client.closing.is_set() or not _remaining_ms(deadline):
+                return None
             chunk_size = size - len(result)
             buf = ctypes.create_string_buffer(chunk_size)
             read = wintypes.DWORD()
@@ -995,7 +1092,7 @@ class WindowsNamedPipeBroker:
                 )
                 while True:
                     wait_result = self._kernel32.WaitForMultipleObjects(
-                        3, waits, False, INFINITE
+                        3, waits, False, _remaining_ms(deadline)
                     )
                     if wait_result == WAIT_OBJECT_0:
                         if not self._kernel32.GetOverlappedResult(
@@ -1035,23 +1132,29 @@ class WindowsNamedPipeBroker:
         return bytes(result)
 
     def _flush_outgoing(self, client: _PipeClient, write_event: int) -> bool:
-        while not self._stop.is_set():
-            try:
-                queued = client.outgoing.get_nowait()
-            except queue.Empty:
-                return True
-            if queued is None or not self._write_all_event(
-                client, queued[1], write_event
+        while not self._stop.is_set() and not client.closing.is_set():
+            with client.queue_lock:
+                try:
+                    _, data, deadline = client.outgoing.get_nowait()
+                except queue.Empty:
+                    return True
+                client.queued_bytes -= len(data)
+            # Never send an expired mutation or skip past it. Tear down this
+            # generation so that the peer rolls back any partial composition.
+            if not _remaining_ms(deadline) or not self._write_all_event(
+                client, data, write_event, deadline
             ):
                 return False
         return False
 
     def _write_all_event(
-        self, client: _PipeClient, data: bytes, write_event: int
+        self, client: _PipeClient, data: bytes, write_event: int, deadline: float
     ) -> bool:
         buffer = ctypes.create_string_buffer(data)
         offset = 0
         while offset < len(data):
+            if client.closing.is_set() or not _remaining_ms(deadline):
+                return False
             written = wintypes.DWORD()
             self._kernel32.ResetEvent(write_event)
             overlapped = OVERLAPPED()
@@ -1067,20 +1170,17 @@ class WindowsNamedPipeBroker:
                     return False
                 waits = (wintypes.HANDLE * 2)(write_event, client.stop_event)
                 wait_result = self._kernel32.WaitForMultipleObjects(
-                    2, waits, False, INFINITE
+                    2, waits, False, _remaining_ms(deadline)
                 )
-                if wait_result == WAIT_OBJECT_0 + 1:
+                if wait_result != WAIT_OBJECT_0:
                     self._kernel32.CancelIoEx(client.handle, ctypes.byref(overlapped))
                     self._kernel32.WaitForSingleObject(write_event, INFINITE)
                     return False
-                if (
-                    wait_result != WAIT_OBJECT_0
-                    or not self._kernel32.GetOverlappedResult(
-                        client.handle,
-                        ctypes.byref(overlapped),
-                        ctypes.byref(written),
-                        False,
-                    )
+                if not self._kernel32.GetOverlappedResult(
+                    client.handle,
+                    ctypes.byref(overlapped),
+                    ctypes.byref(written),
+                    False,
                 ):
                     return False
             if written.value == 0:

@@ -2,19 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import ExitStack
 from dataclasses import replace
 import io
 import json
 import logging
+import mmap
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import wave
 
 import numpy as np
-from src.audio.pcm import StreamingPCM16, audio_to_pcm16, resample_audio
+from src.audio.media_process import communicate_media
+from src.infra.async_submission import run_to_completion, wait_for_completion
+from src.audio.pcm import StreamingPCM16, audio_to_pcm16
 import websockets
 
 from src.infra.runtime_logging import log_event, log_exception
@@ -34,7 +40,7 @@ from src.provider.provider_settings import (
     get_int as ps_get_int,
     get_str as ps_get_str,
 )
-from src.transcribe.streaming import StreamingTranscriptionSession
+from src.transcribe.streaming import StreamingTranscriptionSession, send_frame
 
 if TYPE_CHECKING:
     from src.provider.domain import StreamingTranscriptionRequest, TranscriptionRequest
@@ -43,6 +49,8 @@ if TYPE_CHECKING:
 
 _SAMPLE_RATE = 24_000
 _BYTES_PER_SAMPLE = 2
+_PCM_MEMORY_LIMIT = 4 * 1024 * 1024
+_BLOCK_SIZE = 65536
 _DEFAULT_BASE_URL = "https://api.oaipro.com/v1"
 _DELTA_EVENTS = {
     "conversation.item.input_audio_transcription.delta",
@@ -199,34 +207,52 @@ def _decode_pcm_samples(raw: bytes, sample_width: int) -> np.ndarray:
     raise AudioPreparationError(f"不支持的 WAV 采样宽度: {sample_width} bytes")
 
 
-def _resample_mono(samples: np.ndarray, source_rate: int) -> np.ndarray:
-    if source_rate <= 0:
-        raise AudioPreparationError("WAV 采样率无效")
-    if source_rate == _SAMPLE_RATE or samples.size == 0:
-        return samples
-    return resample_audio(samples, source_rate, _SAMPLE_RATE)
-
-
-def _prepare_wav(payload: bytes) -> bytes:
+def _prepare_wav(
+    payload: bytes, output: tempfile.SpooledTemporaryFile[bytes], stop: threading.Event
+) -> None:
     try:
         with wave.open(io.BytesIO(payload), "rb") as wav_file:
             channels = wav_file.getnchannels()
             sample_width = wav_file.getsampwidth()
             source_rate = wav_file.getframerate()
-            frames = wav_file.readframes(wav_file.getnframes())
+            if channels <= 0:
+                raise AudioPreparationError("WAV 声道数无效")
+            if source_rate <= 0:
+                raise AudioPreparationError("WAV 采样率无效")
+            converter = StreamingPCM16(_SAMPLE_RATE, source_rate)
+            # Bound both the decoded sample count and the upsampled output.
+            frames_per_block = max(
+                1,
+                min(_BLOCK_SIZE // channels, _BLOCK_SIZE * source_rate // _SAMPLE_RATE),
+            )
+            remaining = wav_file.getnframes()
+            frame_size = channels * sample_width
+            # FFmpeg cannot seek back to fill the lengths on pipe:1. Its
+            # 0xffffffff sentinel means EOF, not four gigabytes of samples.
+            streaming = (
+                payload[4:8] == b"\xff" * 4 and remaining == 0xFFFFFFFF // frame_size
+            )
+            while remaining and not stop.is_set():
+                count = min(remaining, frames_per_block)
+                raw = wav_file.readframes(count)
+                if len(raw) != count * frame_size:
+                    if not streaming or len(raw) % frame_size:
+                        raise AudioPreparationError("WAV 音频帧不完整")
+                    if not raw:
+                        break
+                    remaining = count
+                samples = _decode_pcm_samples(raw, sample_width)
+                output.write(converter.process(samples.reshape(-1, channels)))
+                remaining -= count
+            if not stop.is_set():
+                output.write(converter.finish())
     except (EOFError, wave.Error) as exc:
         raise AudioPreparationError(f"WAV 音频无法解码: {exc}") from exc
-    if channels <= 0:
-        raise AudioPreparationError("WAV 声道数无效")
-    samples = _decode_pcm_samples(frames, sample_width)
-    if samples.size % channels:
-        raise AudioPreparationError("WAV 音频帧不完整")
-    mono = samples.reshape(-1, channels).mean(axis=1)
-    mono = np.clip(_resample_mono(mono, source_rate), -1.0, 1.0)
-    return (mono * 32767.0).astype("<i2", copy=False).tobytes()
 
 
-async def _prepare_with_ffmpeg(payload: bytes) -> bytes:
+async def _prepare_with_ffmpeg(
+    payload: bytes, output: tempfile.SpooledTemporaryFile[bytes]
+) -> None:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise AudioPreparationError("解码 MP3 需要系统安装 FFmpeg")
@@ -250,30 +276,59 @@ async def _prepare_with_ffmpeg(payload: bytes) -> bytes:
         "pcm_s16le",
         "pipe:1",
         stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
+        stdout=output,
         stderr=asyncio.subprocess.PIPE,
         creationflags=flags,
     )
-    stdout, stderr = await process.communicate(payload)
-    if process.returncode != 0 or not stdout:
+
+    async def chunks():
+        for offset in range(0, len(payload), _BLOCK_SIZE):
+            yield payload[offset : offset + _BLOCK_SIZE]
+
+    _, stderr = await communicate_media(process, chunks())
+    if process.returncode != 0 or not output.seek(0, io.SEEK_END):
         detail = stderr.decode("utf-8", errors="replace").strip()[:240]
         raise AudioPreparationError(f"FFmpeg 音频解码失败: {detail or '无输出'}")
-    return stdout
+
+
+async def _prepare_pcm(payload: bytes, stack: ExitStack) -> bytes | mmap.mmap:
+    if not payload:
+        raise AudioPreparationError("音频内容为空")
+    output = stack.enter_context(
+        tempfile.SpooledTemporaryFile(max_size=_PCM_MEMORY_LIMIT, mode="w+b")
+    )
+    if payload.startswith(b"RIFF") and payload[8:12] == b"WAVE":
+        stop = threading.Event()
+        worker = asyncio.create_task(
+            asyncio.to_thread(_prepare_wav, payload, output, stop)
+        )
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            stop.set()
+            await wait_for_completion(worker)
+            raise
+    else:
+        await _prepare_with_ffmpeg(payload, output)
+    size = output.tell()
+    if not size:
+        raise AudioPreparationError("音频转换后为空")
+    if size > _PCM_MEMORY_LIMIT:
+        output.flush()
+        return stack.enter_context(
+            mmap.mmap(output.fileno(), 0, access=mmap.ACCESS_READ)
+        )
+    output.seek(0)
+    pcm = output.read()
+    output.close()
+    return pcm
 
 
 async def prepare_audio_payload(payload: bytes, mime_type: str = "") -> bytes:
-    if not payload:
-        raise AudioPreparationError("音频内容为空")
-    mime = str(mime_type).lower()
-    if payload.startswith(b"RIFF") and payload[8:12] == b"WAVE":
-        pcm = _prepare_wav(payload)
-    elif "mpeg" in mime or "mp3" in mime or payload.startswith(b"ID3"):
-        pcm = await _prepare_with_ffmpeg(payload)
-    else:
-        pcm = await _prepare_with_ffmpeg(payload)
-    if not pcm:
-        raise AudioPreparationError("音频转换后为空")
-    return pcm
+    """The public API materializes bytes. File uploads consume the mapping directly."""
+    with ExitStack() as stack:
+        pcm = await _prepare_pcm(payload, stack)
+        return pcm if isinstance(pcm, bytes) else await run_to_completion(bytes, pcm)
 
 
 def _json_message(payload: Mapping[str, Any]) -> str:
@@ -452,14 +507,15 @@ class OAIProStreamingSession(StreamingTranscriptionSession):
                     "OAIPro did not create a transcription session"
                 )
             delay = ps_get_str("delay", default="low")
-            await self._websocket.send(
+            await send_frame(
+                self._websocket,
                 _json_message(
                     build_session_update(
                         self._model,
                         projection_payload(self._extensions),
                         delay=delay,
                     )
-                )
+                ),
             )
             updated = await self._recv_event()
             if updated.get("type") != "session.updated":
@@ -476,29 +532,39 @@ class OAIProStreamingSession(StreamingTranscriptionSession):
     async def send_audio(self, audio_chunk: np.ndarray) -> None:
         await self.send_pcm(self._pcm_converter.process(audio_chunk))
 
-    async def send_pcm(self, pcm: bytes) -> None:
+    async def send_pcm(self, pcm: bytes | memoryview) -> None:
         if not pcm:
             return
         if self._websocket is None and self._startup_failure is None:
             await self.start()
         if self._startup_failure is not None:
             return
-        self._audio_buffer.extend(pcm)
-        while len(self._audio_buffer) >= self._chunk_bytes:
-            frame = bytes(self._audio_buffer[: self._chunk_bytes])
-            del self._audio_buffer[: self._chunk_bytes]
-            await self._send_frame(frame)
+        # Keep only a trailing partial frame. File requests can contain
+        # minutes of PCM, and must not be copied into another whole-file buffer.
+        view = memoryview(pcm)
+        offset = 0
+        if self._audio_buffer:
+            offset = min(len(view), self._chunk_bytes - len(self._audio_buffer))
+            self._audio_buffer.extend(view[:offset])
+            if len(self._audio_buffer) == self._chunk_bytes:
+                await self._send_frame(bytes(self._audio_buffer))
+                self._audio_buffer.clear()
+        while len(view) - offset >= self._chunk_bytes:
+            await self._send_frame(bytes(view[offset : offset + self._chunk_bytes]))
+            offset += self._chunk_bytes
+        self._audio_buffer.extend(view[offset:])
 
     async def _send_frame(self, frame: bytes) -> None:
         if self._websocket is None or not frame:
             return
-        await self._websocket.send(
+        await send_frame(
+            self._websocket,
             _json_message(
                 {
                     "type": "input_audio_buffer.append",
                     "audio": base64.b64encode(frame).decode("ascii"),
                 }
-            )
+            ),
         )
         self._audio_bytes_sent += len(frame)
 
@@ -551,8 +617,8 @@ class OAIProStreamingSession(StreamingTranscriptionSession):
                 self._audio_buffer.clear()
             if self._websocket is None or self._receiver is None:
                 raise OAIProProtocolError("OAIPro session was not initialized")
-            await self._websocket.send(
-                _json_message({"type": "input_audio_buffer.commit"})
+            await send_frame(
+                self._websocket, _json_message({"type": "input_audio_buffer.commit"})
             )
             self._final_text = await asyncio.wait_for(
                 self._receiver, timeout=get_timeout_seconds()
@@ -646,7 +712,7 @@ class OAIProStreamingSession(StreamingTranscriptionSession):
         if self._closed:
             return
         self._closed = True
-        await self._discard_transport()
+        await wait_for_completion(asyncio.create_task(self._discard_transport()))
 
     def _metadata(self) -> dict[str, Any]:
         return {
@@ -665,13 +731,36 @@ class OAIProStreamingSession(StreamingTranscriptionSession):
         }
 
 
+def _file_timeout_seconds(request: TranscriptionRequest) -> float:
+    # One budget for setup and one for completion, plus 10% of the recording
+    # duration for conversion and upload. A retry can lack duration metadata.
+    duration = max(0.0, request.record_stop - request.time_start)
+    return min(180.0, 2 * get_timeout_seconds() + duration / 10)
+
+
 async def transcribe_file(request: TranscriptionRequest) -> TranscriptionResult:
+    deadline = asyncio.timeout(_file_timeout_seconds(request))
     try:
-        position = request.payload_buf.tell()
-        request.payload_buf.seek(0)
-        payload = request.payload_buf.read()
-        request.payload_buf.seek(position)
-        pcm = await prepare_audio_payload(payload, request.payload_mime)
+        async with deadline:
+            with ExitStack() as stack:
+                result = await _transcribe_file(request, stack)
+        # A streaming provider can represent cancellation as a typed result.
+        if not deadline.expired():
+            return result
+    except TimeoutError:
+        pass
+    return TranscriptionResult.failure(
+        _failure_for_exception(TimeoutError()),
+        _timing(request.time_start, None, time.time()),
+        transport={"provider": "oaipro", "completed": False, "via": "file"},
+    )
+
+
+async def _transcribe_file(
+    request: TranscriptionRequest, stack: ExitStack
+) -> TranscriptionResult:
+    try:
+        pcm = await _prepare_pcm(request.payload_buf.getvalue(), stack)
     except asyncio.CancelledError:
         now = time.time()
         return TranscriptionResult.cancelled(
@@ -698,6 +787,14 @@ async def transcribe_file(request: TranscriptionRequest) -> TranscriptionResult:
         revision_sink=request.revision_sink,
         model=request.model.upstream_model,
     )
-    await session.start()
-    await session.send_pcm(pcm)
-    return await session.finish()
+    try:
+        await session.start()
+        for offset in range(0, len(pcm), _BLOCK_SIZE):
+            # Bounded bytes slices keep exception tracebacks from pinning
+            # exported views and preventing the mapping from closing.
+            await session.send_pcm(pcm[offset : offset + _BLOCK_SIZE])
+            # Fast local socket sends sometimes complete entirely inline.
+            await asyncio.sleep(0)
+        return await session.finish()
+    finally:
+        await session.cancel()

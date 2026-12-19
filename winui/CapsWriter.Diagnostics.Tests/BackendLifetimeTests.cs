@@ -5,6 +5,62 @@ namespace CapsWriter.Diagnostics.Tests;
 public sealed class BackendLifetimeTests
 {
     [Fact]
+    public async Task CancelledQueuedCommandNeverWritesOrRestarts()
+    {
+        using SemaphoreSlim gate = new(0, 1);
+        using CancellationTokenSource caller = new();
+        Task request = BackendDeadlines.WriteLineAsync(gate,
+            _ => throw new InvalidOperationException(), caller.Token, CancellationToken.None,
+            _ => Assert.Fail("No write started"));
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        Assert.Equal(0, gate.CurrentCount);
+    }
+
+    [Fact]
+    public async Task CancelledCallerDoesNotInterruptLineOrRestartHealthyWriter()
+    {
+        using SemaphoreSlim gate = new(1, 1);
+        using CancellationTokenSource caller = new();
+        bool flushed = false;
+        Task request = BackendDeadlines.WriteLineAsync(gate, async io =>
+        {
+            caller.Cancel();
+            await Task.Yield();
+            io.ThrowIfCancellationRequested();
+            flushed = true;
+        }, caller.Token, CancellationToken.None, _ => Assert.Fail("Healthy writer"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        Assert.True(flushed);
+        Assert.Equal(1, gate.CurrentCount);
+    }
+
+    [Fact]
+    public async Task CancelledCallerCannotDisarmBlockedWriterWatchdog()
+    {
+        using SemaphoreSlim gate = new(1, 1);
+        using CancellationTokenSource caller = new();
+        TaskCompletionSource blocked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int failures = 0;
+        Task request = BackendDeadlines.WriteLineAsync(gate, _ =>
+        {
+            caller.Cancel();
+            return blocked.Task;
+        }, caller.Token, CancellationToken.None, _ => failures++, TimeSpan.FromSeconds(1));
+        try
+        {
+            await Assert.ThrowsAsync<TimeoutException>(() => request.WaitAsync(TimeSpan.FromSeconds(4)));
+            Assert.Equal(1, failures);
+            Assert.Equal(0, gate.CurrentCount);
+        }
+        finally
+        {
+            blocked.SetResult();
+            Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(2)));
+        }
+    }
+
+    [Fact]
     public async Task MissingReplyTimesOutAndLateReplyCannotChangeResult()
     {
         TaskCompletionSource<int> source = new(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -9,8 +9,13 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, cast
 
 import numpy as np
 from src.audio.pcm import StreamingPCM16, audio_to_pcm16
+from src.transcribe.qwen_audio.sdk_worker import (
+    CallbackInbox,
+    RecognitionWorker,
+    check_audio_backlog,
+)
 
-from src.infra.async_submission import cancel_background
+from src.infra.async_submission import cancel_background, consume_detached_task
 from src.infra.runtime_logging import log_event, log_exception
 from src.provider.domain import (
     FailureCategory,
@@ -48,7 +53,6 @@ if TYPE_CHECKING:
 _DEFAULT_REALTIME_MODEL = "qwen-audio-3.0-asr-flash-streaming"
 _DEFAULT_BEIJING_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
 _DEFAULT_SINGAPORE_URL = "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference"
-_STOP_EVENT = object()
 _LOGGER = logging.getLogger("capswriter.transcribe.qwen_audio.streaming")
 
 
@@ -313,8 +317,8 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         self._prepared_request = prepared_request
         self._revision_sink = revision_sink
         self._recognition: Any = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._callback_queue: asyncio.Queue[Any] | None = None
+        self._worker = RecognitionWorker()
+        self._callback_queue: CallbackInbox | None = None
         self._callback_pump: asyncio.Task[None] | None = None
         self._started = False
         self._closed = False
@@ -359,15 +363,8 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         )
 
     def _post_callback_event(self, kind: str, payload: Any) -> None:
-        if self._loop is None or self._callback_queue is None or self._closed:
-            return
-        try:
-            self._loop.call_soon_threadsafe(
-                self._callback_queue.put_nowait,
-                (kind, payload),
-            )
-        except Exception:
-            pass
+        if self._callback_queue is not None and not self._closed:
+            self._callback_queue.post(kind, payload)
 
     async def _capture_request_context(self) -> Any:
         if not should_use_asr_context():
@@ -423,8 +420,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         if not api_key:
             raise RuntimeError("Qwen Audio API key is missing. Set DASHSCOPE_API_KEY.")
 
-        self._loop = asyncio.get_running_loop()
-        self._callback_queue = asyncio.Queue()
+        self._callback_queue = CallbackInbox()
         self._callback_pump = asyncio.create_task(
             self._pump_callbacks(),
             name=f"qwen_stream_callbacks:{self.task_id}",
@@ -517,7 +513,11 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
             self._recognition = self._create_recognition(callback, options, api_key)
             self.t_submit = time.time()
             start_kwargs = {"raw_input": raw_input} if raw_input else {}
-            await asyncio.to_thread(self._recognition.start, **start_kwargs)
+            await self._worker.start(
+                self._recognition,
+                max(1.0, get_realtime_timeout_seconds()),
+                **start_kwargs,
+            )
         except BaseException:
             await self._stop_callback_pump(suppress_errors=True)
             raise
@@ -544,6 +544,9 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
     def _send_frame(self, frame: bytes) -> None:
         if not frame or self._recognition is None:
             return
+        if self._callback_queue is not None and self._callback_queue.overflowed:
+            raise BufferError("Qwen SDK callback queue overflow")
+        check_audio_backlog(self._recognition, self._chunk_bytes, self._sample_rate)
         self._recognition.send_audio_frame(frame)
         self._audio_bytes_sent += len(frame)
 
@@ -592,7 +595,7 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 )
 
         stop_task = asyncio.create_task(
-            asyncio.to_thread(self._recognition.stop),
+            self._worker.stop(),
             name=f"qwen_stream_stop:{self.task_id}",
         )
         try:
@@ -633,7 +636,6 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
                 provider_id="qwen-audio",
             )
 
-        await asyncio.sleep(0)
         await self._stop_callback_pump()
         text = self._current_full_text()
         self.t_complete = time.time()
@@ -675,39 +677,52 @@ class QwenAudioStreamingSession(StreamingTranscriptionSession):
         if self._closed:
             return
         self._closed = True
-        if self._started and self._recognition is not None:
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(self._recognition.stop),
-                    timeout=min(2.0, get_realtime_timeout_seconds()),
-                )
-            except Exception:
-                pass
-        await self._stop_callback_pump(suppress_errors=True)
+        try:
+            await self._stop_callback_pump(suppress_errors=True)
+        finally:
+            if self._started and self._recognition is not None:
+                try:
+                    await asyncio.wait_for(
+                        self._worker.stop(),
+                        timeout=min(2.0, get_realtime_timeout_seconds()),
+                    )
+                except Exception:
+                    pass
 
     async def _stop_callback_pump(self, *, suppress_errors: bool = False) -> None:
-        if self._callback_queue is not None and self._callback_pump is not None:
-            pump = self._callback_pump
-            await self._callback_queue.put(_STOP_EVENT)
-            try:
-                await asyncio.shield(pump)
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
+        inbox = self._callback_queue
+        pump, self._callback_pump = self._callback_pump, None
+        if inbox is None or pump is None:
+            return
+        inbox.close(discard=suppress_errors)
+        if inbox.overflowed:
+            self._error = "Qwen SDK callback queue overflow"
+        abort = suppress_errors or inbox.overflowed
+        if abort:
+            pump.cancel()
+        try:
+            done, _ = await asyncio.wait(
+                {pump},
+                timeout=0.25 if abort else min(2.0, get_realtime_timeout_seconds()),
+            )
+            if not done:
+                self._error = self._error or "Qwen SDK callback processing timed out"
+            elif not abort:
+                pump.result()
+        finally:
+            if not pump.done():
+                # A sink may catch cancellation while completing a write.
+                # Never dispatch queued revisions after timeout or teardown.
+                inbox.close(discard=True)
+                if not pump.cancelling():
                     pump.cancel()
-                    await asyncio.gather(pump, return_exceptions=True)
-                    raise
-                await asyncio.gather(pump, return_exceptions=True)
-            except Exception:
-                if not suppress_errors:
-                    raise
-        self._callback_pump = None
+            pump.add_done_callback(consume_detached_task)
 
     async def _pump_callbacks(self) -> None:
         assert self._callback_queue is not None
         while True:
             item = await self._callback_queue.get()
-            if item is _STOP_EVENT:
+            if item is None:
                 return
             kind, payload = item
             if kind == "sentence":

@@ -512,10 +512,32 @@ def register_deployment(deployed: dict[str, Path]) -> None:
         raise
 
 
-def install(*, skip_build: bool, dry_run: bool) -> None:
+def stage_release() -> dict[str, Path]:
+    """Stage both architectures without modifying the current registration."""
+    version = deployment_id()
+    for arch in architectures():
+        if not arch.build_dll.with_name("VerifyTipRegistration.exe").is_file():
+            raise WorkflowError(
+                f"Missing {arch.name} COM verifier. Rebuild without --skip-build."
+            )
+    deployed = deployment_paths(version)
+    prepare_deployment(deployed["x64"].parents[1])
+    for arch in architectures():
+        destination = deployed[arch.name]
+        destination.parent.mkdir(exist_ok=False)
+        shutil.copyfile(arch.build_dll, destination)
+        check_permissions(destination)
+    return deployed
+
+
+def install(*, skip_build: bool, dry_run: bool, require_empty: bool = False) -> None:
     if not dry_run:
         require_elevated()
     previous = registration_states()
+    if require_empty and any(state.registered_path for state in previous):
+        raise WorkflowError(
+            "Existing TSF registration. Inspect status before restoring."
+        )
     check_previous_dlls(previous, uninstalling=False)
     report_loaded_hosts()
 
@@ -555,20 +577,8 @@ def install(*, skip_build: bool, dry_run: bool) -> None:
     for command in build_commands:
         run_command(command)
 
-    version = deployment_id()
-    for arch in architectures():
-        if not arch.build_dll.with_name("VerifyTipRegistration.exe").is_file():
-            raise WorkflowError(
-                f"Missing {arch.name} COM verifier. Rebuild without --skip-build."
-            )
-    deployed = deployment_paths(version)
+    deployed = stage_release()
     deployment_root = next(iter(deployed.values())).parents[1]
-    prepare_deployment(deployment_root)
-    for architecture in architectures():
-        destination = deployed[architecture.name]
-        destination.parent.mkdir(exist_ok=False)
-        shutil.copyfile(architecture.build_dll, destination)
-        check_permissions(destination)
 
     run_command(
         [

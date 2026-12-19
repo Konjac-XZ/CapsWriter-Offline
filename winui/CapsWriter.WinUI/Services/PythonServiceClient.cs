@@ -21,12 +21,12 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         new(StringComparer.Ordinal) { "TRACE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL" };
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pending = new();
     private readonly LinkedList<LogEntry> _logs = new();
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _ownerLock = new(1, 1);
     private readonly CancellationTokenSource _shutdown = new();
     private volatile Generation? _generation;
     private Task? _pendingRestart;
     private long _nextGenerationId;
+    private long _recordingSequence;
     private readonly BackendRestartPolicy _restart = new(new SystemBackendClock());
     private volatile bool _manualStop;
     private volatile bool _disposed;
@@ -149,11 +149,21 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
 
     public async Task ToggleRecordingAsync(
         string shortcut,
-        string? feedbackId = null,
+        string? feedbackId,
+        double observedMs,
         CancellationToken cancellationToken = default)
     {
         JsonElement result = await SendCommandAsync(
-            "toggle_recording", new { shortcut, feedback_id = feedbackId }, cancellationToken, feedbackId);
+            "toggle_recording", new
+            {
+                shortcut,
+                feedback_id = feedbackId,
+                observed_monotonic_ms = observedMs,
+                recording_sequence = Interlocked.Increment(ref _recordingSequence),
+            },
+            cancellationToken, feedbackId);
+        if (result.TryGetProperty("expired", out var expired) && expired.ValueKind == JsonValueKind.True)
+            throw new TimeoutException("录音热键已过期");
         if (!result.GetProperty("accepted").GetBoolean())
         {
             throw new InvalidOperationException($"后端未启用录音热键 {shortcut}");
@@ -560,6 +570,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         }
         using CancellationTokenSource request = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken, generation.Token);
+        if (command == "toggle_recording" && !generation.Hello.Task.IsCompletedSuccessfully)
+            throw new InvalidOperationException("Python 后端尚未就绪");
         await generation.Hello.Task.WaitAsync(BackendDeadlines.Handshake, request.Token).ConfigureAwait(false);
         if (feedbackId is not null && generation.CoreProcess is Process core)
         {
@@ -607,22 +619,14 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         if (traceTiming) LogTiming("started");
         try
         {
-            using CancellationTokenSource writeLifetime = CancellationTokenSource.CreateLinkedTokenSource(request.Token);
-            writeLifetime.CancelAfter(BackendDeadlines.Write);
-            await WriteCommandLineAsync(generation, line, writeLifetime.Token, stage =>
+            await WriteCommandLineAsync(generation, line, request.Token, stage =>
             {
                 FeedbackTiming.Log(feedbackId, $"command.{stage}");
                 if (traceTiming && (stage is "write_lock_acquired" or "flushed"))
                 {
                     LogTiming(stage == "flushed" ? "sent" : stage);
                 }
-            }).WaitAsync(writeLifetime.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException exception) when (!request.IsCancellationRequested)
-        {
-            _pending.TryRemove(requestId, out _);
-            _ = GenerationFailedAsync(generation, "command write timed out", exception);
-            throw new TimeoutException($"写入 Python 后端命令 {command} 超时", exception);
+            }).ConfigureAwait(false);
         }
         catch
         {
@@ -649,37 +653,28 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         }
     }
 
-    private async Task WriteCommandLineAsync(
+    private Task WriteCommandLineAsync(
         Generation generation,
         string line,
         CancellationToken cancellationToken,
         Action<string>? recordStage = null,
         bool shuttingDown = false)
     {
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        return BackendDeadlines.WriteLineAsync(generation.WriteLock, async io =>
         {
             if (!IsCurrent(generation) || (!shuttingDown && Volatile.Read(ref generation.StopStarted) != 0))
             {
                 throw new IOException("Python backend generation is stopping");
             }
             recordStage?.Invoke("write_lock_acquired");
-            // A completed lock wait or stream write can run inline. Keep the
-            // entire write/flush pair off the dispatcher even in that case.
-            await Task.Run(async () =>
-            {
-                recordStage?.Invoke("writer_entered");
-                StreamWriter input = generation.Process.StandardInput;
-                await input.WriteLineAsync(line.AsMemory(), cancellationToken).ConfigureAwait(false);
-                recordStage?.Invoke("line_written");
-                await input.FlushAsync(cancellationToken).ConfigureAwait(false);
-                recordStage?.Invoke("flushed");
-            }, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
+            recordStage?.Invoke("writer_entered");
+            StreamWriter input = generation.Process.StandardInput;
+            await input.WriteLineAsync(line.AsMemory(), io).ConfigureAwait(false);
+            recordStage?.Invoke("line_written");
+            await input.FlushAsync(io).ConfigureAwait(false);
+            recordStage?.Invoke("flushed");
+        }, cancellationToken, shuttingDown ? cancellationToken : generation.Token,
+            shuttingDown ? null : error => _ = GenerationFailedAsync(generation, "command write timed out", error));
     }
 
     private async Task ReadOutputAsync(

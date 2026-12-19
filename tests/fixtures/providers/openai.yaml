@@ -1,0 +1,5 @@
+name: OpenAI
+type: openai
+models:
+  gpt-transcribe:
+    modes: [file_upload]

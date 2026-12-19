@@ -18,6 +18,7 @@ from src.provider.provider_settings import use_resolved_model
 from src.transcribe.api import prepare_provider_runtime
 from src.transcribe.context_builder import build_recognition_context
 from src.transcribe.context_snapshot import recognition_snapshot
+from src.transcribe.providers import TranscriptionProvider
 from src.transcribe.streaming import StreamingTranscriptionSession
 
 logger = logging.getLogger("capswriter.transcribe.live")
@@ -85,6 +86,14 @@ async def cancel_stream(session: StreamingTranscriptionSession) -> None:
 async def open_recording_session(
     time_start: float, machine: TranscriptionTaskMachine
 ) -> tuple[ResolvedModel, StreamingTranscriptionSession | None]:
+    model, opening = await begin_recording_session(time_start, machine)
+    return model, await opening if opening is not None else None
+
+
+async def begin_recording_session(
+    time_start: float, machine: TranscriptionTaskMachine
+) -> tuple[ResolvedModel, asyncio.Task[StreamingTranscriptionSession | None] | None]:
+    """Bind settings before the first yield. Only the handshake runs in parallel."""
     from src.provider.provider_config import provider_manager
 
     task_id = machine.task_id
@@ -114,6 +123,22 @@ async def open_recording_session(
             )
             return resolved_model, None
 
+        return resolved_model, asyncio.create_task(
+            _start_stream(time_start, machine, resolved_model, provider, context_task),
+            name=f"asr_open:{task_id}",
+        )
+
+
+async def _start_stream(
+    time_start: float,
+    machine: TranscriptionTaskMachine,
+    resolved_model: ResolvedModel,
+    provider: TranscriptionProvider,
+    context_task: asyncio.Task[PolishRequestContext | None],
+) -> StreamingTranscriptionSession | None:
+    task_id = machine.task_id
+    owner = asyncio.current_task()
+    with use_resolved_model(resolved_model):
         streaming_session = None
         try:
             policy = provider.context_capture_policy(resolved_model)
@@ -126,8 +151,8 @@ async def open_recording_session(
             machine.job.metrics["asr_live_context_wait_ms"] = round(
                 (time.monotonic() - waiting) * 1000, 2
             )
-            if machine.job.cancelled:
-                return resolved_model, None
+            if machine.job.cancelled or (owner and owner.cancelling()):
+                return None
             if realtime_debug_enabled():
                 logger.debug(
                     "启用实时转写链路 provider=%s task_id=%s", provider.name(), task_id
@@ -140,7 +165,8 @@ async def open_recording_session(
                 revision_sink=machine.emit_live_revision,
             )
             machine.job.asr_submitted_tick = time.monotonic()
-            await streaming_session.start()
+            async with asyncio.timeout(30):
+                await streaming_session.start()
         except BaseException as exc:
             if streaming_session is not None:
                 await cancel_stream(streaming_session)
@@ -155,7 +181,13 @@ async def open_recording_session(
                 exc,
                 task_id=task_id,
             )
-    return resolved_model, streaming_session
+        else:
+            # Some transports suppress cancellation while unwinding a connect.
+            # Never transfer a session after the recorder has given up on it.
+            if machine.job.cancelled or (owner and owner.cancelling()):
+                await cancel_stream(streaming_session)
+                return None
+    return streaming_session
 
 
 async def finish_stream(

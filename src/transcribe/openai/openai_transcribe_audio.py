@@ -7,10 +7,13 @@ import shutil
 from asyncio.subprocess import PIPE
 import asyncio.subprocess as asp
 import asyncio
+from collections.abc import AsyncIterator
 import subprocess as sp
 
 import numpy as np
-from src.audio.pcm import resample_audio
+from src.audio.media_process import communicate_media
+from src.audio.pcm import upload_chunks
+from src.audio.pcm_store import PcmStore
 
 from src.provider.provider_settings import get_int as ps_get_int
 
@@ -162,14 +165,20 @@ def _prefer_ffmpeg_for_wav() -> bool:
     )
 
 
-def _build_wav_buf_from_pcm(pcm: bytes, channels: int, sr: int) -> io.BytesIO:
-    """Encode raw PCM (s16le) bytes into a WAV buffer and return a seeked BytesIO."""
+_CHUNK_FRAMES = 65536
+
+
+def _encode_wav(audio: np.ndarray, channels: int, sr: int) -> io.BytesIO:
     wav_buf = io.BytesIO()
     with wave.open(wav_buf, "wb") as wf:
         wf.setnchannels(channels)
         wf.setsampwidth(2)
         wf.setframerate(sr)
-        wf.writeframes(pcm)
+        wf.setnframes(len(audio))
+        for offset in range(0, len(audio), _CHUNK_FRAMES):
+            chunk = np.clip(audio[offset : offset + _CHUNK_FRAMES], -1.0, 1.0)
+            np.nan_to_num(chunk, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
+            wf.writeframesraw((chunk * 32767).astype("<i2").tobytes())
     wav_buf.seek(0)
     return wav_buf
 
@@ -181,27 +190,22 @@ def _sanitized_f32_bytes(audio: np.ndarray) -> bytes:
     return bounded.astype(np.float32, copy=False).tobytes()
 
 
-async def _run_encoder(args: list[str], audio: bytes) -> tuple[int, bytes]:
+async def _pcm_chunks(audio: np.ndarray) -> AsyncIterator[bytes]:
+    for offset in range(0, len(audio), _CHUNK_FRAMES):
+        yield await asyncio.to_thread(
+            _sanitized_f32_bytes, audio[offset : offset + _CHUNK_FRAMES]
+        )
+
+
+async def _run_encoder(args: list[str], audio: bytes | np.ndarray) -> tuple[int, bytes]:
     flags = sp.CREATE_NO_WINDOW if hasattr(sp, "CREATE_NO_WINDOW") else 0
     proc = await asp.create_subprocess_exec(
         *args, stdin=PIPE, stdout=PIPE, stderr=PIPE, creationflags=flags
     )
-    communication = asyncio.create_task(proc.communicate(input=audio))
-    try:
-        stdout, _ = await asyncio.shield(communication)
-        return proc.returncode or 0, stdout
-    except BaseException:
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        try:
-            await asyncio.shield(communication)
-        except (Exception, asyncio.CancelledError):
-            pass
-        await proc.wait()
-        raise
+    stdout, _ = await communicate_media(
+        proc, audio if isinstance(audio, bytes) else _pcm_chunks(audio)
+    )
+    return proc.returncode or 0, stdout
 
 
 async def make_audio_payload(
@@ -229,7 +233,6 @@ async def make_audio_payload(
         try:
             # Keep the captured recording immutable: retry WAV encoding runs in
             # a worker at the same time as this upload encoding.
-            f32 = _sanitized_f32_bytes(audio_concat)
             args = [
                 ffmpeg,
                 "-hide_banner",
@@ -256,7 +259,7 @@ async def make_audio_payload(
                 "mp3",
                 "pipe:1",
             ]
-            returncode, stdout = await _run_encoder(args, f32)
+            returncode, stdout = await _run_encoder(args, audio_concat)
             if returncode == 0 and stdout:
                 elapsed = (time.monotonic() - t_start) * 1000.0
                 return (
@@ -267,13 +270,15 @@ async def make_audio_payload(
                     int(out_channels),
                 )
             # fallthrough if encoder fails
+        except TimeoutError:
+            _LOGGER.warning("FFmpeg MP3 编码超时，回退本地 WAV")
+            prefer_ffmpeg = False
         except Exception:
-            pass
+            _LOGGER.debug("FFmpeg MP3 编码失败", exc_info=True)
 
     # Try WAV via ffmpeg if preferred and available
     if ffmpeg is not None and prefer_ffmpeg and _prefer_ffmpeg_for_wav():
         try:
-            f32 = _sanitized_f32_bytes(audio_concat)
             args = [
                 ffmpeg,
                 "-hide_banner",
@@ -298,7 +303,7 @@ async def make_audio_payload(
                 "wav",
                 "pipe:1",
             ]
-            returncode, stdout = await _run_encoder(args, f32)
+            returncode, stdout = await _run_encoder(args, audio_concat)
             if returncode == 0 and stdout:
                 elapsed = (time.monotonic() - t_start) * 1000.0
                 return (
@@ -309,13 +314,10 @@ async def make_audio_payload(
                     int(out_channels),
                 )
         except Exception:
-            pass
+            _LOGGER.warning("FFmpeg WAV 编码失败，回退本地 WAV", exc_info=True)
 
     # Final fallback: write WAV in Python using s16le; do safe clipping and keep given SR/channels
-    f32_clamped = np.clip(audio_concat, -1.0, 1.0)
-    np.nan_to_num(f32_clamped, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
-    pcm = (f32_clamped * (2**15 - 1)).astype(np.int16).tobytes()
-    wav_buf = _build_wav_buf_from_pcm(pcm, in_channels, actual_sr)
+    wav_buf = await asyncio.to_thread(_encode_wav, audio_concat, in_channels, actual_sr)
     elapsed = (time.monotonic() - t_start) * 1000.0
     return wav_buf, "audio/wav", elapsed, int(actual_sr), int(in_channels)
 
@@ -332,16 +334,17 @@ def preprocess_audio(audio_concat: np.ndarray) -> tuple[np.ndarray, int]:
     if _ffmpeg_path() is not None and _ffmpeg_processing_enabled():
         return audio_concat, 48000
 
-    # Otherwise: light-weight safe processing in Python
-    # Optional mono fold-down by average (utility-grade)
-    if _force_mono() and audio_concat.shape[1] > 1:
-        audio_concat = audio_concat.mean(axis=1, keepdims=True)
-
-    # Use the same filtered converter even when FFmpeg processing is disabled.
+    # The Python fallback uses the same filter across all blocks. Avoid a
+    # second full recording for the downmix and a third for the resampler.
+    downmix = _force_mono() and audio_concat.shape[1] > 1
     target_sr = _get_target_sample_rate()
     if target_sr not in (48000, 44100, 32000, 24000, 16000):
         target_sr = 48000
-    return resample_audio(audio_concat, 48000, target_sr), target_sr
+    if not downmix and target_sr == 48000:
+        return audio_concat, target_sr
+    channels = 1 if downmix else audio_concat.shape[1]
+    blocks = upload_chunks(audio_concat, target_sr, downmix)
+    return PcmStore.assemble(blocks, channels), target_sr
 
 
 # Public helpers for orchestrator/debug

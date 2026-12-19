@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
+from typing import Any
 import numpy as np
 
 from src.provider.domain import ResolvedModel, TranscriptionResult
 from src.provider.provider_settings import use_resolved_model
+
+
+async def send_frame(socket: Any, payload: str | bytes, timeout: float = 5.0) -> None:
+    """A receive deadline does not cover a stalled websocket write."""
+    async with asyncio.timeout(timeout):
+        await socket.send(payload)
 
 
 class StreamingTranscriptionSession(ABC):

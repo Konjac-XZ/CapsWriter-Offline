@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from subprocess import Popen
@@ -17,6 +18,7 @@ from src.infra.config import config as Config
 from src.infra.runtime_logging import log_exception
 
 logger = logging.getLogger("capswriter.audio.recording_copy")
+_WRITE_TIMEOUT = 5.0
 
 
 class RecordingCopy:
@@ -32,13 +34,42 @@ class RecordingCopy:
     async def write(self, data: np.ndarray) -> None:
         if self._failed or (self._writer is None and not Config.save_audio):
             return
-        await run_to_completion(self._write, data)
+        if self._writer is None:
+            await run_to_completion(self._open, data.shape[1])
+        writer = self._writer
+        if writer is None:
+            return
+        if not isinstance(writer, Popen):
+            await run_to_completion(self._write, data)
+            return
+
+        # A blocking pipe write cannot be cancelled by cancelling to_thread.
+        # Terminate the reader first, then join the write before closing stdin.
+        timer = asyncio.get_running_loop().call_later(
+            _WRITE_TIMEOUT, self._interrupt_write, writer
+        )
+        try:
+            await run_to_completion(self._write, data)
+        finally:
+            timer.cancel()
+
+    def _interrupt_write(self, writer: Popen) -> None:
+        if self._writer is writer and writer.poll() is None:
+            try:
+                writer.kill()
+            except OSError as exc:
+                self._fail(exc)
+
+    def _open(self, channels: int) -> None:
+        try:
+            path, self._writer = create_file(channels, self._started_at)
+            self._path = Path(path)
+        except Exception as exc:
+            self._fail(exc)
 
     def _write(self, data: np.ndarray) -> None:
         try:
-            if self._writer is None:
-                path, self._writer = create_file(data.shape[1], self._started_at)
-                self._path = Path(path)
+            assert self._writer is not None
             write_file(self._writer, data)
         except Exception as exc:
             self._fail(exc)

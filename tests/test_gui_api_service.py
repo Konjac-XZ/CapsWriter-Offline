@@ -1,6 +1,7 @@
 import asyncio
 import io
 import os
+from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -249,6 +250,97 @@ def test_toggle_recording_ignores_unconfigured_native_shortcut(channels, monkeyp
     )
 
     assert cast(dict[str, object], result)["accepted"] is False
+
+
+@pytest.mark.parametrize("observed", [8500, 10001, float("nan"), None, "now"])
+def test_expired_recording_edge_is_not_queued(channels, monkeypatch, observed):
+    monkeypatch.setattr(recording, "time", SimpleNamespace(perf_counter=lambda: 10.0))
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.native_record_shortcut_matches", lambda _: True
+    )
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.queue_recording_action",
+        lambda _: pytest.fail("invalid edge queued"),
+    )
+    result = asyncio.run(
+        recording.handle_toggle_recording(
+            channels, {"shortcut": "f15", "observed_monotonic_ms": observed}
+        )
+    )
+    assert result == {"accepted": False, "expired": True}
+
+
+def test_recording_edge_expires_in_worker_queue(channels, monkeypatch):
+    now = 10.0
+    callbacks = []
+    monkeypatch.setattr(recording, "time", SimpleNamespace(perf_counter=lambda: now))
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.native_record_shortcut_matches", lambda _: True
+    )
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.queue_recording_action", callbacks.append
+    )
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.toggle_recording",
+        lambda *args, **kwargs: pytest.fail("stale recording edge applied"),
+    )
+    result = asyncio.run(
+        recording.handle_toggle_recording(
+            channels, {"shortcut": "f15", "observed_monotonic_ms": 9900}
+        )
+    )
+    assert result == {"accepted": True, "queued": True}
+    now += 1.5
+    callbacks.pop()()
+
+
+def test_duplicate_or_reordered_native_hotkeys_cannot_start_recording_twice(
+    channels, monkeypatch
+):
+    calls = []
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.native_record_shortcut_matches", lambda _: True
+    )
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.queue_recording_action", calls.append
+    )
+    for sequence in [9, 9, 8]:
+        asyncio.run(
+            recording.handle_toggle_recording(
+                channels, {"shortcut": "f15", "recording_sequence": sequence}
+            )
+        )
+    assert len(calls) == 1
+
+
+def test_stop_cannot_start_recording_after_queued_start_expires(channels, monkeypatch):
+    now = 10.0
+    work = []
+    applied = []
+
+    def enqueue(callback):
+        future = Future()
+        work.append((callback, future))
+        return future
+
+    monkeypatch.setattr(recording, "time", SimpleNamespace(perf_counter=lambda: now))
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.native_record_shortcut_matches", lambda _: True
+    )
+    monkeypatch.setattr("src.keyboard.shortcut_handler.queue_recording_action", enqueue)
+    monkeypatch.setattr(
+        "src.keyboard.shortcut_handler.toggle_recording",
+        lambda mode, **kwargs: applied.append(kwargs["target_active"]),
+    )
+    for sequence in [1, 2]:
+        command = {"shortcut": "f15", "recording_sequence": sequence}
+        asyncio.run(recording.handle_toggle_recording(channels, command))
+        now += 0.8
+    assert len(work) == 2
+    for callback, future in work:
+        callback()
+        future.set_result(None)
+    assert not applied
 
 
 def test_last_request_result_prefers_live_text_and_falls_back_to_history(

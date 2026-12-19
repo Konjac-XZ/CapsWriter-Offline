@@ -62,6 +62,8 @@ def _open_writer(
         file = Popen(
             ffmpeg_command,
             creationflags=CREATE_NO_WINDOW,
+            # No buffered tail to flush during close if the encoder stalls.
+            bufsize=0,
             stdin=PIPE,
             stdout=DEVNULL,
             stderr=DEVNULL,

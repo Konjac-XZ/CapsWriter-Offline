@@ -20,7 +20,7 @@ STATE_DIRECTORY_NAME = "State"
 DATABASE_FILE_NAME = "capswriter.db"
 SCHEMA_VERSION = 11
 _schema_lock = threading.Lock()
-_initialized_paths: set[Path] = set()
+_initialized_tables: dict[Path, frozenset[str]] = {}
 
 
 def database_path() -> Path:
@@ -42,15 +42,65 @@ def connection() -> Iterator[sqlite3.Connection]:
         database.close()
 
 
+def _table_names(database: sqlite3.Connection) -> frozenset[str]:
+    return frozenset(
+        row[0]
+        for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    )
+
+
+def _schema_state(database: sqlite3.Connection) -> tuple[int, frozenset[str]]:
+    # A different build may have upgraded or replaced the file since the last
+    # connection. A cached path alone is never sufficient to authorize writes.
+    tables = _table_names(database)
+    if "schema_meta" not in tables:
+        return 0, tables
+    row = database.execute(
+        "SELECT value FROM schema_meta WHERE key='schema_version'"
+    ).fetchone()
+    if row is None:
+        return 0, tables
+    try:
+        version = int(row[0])
+    except (ValueError, TypeError) as exc:
+        raise sqlite3.DatabaseError("Invalid CapsWriter schema version") from exc
+    if not 0 <= version <= SCHEMA_VERSION:
+        raise sqlite3.DatabaseError(
+            f"Unsupported CapsWriter schema version {version} (maximum {SCHEMA_VERSION})"
+        )
+    return version, tables
+
+
+def _execute_ddl(database: sqlite3.Connection, script: str) -> None:
+    # sqlite3.executescript() commits a pending transaction before running.
+    # Keep schema creation, data conversion and the version marker atomic.
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            database.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise sqlite3.ProgrammingError("Incomplete schema statement")
+
+
 def _initialize(database: sqlite3.Connection, path: Path) -> None:
     resolved = path.resolve()
-    if resolved in _initialized_paths:
+    version, tables = _schema_state(database)
+    if version == SCHEMA_VERSION and _initialized_tables.get(resolved) == tables:
         return
     with _schema_lock:
-        if resolved in _initialized_paths:
-            return
         database.execute("PRAGMA journal_mode=WAL")
-        database.executescript(
+        database.execute("BEGIN IMMEDIATE")
+        previous_schema_version, tables = _schema_state(database)
+        if (
+            previous_schema_version == SCHEMA_VERSION
+            and _initialized_tables.get(resolved) == tables
+        ):
+            database.rollback()
+            return
+        _execute_ddl(
+            database,
             """
             CREATE TABLE IF NOT EXISTS schema_meta (
                 key TEXT PRIMARY KEY,
@@ -166,7 +216,7 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
                 response_hash TEXT,
                 error_type TEXT
             );
-            """
+            """,
         )
         _ensure_column(
             database,
@@ -230,12 +280,6 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             "user_reviewed",
             "INTEGER NOT NULL DEFAULT 0",
         )
-        schema_version_row = database.execute(
-            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-        ).fetchone()
-        previous_schema_version = (
-            int(schema_version_row["value"]) if schema_version_row is not None else 0
-        )
         if previous_schema_version < 3:
             _split_rule_line_break_values(database)
         if previous_schema_version < 7:
@@ -252,8 +296,9 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(SCHEMA_VERSION),),
         )
+        tables = _table_names(database)
         database.commit()
-        _initialized_paths.add(resolved)
+        _initialized_tables[resolved] = tables
 
 
 def _migrate_category_free_rules(
@@ -268,7 +313,8 @@ def _migrate_category_free_rules(
         is None
     ):
         return
-    database.executescript(
+    _execute_ddl(
+        database,
         """
         CREATE TABLE IF NOT EXISTS preference_keywords (
             preference_id INTEGER NOT NULL,
@@ -290,9 +336,8 @@ def _migrate_category_free_rules(
             canonical_key TEXT PRIMARY KEY,
             created_at REAL NOT NULL
         );
-        """
+        """,
     )
-    database.execute("BEGIN IMMEDIATE")
     old_columns = {
         str(row["name"])
         for row in database.execute("PRAGMA table_info(learned_preferences)")

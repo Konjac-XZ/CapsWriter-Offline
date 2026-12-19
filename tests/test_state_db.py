@@ -3,6 +3,8 @@ import sqlite3
 from pathlib import Path
 from typing import cast
 
+import pytest
+
 from src.infra import state_db
 from src.personalization.store import (
     RuleProposal,
@@ -61,6 +63,79 @@ def test_app_state_round_trip_and_schema_initialization(monkeypatch, tmp_path: P
     assert "audio_duration_seconds" in daily_input_columns
     assert "delivery_count" in daily_input_columns
     assert "submitted_audio_duration_seconds" in daily_input_columns
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_newer_schema_rejected_before_any_writes(monkeypatch, tmp_path, cached):
+    path = tmp_path / "future.db"
+    monkeypatch.setattr(state_db, "database_path", lambda: path)
+    if cached:
+        with state_db.connection():
+            pass
+    with sqlite3.connect(path) as database:
+        database.execute("PRAGMA journal_mode=DELETE")
+        database.execute(
+            "CREATE TABLE IF NOT EXISTS schema_meta(key TEXT PRIMARY KEY, value TEXT)"
+        )
+        database.execute(
+            "INSERT OR REPLACE INTO schema_meta VALUES('schema_version', ?)",
+            (str(state_db.SCHEMA_VERSION + 1),),
+        )
+        database.execute("CREATE TABLE future_settings(name TEXT)")
+        database.execute("INSERT INTO future_settings VALUES('preserve')")
+    database.close()
+    before = path.read_bytes()
+    with pytest.raises(sqlite3.DatabaseError, match="Unsupported CapsWriter schema"):
+        with state_db.connection():
+            pytest.fail("A newer schema must not be exposed to old code")
+    assert path.read_bytes() == before
+
+
+def test_failed_conversion_rolls_back_tables_and_data(monkeypatch, tmp_path):
+    path = tmp_path / "legacy.db"
+    monkeypatch.setattr(state_db, "database_path", lambda: path)
+    with sqlite3.connect(path) as database:
+        database.execute("CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT)")
+        database.execute("INSERT INTO schema_meta VALUES('schema_version','8')")
+    database.close()
+
+    def fail_after_write(connection, version):
+        assert version == 8
+        connection.execute("UPDATE schema_meta SET value='bad'")
+        raise RuntimeError("conversion interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state_db, "_migrate_category_free_rules", fail_after_write)
+        with pytest.raises(RuntimeError, match="conversion interrupted"):
+            with state_db.connection():
+                pytest.fail("Migration should have failed")
+    with sqlite3.connect(path) as database:
+        assert database.execute("SELECT value FROM schema_meta").fetchone() == ("8",)
+        assert not database.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='learned_rules'"
+        ).fetchone()
+    database.close()
+    with state_db.connection() as database:
+        assert state_db._schema_state(database)[0] == state_db.SCHEMA_VERSION
+
+
+def test_replaced_database_at_cached_path_recreates_missing_tables(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "capswriter.db"
+    monkeypatch.setattr(state_db, "database_path", lambda: path)
+    state_db.set_app_state("old", "discarded")
+    replacement = tmp_path / "replacement.db"
+    with sqlite3.connect(replacement) as database:
+        database.execute("CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT)")
+        database.execute(
+            "INSERT INTO schema_meta VALUES('schema_version', ?)",
+            (str(state_db.SCHEMA_VERSION),),
+        )
+    database.close()
+    replacement.replace(path)
+    state_db.set_app_state("new", "stored")
+    assert state_db.get_app_state("new") == "stored"
 
 
 def test_migration_marker_is_persistent(monkeypatch, tmp_path: Path):
@@ -163,7 +238,7 @@ def test_review_migration_marks_existing_rows_once(monkeypatch, tmp_path: Path):
         )
         database.commit()
 
-    state_db._initialized_paths.discard(path.resolve())
+    state_db._initialized_tables.pop(path.resolve(), None)
     with state_db.connection() as database:
         reviewed = database.execute(
             "SELECT user_reviewed FROM learned_rules WHERE preferred_value = 'CapsWriter'"
@@ -301,7 +376,7 @@ def test_category_free_migration_merges_evidence_and_preserves_manual_state(
             "UPDATE schema_meta SET value = '8' WHERE key = 'schema_version'"
         )
         database.commit()
-    state_db._initialized_paths.discard(path.resolve())
+    state_db._initialized_tables.pop(path.resolve(), None)
 
     snapshot = get_learned_rules_snapshot()
     items = {

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Threading.Channels;
 
 namespace CapsWriter.Diagnostics;
 
@@ -34,6 +35,17 @@ public sealed class DiagnosticLogSession : IDisposable
     };
 
     private readonly object _gate = new();
+    private readonly object _sinkGate = new();
+    private const int QueueCapacity = 512;
+    private readonly record struct Pending(DiagnosticRecord? Record, DiagnosticLevel Level,
+        TaskCompletionSource? Barrier = null);
+    private readonly Channel<Pending> _queue = Channel.CreateBounded<Pending>(
+        new BoundedChannelOptions(QueueCapacity) { SingleReader = true });
+    private readonly Task _writer;
+    private long _queueDrops;
+    public long DroppedRecords => Interlocked.Read(ref _queueDrops);
+    private long _severeDrops;
+    public long DroppedErrors => Interlocked.Read(ref _severeDrops);
     private readonly string _component;
     private readonly FileStream _sessionLock;
     private readonly Timer _retentionTimer;
@@ -73,6 +85,7 @@ public sealed class DiagnosticLogSession : IDisposable
         OpenSegment();
         TryEnforceRetention();
         _flushTimer = new Timer(FlushBufferedRecords);
+        _writer = Task.Run(DrainAsync);
         _retentionTimer = new Timer(
             _ => TryEnforceRetention(),
             null,
@@ -108,17 +121,15 @@ public sealed class DiagnosticLogSession : IDisposable
         IReadOnlyDictionary<string, object?>? fields = null,
         Exception? exception = null)
     {
+        // Snapshot mutable fields on the producer; all formatting, rollover and
+        // file I/O happen on the consumer. Never wait for storage on the UI.
+        var snapshot = SanitizeFields(fields);
+        var error = exception is null ? null : DiagnosticException.Capture(exception);
         lock (_gate)
         {
             if (!_accepting)
             {
                 throw new ObjectDisposedException(nameof(DiagnosticLogSession));
-            }
-            if (NeedsRollover())
-            {
-                CloseSegment();
-                _segment++;
-                OpenSegment();
             }
             Thread thread = Thread.CurrentThread;
             DiagnosticRecord record = new()
@@ -136,14 +147,97 @@ public sealed class DiagnosticLogSession : IDisposable
                 Logger = logger,
                 Event = eventName,
                 Message = string.IsNullOrWhiteSpace(message) ? "<no message>" : message,
-                Fields = SanitizeFields(fields),
-                Exception = exception is null ? null : DiagnosticException.Capture(exception),
+                Fields = snapshot,
+                Exception = error,
             };
-            record = BoundRecord(record, out string text, out byte[]? json);
-            WriteRecord(text, json, level >= DiagnosticLevel.Info);
+            int reserve = level switch
+            {
+                DiagnosticLevel.Critical => 0,
+                DiagnosticLevel.Error => 2,
+                DiagnosticLevel.Warning => 8,
+                _ => 32,
+            };
+            if (_queue.Reader.Count >= QueueCapacity - reserve || !_queue.Writer.TryWrite(new(record, level)))
+            {
+                Interlocked.Increment(ref _queueDrops);
+                if (level >= DiagnosticLevel.Error && Interlocked.Increment(ref _severeDrops) == 1)
+                {
+                    // Signal the first severe loss even while the file writer
+                    // is stuck. At most one fallback task per session.
+                    _ = Task.Run(() => Fallback("queue.error",
+                        new IOException($"Diagnostic queue full: {record.Level} {record.Event} {record.EventId}")));
+                }
+            }
             return record;
         }
     }
+
+    public async Task FlushAsync(CancellationToken cancellationToken = default)
+    {
+        TaskCompletionSource barrier = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await _queue.Writer.WriteAsync(new(null, default, barrier), cancellationToken).ConfigureAwait(false);
+        await barrier.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task DrainAsync()
+    {
+        long reported = 0;
+        long severeReported = 0;
+        await foreach (var pending in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            try
+            {
+                lock (_sinkGate)
+                {
+                    if (pending.Barrier is { } barrier)
+                    {
+                        _textStream?.Flush();
+                        _jsonStream?.Flush();
+                        _flushPending = false;
+                        barrier.TrySetResult();
+                        continue;
+                    }
+                    if (NeedsRollover())
+                    {
+                        CloseSegment();
+                        _segment++;
+                        OpenSegment();
+                    }
+                    BoundRecord(pending.Record!, out string text, out byte[]? json);
+                    WriteRecord(text, json, pending.Level >= DiagnosticLevel.Info);
+                }
+                long dropped = DroppedRecords;
+                long severe = DroppedErrors;
+                if (severe != severeReported)
+                {
+                    severeReported = severe;
+                    TransitionHealth("queue.error", ref _severeHealth, "degraded", severe);
+                }
+                else if (_queue.Reader.Count < QueueCapacity / 2)
+                {
+                    TransitionHealth("queue.error", ref _severeHealth, "healthy", severe);
+                }
+                if (dropped != reported)
+                {
+                    reported = dropped;
+                    TransitionHealth("queue", ref _queueHealth, "degraded", dropped);
+                }
+                else if (_queue.Reader.Count < QueueCapacity / 2)
+                {
+                    TransitionHealth("queue", ref _queueHealth, "healthy", dropped);
+                }
+            }
+            catch (Exception error)
+            {
+                if (pending.Barrier is { } barrier) barrier.TrySetException(error);
+                else Interlocked.Increment(ref _queueDrops);
+                Fallback("writer", error);
+            }
+        }
+    }
+
+    private string _queueHealth = "healthy";
+    private string _severeHealth = "healthy";
 
     private static IReadOnlyDictionary<string, object?> SanitizeFields(
         IReadOnlyDictionary<string, object?>? fields)
@@ -227,9 +321,9 @@ public sealed class DiagnosticLogSession : IDisposable
 
     private void FlushBufferedRecords(object? state)
     {
-        lock (_gate)
+        lock (_sinkGate)
         {
-            if (!_accepting || !_flushPending) return;
+            if (!_flushPending) return;
             _flushPending = false;
             try
             {
@@ -517,7 +611,9 @@ public sealed class DiagnosticLogSession : IDisposable
         if (!_fallbackReported)
         {
             _fallbackReported = true;
-            Console.Error.WriteLine(line.Replace('\r', ' ').Replace('\n', ' '));
+            try { Console.Error.WriteLine(line.Replace('\r', ' ').Replace('\n', ' ')); }
+            catch (IOException) { /* stderr may already be closed at shutdown */ }
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -705,8 +801,14 @@ public sealed class DiagnosticLogSession : IDisposable
                 return;
             }
             _accepting = false;
+            _queue.Writer.TryComplete();
+        }
+        _writer.GetAwaiter().GetResult();
+        lock (_sinkGate)
+        {
             _retentionTimer.Dispose();
             _flushTimer.Dispose();
+            _flushPending = false;
             CloseSegment();
             try
             {
@@ -718,6 +820,8 @@ public sealed class DiagnosticLogSession : IDisposable
                         run_id = RunId,
                         closed_at_utc = DateTimeOffset.UtcNow,
                         final_sequence = _sequence,
+                        queue_dropped = DroppedRecords,
+                        queue_errors_dropped = DroppedErrors,
                     }, JsonOptions),
                     Utf8NoBom);
             }

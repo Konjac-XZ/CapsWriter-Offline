@@ -555,6 +555,84 @@ def test_broad_rule_does_not_fuzzy_match_short_chinese_trigger():
     assert search_rules("请整理这份技术文档", pinyin_enabled=False) == []
 
 
+def test_pinyin_fallback_scans_each_length_once(monkeypatch):
+    from src.personalization import store
+
+    calls = []
+    original = store.lazy_pinyin
+
+    def count(text, **kwargs):
+        calls.append(text)
+        return original(text, **kwargs)
+
+    monkeypatch.setattr(store, "lazy_pinyin", count)
+    store._keyword_pinyin.cache_clear()
+    terms = [f"我来调度{chr(0x4E00 + i)}" for i in range(100)]
+    sentence = "我们明天一起出去走走"
+    assert store._pinyin_matches(terms, sentence) == set()
+    assert set(terms).issubset(calls)
+    assert [s for s in calls if len(s) == 5 and s not in terms] == [sentence[:5]]
+    calls.clear()
+    assert store._pinyin_matches(terms, sentence) == set()
+    assert not set(terms).intersection(calls)
+    assert [s for s in calls if len(s) == 5] == [sentence[:5]]
+
+
+def test_pinyin_index_matches_exhaustive_search_with_phrase_prefixes():
+    from src.personalization import store
+
+    runs = ["重庆银行重要业务", "行长重新长大", "银行行长重复", "乐队音乐快乐"]
+    words = [
+        "崇庆银行",
+        "银行行长",
+        "重庆银行重要业务",
+        "快乐音乐",
+        "航长重庆",
+        "乐队音乐",
+    ]
+    expected = {
+        word
+        for word in words
+        for run in runs
+        for i in range(len(run) - len(word) + 1)
+        if store.lazy_pinyin(word) == store.lazy_pinyin(run[i : i + len(word)])
+    }
+    assert "崇庆银行" in expected
+    assert store._pinyin_matches(words, "、".join(runs)) == expected
+
+
+def test_pinyin_keeps_homophones_phrases_and_boundaries():
+    from src.personalization import store
+
+    keywords = ["倍业思网络", "贝叶斯网络", "重庆银行", "贝叶斯", "ASR测试"]
+    assert store._pinyin_matches(keywords, "去重庆银行、背夜思网络") == {
+        "倍业思网络",
+        "贝叶斯网络",
+        "重庆银行",
+    }
+    assert not store._pinyin_matches(keywords, "重庆，银行 背夜思-网络 ASR测试")
+
+
+def test_pinyin_rule_edit_replaces_cached_trigger():
+    rule_id = create_learned_rule(
+        preferred_value="贝叶斯网络",
+        avoid_values=(),
+        keywords=("倍业思网络",),
+        status="active",
+    )
+    assert search_rules("背夜思网络", fuzzy_enabled=False)
+    update_learned_rule(
+        rule_id=rule_id,
+        preferred_value="贝叶斯网络",
+        avoid_values=(),
+        keywords=("语音识别",),
+        status="active",
+    )
+    assert not search_rules("背夜思网络", fuzzy_enabled=False)
+    assert not search_rules("", "羽音识别", fuzzy_enabled=False)
+    assert search_rules("羽音识别", fuzzy_enabled=False)
+
+
 def test_manual_rule_splits_embedded_line_breaks():
     create_learned_rule(
         preferred_value="使用上下文格式",

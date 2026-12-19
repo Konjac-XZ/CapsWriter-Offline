@@ -435,7 +435,6 @@ public sealed partial class PythonServiceClient
             }
         }
         FailPending(new ObjectDisposedException(nameof(PythonServiceClient)));
-        _writeLock.Dispose();
         _ownerLock.Dispose();
         _shutdown.Dispose();
     }
@@ -456,6 +455,9 @@ public sealed partial class PythonServiceClient
         public Task? OwnerTask { get; set; }
         public TaskCompletionSource Hello { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public BackendStop Stop { get; } = new();
+        // Never share a blocked writer with its replacement. SemaphoreSlim
+        // has no wait handle here and may outlive a cancelled WaitAsync.
+        public SemaphoreSlim WriteLock { get; } = new(1, 1);
         public volatile IReadOnlyList<InputDeviceState>? InputDevices;
         public volatile ServiceSnapshot? Snapshot;
         public string? LastSnapshotError;

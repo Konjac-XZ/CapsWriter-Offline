@@ -228,6 +228,64 @@ def test_failed_signing_never_changes_registration(monkeypatch, tmp_path):
         workflow.install(skip_build=True, dry_run=False)
 
 
+def test_restore_uses_shared_rollback_on_second_arch_failure(monkeypatch, tmp_path):
+    import restore_tsf
+
+    workflow = restore_tsf.registration
+    arches = tuple(
+        replace(a, build_dll=tmp_path / a.name / workflow.DLL_NAME)
+        for a in workflow.architectures()
+    )
+    for arch in arches:
+        arch.build_dll.parent.mkdir()
+        arch.build_dll.write_bytes(arch.name.encode())
+        arch.build_dll.with_name("VerifyTipRegistration.exe").touch()
+    monkeypatch.setattr(workflow, "architectures", lambda: arches)
+    monkeypatch.setattr(workflow, "require_supported_host", lambda: None)
+    monkeypatch.setattr(workflow, "require_elevated", lambda: None)
+    monkeypatch.setattr(workflow, "registration_states", lambda: ())
+    monkeypatch.setattr(workflow, "versions_root", lambda: tmp_path)
+    monkeypatch.setattr(workflow, "prepare_deployment", lambda path: path.mkdir())
+    monkeypatch.setattr(workflow, "check_permissions", lambda path: None)
+    monkeypatch.setattr(workflow, "report_loaded_hosts", lambda: None)
+    monkeypatch.setattr(workflow, "profile_enabled", lambda: False)
+    monkeypatch.setattr(workflow, "backup_registration", lambda _: [])
+    calls = []
+
+    def run(command, **kwargs):
+        if len(command) > 4 and Path(command[3]).name == "sign.cmd":
+            calls.append(("sign", False))
+            return
+        calls.append((command[-1].parent.name, "/u" in command))
+        if calls[-1] == ("x86", False):
+            raise workflow.WorkflowError("x86 failed")
+
+    monkeypatch.setattr(workflow, "run_command", run)
+    with pytest.raises(workflow.WorkflowError, match="x86 failed"):
+        restore_tsf.main()
+    assert calls == [
+        ("sign", False),
+        ("x64", False),
+        ("x86", False),
+        ("x86", True),
+        ("x64", True),
+    ]
+
+
+def test_restore_never_stages_over_existing_registration(monkeypatch, tmp_path):
+    import restore_tsf
+
+    workflow = restore_tsf.registration
+    arch = workflow.architectures()[0]
+    old = workflow.RegistrationState(arch, tmp_path / "already.dll")
+    monkeypatch.setattr(workflow, "require_supported_host", lambda: None)
+    monkeypatch.setattr(workflow, "require_elevated", lambda: None)
+    monkeypatch.setattr(workflow, "registration_states", lambda: (old,))
+    monkeypatch.setattr(workflow, "stage_release", lambda: pytest.fail("staged"))
+    with pytest.raises(workflow.WorkflowError, match="Existing TSF"):
+        restore_tsf.main()
+
+
 def test_missing_dll_allows_repair_but_blocks_uninstall(monkeypatch, tmp_path, capsys):
     workflow = _load_workflow()
     missing = tmp_path / "missing.dll"

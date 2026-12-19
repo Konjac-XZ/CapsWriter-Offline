@@ -437,9 +437,9 @@ class TextboxContextFormattingTest(unittest.TestCase):
             ),
             patch("src.polish.request_context.get_finalized_history", return_value=[]),
             patch(
-                "src.polish.request_context._capture_textbox_context_sync",
+                "src.polish.context_providers.DEFAULT_CONTEXT_PROVIDER_REGISTRY.capture",
                 return_value=captured,
-            ),
+            ) as capture,
             patch("src.infra.user_lexicon.get_lexicon_user_message", return_value=None),
         ):
             get_env.side_effect = lambda name, default=None: {
@@ -449,6 +449,7 @@ class TextboxContextFormattingTest(unittest.TestCase):
 
             result = asyncio.run(polish_text("一开始讨论的那锅稀汤好太多了。"))
 
+        capture.assert_awaited_once()
         self.assertEqual(result, "这比我们一开始讨论的那锅稀汤好太多了。")
 
     def test_polish_stream_callbacks_receive_delta_and_accumulated_text(self) -> None:

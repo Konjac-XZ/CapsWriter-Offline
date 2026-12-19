@@ -13,6 +13,10 @@ from src.infra.config import config as Config
 _LOGGER = logging.getLogger("capswriter.pipeline.type_result")
 
 
+class PartialInputError(RuntimeError):
+    """Some simulated keystrokes were dispatched before losing the target."""
+
+
 def _clipboard_sequence() -> int | None:
     """Detect an intervening Windows copy, including a copy of identical text."""
     if platform.system() != "Windows":
@@ -77,7 +81,14 @@ async def type_result(
 
     # 模拟打印
     else:
-        if allow_input is not None and not allow_input():
-            return False
-        keyboard.write(text)
+        for offset in range(0, len(text), 16):
+            if offset:
+                await asyncio.sleep(0)
+            if allow_input is not None and not allow_input():
+                if offset:
+                    raise PartialInputError(
+                        f"Input interrupted after {offset} characters"
+                    )
+                return False
+            keyboard.write(text[offset : offset + 16])
     return True

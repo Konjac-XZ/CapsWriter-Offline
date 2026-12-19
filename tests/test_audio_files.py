@@ -1,5 +1,7 @@
+import asyncio
 import io
 import subprocess
+import sys
 import wave
 from unittest.mock import Mock
 
@@ -7,6 +9,7 @@ import numpy as np
 import pytest
 
 from src.audio import create_file as creating
+from src.audio import recording_copy
 from src.audio.finish_file import finish_file
 from src.audio.write_file import write_file
 
@@ -39,6 +42,53 @@ def test_wav_writer_clips_instead_of_wrapping():
         np.testing.assert_array_equal(
             np.frombuffer(reader.readframes(3), dtype="<i2"), [32767, -32767, 0]
         )
+
+
+def test_unbuffered_encoder_retries_short_writes():
+    process = Mock(spec=subprocess.Popen)
+    received = bytearray()
+
+    def write_some(chunk):
+        received.extend(chunk[:5])
+        return len(chunk[:5])
+
+    process.stdin = Mock()
+    process.stdin.write.side_effect = write_some
+    audio = np.arange(20, dtype=np.float32)
+    write_file(process, audio)
+    assert received == audio.tobytes()
+
+
+def test_stalled_optional_encoder_is_reaped_and_partial_copy_removed(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "stalled.mp3"
+    path.touch()
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(8)"],
+        stdin=subprocess.PIPE,
+        bufsize=0,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    monkeypatch.setattr(recording_copy.Config, "save_audio", True)
+    monkeypatch.setattr(recording_copy, "_WRITE_TIMEOUT", 0.2)
+    monkeypatch.setattr(recording_copy, "create_file", lambda *_: (path, process))
+
+    async def exercise():
+        copy = recording_copy.RecordingCopy("test", 0)
+        async with asyncio.timeout(4):
+            await copy.write(np.ones((1024 * 1024, 1), dtype=np.float32))
+            assert await copy.close() is None
+            assert process.poll() is not None
+            assert process.stdin is not None and process.stdin.closed
+            assert not path.exists()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2)
 
 
 def test_encoder_creation_failure_removes_its_temporary_file(monkeypatch, tmp_path):

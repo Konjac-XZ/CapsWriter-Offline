@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import time
+from queue import Queue
 from types import SimpleNamespace
 from typing import Any
 
@@ -417,6 +418,124 @@ def test_pcm_is_coalesced_to_100ms_and_tail_is_flushed(channels, monkeypatch):
     assert recognition.stopped is True
     assert result.outcome is TranscriptionOutcome.EMPTY
     assert result.transport["audio_bytes_sent"] == 4000
+
+
+def test_sdk_audio_backlog_triggers_file_fallback(monkeypatch):
+    _configure_streaming(monkeypatch)
+    monkeypatch.setattr(streaming, "should_use_asr_context", lambda: False)
+
+    async def scenario():
+        session = streaming.QwenAudioStreamingSession(
+            "task", 1.0, recognition_factory=FakeRecognition
+        )
+        await session.start()
+        sdk = FakeRecognition.instances[0]
+        sdk._stream_data = Queue()
+        for _ in range(40):
+            sdk._stream_data.put(b"backlogged")
+        with pytest.raises(BufferError, match="audio queue"):
+            await session.send_audio(np.zeros((9600, 1), dtype=np.float32))
+        assert sdk.stopped and not sdk.frames
+        assert session._callback_pump is None
+
+    asyncio.run(scenario())
+
+
+def test_bounded_sdk_queue_cannot_block_sender_when_full():
+    queue = Queue(maxsize=1)
+    sdk = SimpleNamespace(_stream_data=queue)
+    streaming.check_audio_backlog(sdk, 3200, 16000)
+    queue.put_nowait(b"data")
+    with pytest.raises(BufferError, match="full"):
+        streaming.check_audio_backlog(sdk, 3200, 16000)
+
+
+def test_unknown_sdk_queue_is_left_alone():
+    class AlternateQueue:
+        def qsize(self):
+            pytest.fail("must not call unknown SDK internals")
+
+    streaming.check_audio_backlog(SimpleNamespace(_stream_data=AlternateQueue()), 1, 1)
+    streaming.check_audio_backlog(object(), 1, 1)
+
+
+def test_callback_burst_coalesces_partials_but_preserves_final_sentence():
+    async def scenario():
+        inbox = streaming.CallbackInbox()
+        for i in range(1000):
+            inbox.post("sentence", {"sentence_id": 2, "text": str(i)})
+        inbox.post("sentence", {"sentence_id": 2, "text": "final", "end_time": 42})
+        inbox.post("complete", None)
+        inbox.close(discard=False)
+        items = []
+        while (item := await inbox.get()) is not None:
+            items.append(item)
+        assert items == [
+            ("sentence", {"sentence_id": 2, "text": "999"}),
+            ("sentence", {"sentence_id": 2, "text": "final", "end_time": 42}),
+            ("complete", None),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_callback_overflow_cannot_produce_partial_success(monkeypatch):
+    _configure_streaming(monkeypatch)
+    monkeypatch.setattr(streaming, "should_use_asr_context", lambda: False)
+
+    async def scenario():
+        session = streaming.QwenAudioStreamingSession(
+            "task", 1.0, recognition_factory=FakeRecognition
+        )
+        await session.start()
+        callback = FakeRecognition.instances[0].callback
+        for i in range(150):
+            callback.on_event(
+                FakeResult({"sentence_id": i, "text": "final", "end_time": 1})
+            )
+        result = await session.finish()
+        assert result.outcome is TranscriptionOutcome.FAILURE
+        assert not result.text
+        assert session._callback_pump is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_slow_revision_sink_does_not_block_cancel_or_finish(monkeypatch, cancel):
+    _configure_streaming(monkeypatch)
+    monkeypatch.setattr(streaming, "should_use_asr_context", lambda: False)
+    monkeypatch.setattr(streaming, "get_realtime_timeout_seconds", lambda: 0.15)
+
+    async def scenario():
+        entered = asyncio.Event()
+        exited = asyncio.Event()
+
+        async def sink(_revision):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                exited.set()
+
+        session = streaming.QwenAudioStreamingSession(
+            "task", 1.0, recognition_factory=FakeRecognition, revision_sink=sink
+        )
+        await session.start()
+        sdk = FakeRecognition.instances[0]
+        sdk.callback.on_event(FakeResult({"sentence_id": 1, "text": "draft"}))
+        async with asyncio.timeout(2):
+            await entered.wait()
+            if cancel:
+                await session.cancel()
+            else:
+                result = await session.finish()
+                assert result.outcome is TranscriptionOutcome.FAILURE
+            await exited.wait()
+        assert sdk.stopped
+        assert session._callback_pump is None
+
+    asyncio.run(scenario())
 
 
 def test_sdk_callbacks_replace_partial_text_and_accumulate_sentences(monkeypatch):

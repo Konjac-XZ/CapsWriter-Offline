@@ -25,6 +25,8 @@ public sealed partial class SettingsPage : Page
     private bool _trimRequestInFlight;
     private bool _trimLongPauses = true;
     private bool _trimSettingLoaded;
+    private long _trimGeneration;
+    private bool _refreshAfterTrim;
     private ConfigurationState _postprocessing = new();
     private PostprocessingValues? _pendingPostprocessing;
     private sealed record PostprocessingValues(bool Trim, int Pause, int Pad, int Boundary, double Speed);
@@ -303,14 +305,21 @@ public sealed partial class SettingsPage : Page
         AutoSpeedSlider.Value = _postprocessing.AutoSpeed;
         UpdatePostprocessingLabels();
         _synchronizingTrim = false;
-        PostprocessingControls.IsEnabled = _trimSettingLoaded && !_trimRequestInFlight && _client.IsRunning;
+        PostprocessingControls.IsEnabled = _trimSettingLoaded && !_trimRequestInFlight
+            && _trimGeneration == _client.ReadyGenerationId;
     }
 
     private async Task RefreshConfigurationAsync(bool showError)
     {
-        if (_trimRequestInFlight) return;
-        if (!_client.IsRunning || _client.LastSnapshot is null)
+        if (_trimRequestInFlight)
         {
+            _refreshAfterTrim = true;
+            return;
+        }
+        long generation = _client.ReadyGenerationId;
+        if (generation == 0 || _client.LastSnapshot is null)
+        {
+            _trimSettingLoaded = false;
             DisableModelPickers();
             PostprocessingControls.IsEnabled = false;
             return;
@@ -322,6 +331,8 @@ public sealed partial class SettingsPage : Page
         try
         {
             ConfigurationState configuration = await _client.GetConfigurationAsync();
+            if (generation != _client.ReadyGenerationId) return;
+            _trimGeneration = generation;
             if (polishVersion == _polish.Version) _polish.Select(configuration.LlmModel);
             if (translationVersion == _translation.Version) _translation.Select(configuration.TranslationModel);
             _trimLongPauses = configuration.TrimLongPauses;
@@ -338,7 +349,15 @@ public sealed partial class SettingsPage : Page
         {
             _trimRequestInFlight = false;
             SynchronizeTrimLongPauses();
+            RunPendingRefresh();
         }
+    }
+
+    private void RunPendingRefresh()
+    {
+        if (!_refreshAfterTrim) return;
+        _refreshAfterTrim = false;
+        if (IsLoaded) DispatcherQueue.TryEnqueue(async () => await RefreshConfigurationAsync(false));
     }
 
     private async void TrimLongPauses_Toggled(object sender, RoutedEventArgs e)
@@ -376,7 +395,7 @@ public sealed partial class SettingsPage : Page
 
     private async Task PersistPostprocessingAsync()
     {
-        if (!_trimSettingLoaded || !_client.IsRunning) return;
+        if (!_trimSettingLoaded || _trimGeneration != _client.ReadyGenerationId) return;
         _pendingPostprocessing = new(
             TrimLongPausesToggle.IsOn, NumberValueOrConfirmed(LongPauseBox, _postprocessing.LongPauseMs),
             NumberValueOrConfirmed(SpeechPadBox, _postprocessing.SpeechPadMs), NumberValueOrConfirmed(BoundarySilenceBox, _postprocessing.BoundarySilenceMs),
@@ -390,21 +409,50 @@ public sealed partial class SettingsPage : Page
                 _pendingPostprocessing = null;
                 try
                 {
-                    _postprocessing = await _client.SetRecordingPostprocessingAsync(
+                    var confirmed = await _client.SetRecordingPostprocessingAsync(
                         requested.Trim, requested.Pause, requested.Pad, requested.Boundary, requested.Speed);
+                    if (_trimGeneration != _client.ReadyGenerationId) break;
+                    _postprocessing = confirmed;
                     _trimLongPauses = _postprocessing.TrimLongPauses;
+                }
+                catch (TimeoutException exception)
+                {
+                    _client.ReportLocalException("settings.postprocessing_timeout", "录音后处理设置确认超时", exception);
+                    PostprocessingControls.IsEnabled = false;
+                    ShowStatus("设置确认超时，正在重新读取", InfoBarSeverity.Warning);
+                    // Commands execute in order. Read behind the timed-out write
+                    // before considering a newer edit, never replay the timed-out one.
+                    try
+                    {
+                        if (_trimGeneration != _client.ReadyGenerationId) break;
+                        var current = await _client.GetConfigurationAsync();
+                        if (_trimGeneration != _client.ReadyGenerationId) break;
+                        _postprocessing = current;
+                        _trimLongPauses = current.TrimLongPauses;
+                        ShowStatus("已重新读取录音后处理设置", InfoBarSeverity.Informational);
+                    }
+                    catch (Exception readError)
+                    {
+                        _trimSettingLoaded = false;
+                        _client.ReportLocalException("settings.postprocessing_reconcile_failed", "读取录音后处理设置失败", readError);
+                        ShowStatus("未能确认设置，请刷新", InfoBarSeverity.Error);
+                        break;
+                    }
                 }
                 catch (Exception exception)
                 {
                     _client.ReportLocalException("settings.postprocessing_save_failed", "保存录音后处理设置失败", exception);
                     ShowStatus("保存录音后处理设置失败", InfoBarSeverity.Error);
+                    if (_trimGeneration != _client.ReadyGenerationId) break;
                 }
             }
         }
         finally
         {
+            _pendingPostprocessing = null;
             _trimRequestInFlight = false;
-            SynchronizeTrimLongPauses();
+            if (_trimSettingLoaded) SynchronizeTrimLongPauses();
+            RunPendingRefresh();
         }
     }
 

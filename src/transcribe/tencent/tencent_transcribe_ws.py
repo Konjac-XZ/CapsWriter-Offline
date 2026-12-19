@@ -35,7 +35,7 @@ from src.provider.provider_settings import (
     get_str as ps_get_str,
 )
 from src.transcribe.contracts import BackendProjection, PreparedRequestExtensions
-from src.transcribe.streaming import StreamingTranscriptionSession
+from src.transcribe.streaming import StreamingTranscriptionSession, send_frame
 
 if TYPE_CHECKING:
     from src.provider.domain import StreamingTranscriptionRequest
@@ -311,8 +311,8 @@ class TencentStreamingSession(StreamingTranscriptionSession):
             parse_message(handshake)
             context_message = context_message_from_extensions(self._extensions)
             if context_message is not None:
-                await self._websocket.send(
-                    json.dumps(context_message, ensure_ascii=False)
+                await send_frame(
+                    self._websocket, json.dumps(context_message, ensure_ascii=False)
                 )
         except BaseException:
             await self._close()
@@ -353,7 +353,7 @@ class TencentStreamingSession(StreamingTranscriptionSession):
     async def _send_frame(self, frame: bytes) -> None:
         if self._websocket is None or not frame:
             return
-        await self._websocket.send(frame)
+        await send_frame(self._websocket, frame)
         self._audio_bytes_sent += len(frame)
 
     async def _receive_responses(self) -> str:
@@ -406,7 +406,7 @@ class TencentStreamingSession(StreamingTranscriptionSession):
             if self._audio_buffer:
                 await self._send_frame(bytes(self._audio_buffer))
                 self._audio_buffer.clear()
-            await self._websocket.send(json.dumps({"type": "end"}))
+            await send_frame(self._websocket, json.dumps({"type": "end"}))
             text = await asyncio.wait_for(self._receiver, timeout=get_timeout_seconds())
         except asyncio.CancelledError:
             await self._close()

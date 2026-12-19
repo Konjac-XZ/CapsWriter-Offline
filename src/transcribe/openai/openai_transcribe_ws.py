@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -14,6 +15,7 @@ import numpy as np
 from src.audio.pcm import StreamingPCM16, audio_to_pcm16
 import websockets
 
+from src.infra.async_submission import run_to_completion
 from src.infra.runtime_logging import log_exception
 from src.provider.domain import (
     CancellationReason,
@@ -37,7 +39,7 @@ from src.transcribe.openai.outcomes import (
     provider_failure,
     timing,
 )
-from src.transcribe.streaming import StreamingTranscriptionSession
+from src.transcribe.streaming import StreamingTranscriptionSession, send_frame
 
 if TYPE_CHECKING:
     from src.provider.domain import StreamingTranscriptionRequest
@@ -45,6 +47,7 @@ if TYPE_CHECKING:
 
 
 _SAMPLE_RATE = 24_000
+_REPLAY_RAM_BYTES = 8 * 1024 * 1024
 _DELTA_EVENT_TYPES = {
     "conversation.item.input_audio_transcription.delta",
     "transcript.text.delta",
@@ -265,7 +268,8 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         self._receiver: asyncio.Task[str] | None = None
         self._audio_buffer = bytearray()
         self._pcm_converter = StreamingPCM16(_SAMPLE_RATE)
-        self._audio_history = bytearray()
+        self._audio_history = tempfile.SpooledTemporaryFile(max_size=_REPLAY_RAM_BYTES)
+        self._history_bytes = 0
         self._chunk_bytes = _SAMPLE_RATE * 2 * get_chunk_ms() // 1000
         self._audio_bytes_sent = 0
         self._current_text = ""
@@ -302,14 +306,15 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         )
         self._websocket = await self._connection
         self.t_submit = time.time()
-        await self._websocket.send(
+        await send_frame(
+            self._websocket,
             _json_message(
                 build_session_update(
                     get_model(),
                     projection_payload(self._extensions),
                     delay=get_delay(),
                 )
-            )
+            ),
         )
         self._receiver = asyncio.create_task(
             self._receive_events(),
@@ -322,7 +327,24 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
     async def _append_pcm(self, pcm: bytes) -> None:
         if not pcm:
             return
-        self._audio_history.extend(pcm)
+        if not self._audio_history.closed:
+            try:
+                size = self._history_bytes + len(pcm)
+                written = (
+                    self._audio_history.write(pcm)
+                    if size <= _REPLAY_RAM_BYTES
+                    else await run_to_completion(self._audio_history.write, pcm)
+                )
+                if written != len(pcm):
+                    raise OSError("Short replay spool write")
+                self._history_bytes = size
+            except OSError:
+                # A failed optional spool must not stop the working live ASR
+                # or allow a partial transcript to be replayed as complete.
+                self._release_history()
+                logging.getLogger(__name__).warning(
+                    "OpenAI 实时重放缓存不可用，继续当前连接", exc_info=True
+                )
         if self._error:
             if _is_transient_realtime_error(self._error):
                 await self._restart_and_replay()
@@ -339,13 +361,14 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
     async def _send_frame(self, frame: bytes) -> None:
         if self._websocket is None or not frame:
             return
-        await self._websocket.send(
+        await send_frame(
+            self._websocket,
             _json_message(
                 {
                     "type": "input_audio_buffer.append",
                     "audio": base64.b64encode(frame).decode("ascii"),
                 }
-            )
+            ),
         )
         self._audio_bytes_sent += len(frame)
 
@@ -436,8 +459,8 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
             if self._audio_buffer:
                 await self._send_frame(bytes(self._audio_buffer))
                 self._audio_buffer.clear()
-            await self._websocket.send(
-                _json_message({"type": "input_audio_buffer.commit"})
+            await send_frame(
+                self._websocket, _json_message({"type": "input_audio_buffer.commit"})
             )
             try:
                 self._final_text = await asyncio.wait_for(
@@ -524,25 +547,51 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         await self._close()
 
     async def _restart_and_replay(self, *, commit: bool = False) -> None:
-        if self._reconnect_attempted:
+        if self._reconnect_attempted or self._audio_history.closed:
             raise OpenAIRealtimeProtocolError(
                 self._error or "OpenAI Realtime retry already attempted"
             )
         self._reconnect_attempted = True
-        await self._discard_transport()
-        self._error = None
-        self._provider_error_code = None
-        self._received_provider_error = False
-        self._current_text = ""
-        self._final_text = ""
-        self._audio_buffer.clear()
-        await self.start()
-        history = bytes(self._audio_history)
-        for offset in range(0, len(history), self._chunk_bytes):
-            await self._send_frame(history[offset : offset + self._chunk_bytes])
-        if commit and self._websocket is not None:
-            await self._websocket.send(
-                _json_message({"type": "input_audio_buffer.commit"})
+        try:
+            # A per-frame deadline alone permits an arbitrarily slow replay.
+            async with asyncio.timeout(get_timeout_seconds()):
+                await self._discard_transport()
+                self._error = None
+                self._provider_error_code = None
+                self._received_provider_error = False
+                self._current_text = ""
+                self._final_text = ""
+                self._audio_buffer.clear()
+                await self.start()
+                await self._replay()
+                if commit and self._websocket is not None:
+                    await send_frame(
+                        self._websocket,
+                        _json_message({"type": "input_audio_buffer.commit"}),
+                    )
+        finally:
+            self._release_history()
+
+    async def _replay(self) -> None:
+        history = self._audio_history
+        await run_to_completion(history.seek, 0)
+        remaining = self._history_bytes
+        block_size = max(1, 131072 // self._chunk_bytes) * self._chunk_bytes
+        while remaining:
+            count = min(block_size, remaining)
+            block = await run_to_completion(history.read, count)
+            if len(block) != count:
+                raise OSError("Incomplete realtime replay history")
+            for offset in range(0, count, self._chunk_bytes):
+                await self._send_frame(block[offset : offset + self._chunk_bytes])
+            remaining -= count
+
+    def _release_history(self) -> None:
+        try:
+            self._audio_history.close()
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "关闭 OpenAI 实时重放缓存失败", exc_info=True
             )
 
     async def _discard_transport(self) -> None:
@@ -565,6 +614,7 @@ class OpenAIStreamingSession(StreamingTranscriptionSession):
         if self._closed:
             return
         self._closed = True
+        self._release_history()
         await self._discard_transport()
 
     def _metadata(self) -> dict[str, Any]:

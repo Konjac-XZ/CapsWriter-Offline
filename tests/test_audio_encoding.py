@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 
 from src.transcribe.openai import openai_transcribe_audio as encoding
+from src.audio import pcm_store
+from src.audio.pcm import resample_audio
 
 
 def test_encoder_cancellation_kills_and_reaps_process(monkeypatch):
@@ -94,6 +96,29 @@ def test_python_downsample_then_mp3_preserves_duration_and_pitch(
     middle = decoded[target_rate : target_rate * 2]
     peak_hz = np.argmax(np.abs(np.fft.rfft(middle)))
     assert peak_hz == pytest.approx(500, abs=1)
+
+
+@pytest.mark.parametrize("target", [16000, 24000, 44100, 48000])
+@pytest.mark.parametrize("mono", [True, False])
+def test_python_resampling_with_spilled_output_matches_whole_input(
+    monkeypatch, target, mono
+):
+    monkeypatch.setattr(encoding, "_ffmpeg_path", lambda: None)
+    monkeypatch.setattr(encoding, "_force_mono", lambda: mono)
+    monkeypatch.setattr(encoding, "_get_target_sample_rate", lambda: target)
+    monkeypatch.setattr(pcm_store, "_MEMORY_LIMIT", 4096)
+    audio = np.random.default_rng(7).uniform(-1, 1, (131073, 2)).astype(np.float32)
+    audio.flags.writeable = False
+    source = audio.mean(axis=1, keepdims=True) if mono else audio
+    expected = resample_audio(source, 48000, target)
+    output, rate = encoding.preprocess_audio(audio)
+    assert rate == target
+    assert output.shape == expected.shape
+    np.testing.assert_array_equal(output, expected)
+    if target == 48000 and not mono:
+        assert output is audio
+    else:
+        assert not output.flags.writeable
 
 
 def test_python_wav_fallback_reports_actual_sample_rate(monkeypatch):

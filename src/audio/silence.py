@@ -5,18 +5,20 @@ See docs/licenses/silero-vad.txt for the upstream MIT license.
 """
 
 import math
+import mmap
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 import numpy as np
 
-from src.audio.pcm import mono_float32, resample_audio
+from src.audio.pcm import mono_chunks
 from src.audio.silence_model import model_path, verify_model
 
 
@@ -27,6 +29,7 @@ EXIT_THRESHOLD = 0.35
 BOUNDARY_SILENCE_MS = 100
 LONG_PAUSE_MS = 1000
 SPEECH_PAD_MS = 150
+_PCM_RAM_LIMIT = 32 * 1024 * 1024
 
 
 class DetectionStatus(StrEnum):
@@ -100,16 +103,27 @@ def _get_session() -> Any:
         return _session
 
 
-def speech_probabilities(audio_16k: np.ndarray) -> list[float]:
+def _vad_frames(chunks: Iterable[np.ndarray]) -> Iterator[np.ndarray]:
+    tail = np.empty(0, dtype=np.float32)
+    for chunk in chunks:
+        if len(tail):
+            chunk = np.concatenate((tail, chunk))
+        end = len(chunk) // FRAME_SAMPLES * FRAME_SAMPLES
+        for offset in range(0, end, FRAME_SAMPLES):
+            yield chunk[offset : offset + FRAME_SAMPLES]
+        tail = chunk[end:].copy()
+    if len(tail):
+        yield np.pad(tail, (0, FRAME_SAMPLES - len(tail)))
+
+
+def speech_probabilities(audio_16k: np.ndarray | Iterable[np.ndarray]) -> list[float]:
     """Share the immutable session; keep context and recurrent state per recording."""
     session = _get_session()
     state = np.zeros((2, 1, 128), dtype=np.float32)
     context = np.zeros((1, 64), dtype=np.float32)
     probabilities: list[float] = []
-    for offset in range(0, len(audio_16k), FRAME_SAMPLES):
-        frame = audio_16k[offset : offset + FRAME_SAMPLES]
-        if len(frame) < FRAME_SAMPLES:
-            frame = np.pad(frame, (0, FRAME_SAMPLES - len(frame)))
+    chunks = (audio_16k,) if isinstance(audio_16k, np.ndarray) else audio_16k
+    for frame in _vad_frames(chunks):
         inputs = np.concatenate((context, frame.reshape(1, -1)), axis=1)
         probability, state = session.run(
             None,
@@ -193,6 +207,24 @@ def retained_ranges(
     return tuple(kept)
 
 
+def _compact(audio: np.ndarray, kept: tuple[tuple[int, int], ...]) -> np.ndarray:
+    frames = sum(end - start for start, end in kept)
+    if len(kept) == 1:
+        start, end = kept[0]
+        return audio[start:end]
+    if frames * audio[0].nbytes <= _PCM_RAM_LIMIT:
+        return np.concatenate([audio[start:end] for start, end in kept])
+    with tempfile.TemporaryFile() as spool:
+        for start, end in kept:
+            for offset in range(start, end, 65536):
+                data = np.ascontiguousarray(audio[offset : min(end, offset + 65536)])
+                if spool.write(data.data.cast("B")) != data.nbytes:
+                    raise OSError("Incomplete compacted PCM")
+        spool.flush()
+        view = mmap.mmap(spool.fileno(), 0, access=mmap.ACCESS_READ)
+    return np.frombuffer(view, dtype=audio.dtype).reshape((frames, *audio.shape[1:]))
+
+
 def prepare_audio(
     audio: np.ndarray,
     sample_rate: int,
@@ -214,9 +246,13 @@ def prepare_audio(
     error = None
     output = audio
     try:
-        analysis = resample_audio(mono_float32(audio), sample_rate, VAD_SAMPLE_RATE)
-        probabilities = speech_probabilities(analysis) if len(analysis) else []
-        detected = speech_ranges(probabilities, len(analysis), boundary_silence_ms)
+        # Trimming off still needs the no-speech gate. Do not materialize a
+        # full mono copy or the complete 16 kHz recording just for detection.
+        chunks = mono_chunks(audio, sample_rate, VAD_SAMPLE_RATE)
+        analysis = next(chunks) if 0 < count <= 65536 else chunks
+        probabilities = speech_probabilities(analysis) if count else []
+        samples = (count * VAD_SAMPLE_RATE + sample_rate // 2) // sample_rate
+        detected = speech_ranges(probabilities, samples, boundary_silence_ms)
         status = DetectionStatus.SPEECH if detected else DetectionStatus.NO_SPEECH
         if detected and trim_enabled:
             mapped = [
@@ -230,10 +266,11 @@ def prepare_audio(
                 mapped, count, sample_rate, long_pause_ms, speech_pad_ms
             )
             if kept != ((0, count),):
-                output = np.concatenate([audio[start:end] for start, end in kept])
+                output = _compact(audio, kept)
     except Exception as exc:
         status = DetectionStatus.UNAVAILABLE
         error = f"{type(exc).__name__}: {exc}"
+        kept = ((0, count),) if count else ()
     trimmed_duration = len(output) / sample_rate
     if auto_speed > 1.0 and len(output):
         try:
@@ -263,35 +300,53 @@ def accelerate_audio(audio: np.ndarray, sample_rate: int, speed: float) -> np.nd
     if executable is None:
         raise RuntimeError("FFmpeg is required for automatic acceleration")
     channels = audio.shape[1] if audio.ndim == 2 else 1
-    result = subprocess.run(
-        [
-            executable,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "f32le",
-            "-ar",
-            str(sample_rate),
-            "-ac",
-            str(channels),
-            "-i",
-            "pipe:0",
-            "-af",
-            f"atempo={speed:.2f}",
-            "-f",
-            "f32le",
-            "pipe:1",
-        ],
-        input=np.asarray(audio, dtype="<f4").tobytes(),
-        capture_output=True,
-        timeout=120,
-        check=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    output = np.frombuffer(result.stdout, dtype="<f4").copy()
+    command = [
+        executable,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(channels),
+        "-i",
+        "pipe:0",
+        "-af",
+        f"atempo={speed:.2f}",
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]
+    # Windows communicate(input=...) may block on a synchronous stdin write
+    # before its timeout can take effect. Let FFmpeg read a seekable handle.
+    with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as target:
+        for offset in range(0, len(audio), 65536):
+            block = np.ascontiguousarray(audio[offset : offset + 65536], dtype="<f4")
+            if source.write(block.data.cast("B")) != block.nbytes:
+                raise OSError("Incomplete acceleration input")
+        source.seek(0)
+        subprocess.run(
+            command,
+            stdin=source,
+            stdout=target,
+            stderr=subprocess.PIPE,
+            timeout=120,
+            check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        view = mmap.mmap(target.fileno(), 0, access=mmap.ACCESS_READ)
+    output = np.frombuffer(view, dtype="<f4")
     if channels > 1:
         output = output.reshape(-1, channels)
-    if not len(output) or len(output) >= len(audio) or not np.isfinite(output).all():
+    if (
+        not len(output)
+        or len(output) >= len(audio)
+        or any(
+            not np.isfinite(output[i : i + 65536]).all()
+            for i in range(0, len(output), 65536)
+        )
+    ):
         raise ValueError("Invalid accelerated audio output")
     return output

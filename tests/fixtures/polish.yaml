@@ -1,0 +1,6 @@
+context_rules:
+  - match:
+      - {process_name: notepad++.exe, window_title: Rename Draft, automation_id: '1001'}
+      - {process_name: notepad++.exe, window_title: 重命名 Draft, automation_id: '1001'}
+    instruction: 只返回草稿标题，句末不得带有标点符号
+    strip_trailing_sentence_punctuation: true

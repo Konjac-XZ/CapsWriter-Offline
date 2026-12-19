@@ -1,0 +1,8 @@
+name: OAIPro
+type: oaipro
+models:
+  gpt-live-transcribe:
+    default_mode: live_audio
+    modes: [live_audio]
+  gpt-transcribe:
+    modes: [file_upload]

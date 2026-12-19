@@ -25,6 +25,7 @@ from .host_processor import (
 )
 from .context_snapshot import TsfContextSnapshot, decode_context_snapshot
 from .protocol import (
+    MAX_TEXT_BYTES,
     SAFE_CONTEXT_REJECTIONS,
     CompositionStyle,
     Frame,
@@ -111,6 +112,7 @@ class _CompositionState:
     text: str
     client_handle: int = 0
     defer_final: bool = False
+    task_finished: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +169,9 @@ class TsfSpeechTipBridge:
         # An applied BEGIN binds its task even after a successful CANCEL.
         # A missing entry is unbound; None is bound but unverifiable.
         self._input_targets: dict[str, _InputTarget | None] = {}
+        # A client may still be sending HELLO when the first preview arrives.
+        # Permit a later query, but only against the original foreground.
+        self._pending_targets: dict[str, _InputTarget | None] = {}
         self._lifecycle_epoch = 0
         self._acquisition_uncertain = False
         self._lock = asyncio.Lock()
@@ -246,7 +251,9 @@ class TsfSpeechTipBridge:
                 frame.session_id.hex[:8],
                 frame.revision,
                 len(frame.text),
-                hashlib.sha256(frame.text.encode("utf-8")).hexdigest()[:8],
+                hashlib.sha256(frame.text.encode("utf-8", "surrogatepass")).hexdigest()[
+                    :8
+                ],
                 self._tracking is not None and session_id == self._tracking.session_id,
                 frame.text,
             )
@@ -257,6 +264,9 @@ class TsfSpeechTipBridge:
         if state is None or state.session_id != frame.session_id:
             return
         state.captured = False
+        if state.task_finished:
+            self._state = None
+            return
         rollback_trusted = (
             frame.status == int(Status.APPLIED)
             and state.processor.trust_external_termination_rollback
@@ -767,7 +777,8 @@ class TsfSpeechTipBridge:
         if state.captured:
             self._acquisition_uncertain = True
             self._rollback_confirmed_tasks.discard(state.task_id)
-            self._rollback_failed_tasks.add(state.task_id)
+            if not state.task_finished:
+                self._rollback_failed_tasks.add(state.task_id)
         self._state = None
         log_event(
             _LOGGER,
@@ -1162,13 +1173,27 @@ class TsfSpeechTipBridge:
             )
 
     def can_fallback_to_foreground(self, task_id: str) -> bool:
-        if task_id not in self._input_targets:
+        if task_id in self._input_targets:
+            target = self._input_targets[task_id]
+        elif task_id in self._pending_targets:
+            target = self._pending_targets[task_id]
+        else:
             return True
-        target = self._input_targets[task_id]
         return target is not None and target == _foreground_target()
 
     def release_input_target(self, task_id: str) -> None:
         self._input_targets.pop(task_id, None)
+        self._pending_targets.pop(task_id, None)
+        self._rollback_confirmed_tasks.discard(task_id)
+        self._rollback_failed_tasks.discard(task_id)
+        self._committed_sessions.pop(task_id, None)
+        if self._state is not None and self._state.task_id == task_id:
+            # Keep an unresolved composition available for cancellation by
+            # the next task. Late disconnects must not recreate task records.
+            if self._state.captured:
+                self._state.task_finished = True
+            else:
+                self._state = None
 
     async def _prepare_prediction_preview(
         self,
@@ -1291,12 +1316,36 @@ class TsfSpeechTipBridge:
 
             self._rollback_confirmed_tasks.discard(task_id)
             self._rollback_failed_tasks.discard(task_id)
+            # A locally rejected BEGIN cannot have opened a composition. Do
+            # not enter uncertain ownership or CANCEL a nonexistent session.
+            try:
+                fits = (
+                    len(text) <= MAX_TEXT_BYTES // 2
+                    and len(text.encode("utf-16-le")) <= MAX_TEXT_BYTES
+                )
+            except UnicodeEncodeError:
+                fits = False
+            if not fits:
+                self._input_targets[task_id] = None
+                _LOGGER.warning(
+                    "TSF BEGIN 文本无法编码或超出帧上限 task=%s chars=%d",
+                    task_id,
+                    len(text),
+                )
+                return False
             target = _foreground_target()
             session_id = uuid.uuid4()
             acquire = getattr(self._broker, "acquire", None)
+            if acquire is not None:
+                first_target = self._pending_targets.setdefault(task_id, target)
+                if first_target != target:
+                    self._input_targets[task_id] = None
+                    return False
             selected = (
                 await self._acquire_applied(
-                    Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1),
+                    # A v1 reservation binds this QUERY to exactly one BEGIN.
+                    # Ordinary context reads remain independent (status=0).
+                    Frame(Operation.QUERY_CONTEXT, session_id, 1, status=1),
                     timeout=self._context_timeout(),
                     accept_rejection=True,
                 )
@@ -1307,6 +1356,9 @@ class TsfSpeechTipBridge:
                 self._rollback_failed_tasks.add(task_id)
                 return False
             if acquire is not None:
+                if target is not None and target != _foreground_target():
+                    self._input_targets[task_id] = None
+                    return False
                 if selected is None:
                     # No response while a native client exists can mean that
                     # its old composition is still behind the recovery barrier.
@@ -1316,13 +1368,23 @@ class TsfSpeechTipBridge:
                         self._acquisition_uncertain
                         or getattr(self._broker, "client_count", None) != 0
                     ):
+                        self._input_targets[task_id] = None
                         self._rollback_failed_tasks.add(task_id)
                     return False
                 if selected.frame.status != int(Status.APPLIED):
                     if selected.frame.status not in SAFE_CONTEXT_REJECTIONS:
+                        self._input_targets[task_id] = None
                         self._rollback_failed_tasks.add(task_id)
                     else:
                         self._acquisition_uncertain = False
+                    return False
+                # The VS Code extension runs in a separate process. Its PID
+                # does not identify the foreground editor's native window.
+                if target is None or (
+                    selected.client_kind == "tsf"
+                    and selected.process_id != target.process_id
+                ):
+                    self._input_targets[task_id] = None
                     return False
             if (
                 selected is not None
@@ -1379,6 +1441,13 @@ class TsfSpeechTipBridge:
                     and target == _foreground_target()
                     else None
                 )
+            elif acquire is not None and (
+                target != _foreground_target()
+                or (reply is not None and reply.frame.status in SAFE_CONTEXT_REJECTIONS)
+            ):
+                # A reserved BEGIN can be rejected after an editor change
+                # inside the same HWND. A paste would bypass that decision.
+                self._input_targets[task_id] = None
             if not self._composition_is_current(state):
                 return False
             state.defer_final = not begin_applied
@@ -1401,6 +1470,14 @@ class TsfSpeechTipBridge:
                 ):
                     return await self._defer_to_final(state)
             if not begin_applied:
+                safe_rejection = (
+                    reply is not None and reply.frame.status in SAFE_CONTEXT_REJECTIONS
+                )
+                if acquire is not None and safe_rejection:
+                    # Only the reserved client could have received BEGIN. It
+                    # declined before writing, so there is nothing to cancel.
+                    self._state = None
+                    return False
                 # A foreground edit session can finish just after our timeout.
                 # Queue a higher revision cancel so a late BEGIN cannot coexist
                 # with the legacy keyboard/paste fallback.
@@ -1411,9 +1488,6 @@ class TsfSpeechTipBridge:
                 )
                 if cancelled:
                     self._rollback_failed_tasks.discard(task_id)
-                safe_rejection = (
-                    reply is not None and reply.frame.status in SAFE_CONTEXT_REJECTIONS
-                )
                 state.captured = not cancelled and not safe_rejection
                 if not cancelled and not safe_rejection:
                     # An unacknowledged BEGIN may already have changed text.

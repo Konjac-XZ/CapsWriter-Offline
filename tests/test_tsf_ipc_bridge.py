@@ -600,6 +600,9 @@ def test_failed_previous_cancel_also_suppresses_new_task_final(
 
 @pytest.fixture
 def enable_bridge(monkeypatch):
+    monkeypatch.setattr(
+        "src.tsf_ipc.bridge._foreground_target", lambda: _InputTarget(222, 10, 11)
+    )
     monkeypatch.setattr("src.tsf_ipc.bridge.platform.system", lambda: "Windows")
     monkeypatch.setattr(
         "src.tsf_ipc.bridge.Config.tsf_speech_tip_enabled", True, raising=False
@@ -806,6 +809,148 @@ def test_bridge_keeps_the_acquired_companion_handle_for_the_session(enable_bridg
         Operation.COMMIT,
     ]
     assert broker.client_handles == [77, 77, 77, 77]
+    assert broker.frames[0].session_id == broker.frames[1].session_id
+    assert broker.frames[0].status == 1
+
+
+@pytest.mark.parametrize("change", ["window", "focus", "pid", "missing"])
+def test_native_query_reserves_the_original_target(enable_bridge, monkeypatch, change):
+    target = _InputTarget(222, 10, 11)
+
+    class SwitchingBroker(ReconnectingBroker):
+        async def acquire(self, frame, timeout):
+            reply = await super().acquire(frame, timeout)
+            current = {
+                "window": _InputTarget(222, 12, 11),
+                "focus": _InputTarget(222, 10, 12),
+                "pid": target,
+                "missing": None,
+            }[change]
+            monkeypatch.setattr(
+                "src.tsf_ipc.bridge._foreground_target", lambda: current
+            )
+            return replace(
+                reply, client_kind="tsf", process_id=333 if change == "pid" else 222
+            )
+
+    broker = SwitchingBroker()
+    bridge = TsfSpeechTipBridge(broker)
+    assert not asyncio.run(bridge.begin_or_revise("task", "draft"))
+    assert not bridge.can_fallback_to_foreground("task")
+    assert [frame.operation for frame in broker.frames] == [Operation.QUERY_CONTEXT]
+
+
+@pytest.mark.parametrize("bad_text", ["a" * 17, "🎙" * 9, "\ud800"])
+def test_local_begin_encoding_rejection_never_claims_session(
+    enable_bridge, monkeypatch, bad_text
+):
+    monkeypatch.setattr("src.tsf_ipc.bridge.MAX_TEXT_BYTES", 32)
+    broker = ReconnectingBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        assert not await bridge.begin_or_revise("too-large", bad_text)
+        assert not bridge.owns_task("too-large")
+        assert not bridge.can_fallback_to_foreground("too-large")
+        bridge.release_input_target("too-large")
+        assert not broker.frames
+        assert await bridge.begin_or_revise("next", "🎙" * 8)
+        assert [f.operation for f in broker.frames] == [
+            Operation.QUERY_CONTEXT,
+            Operation.BEGIN,
+        ]
+
+    asyncio.run(exercise())
+
+
+def test_lost_reservation_cannot_fall_back_inside_same_hwnd(enable_bridge):
+    class ChangedContext(ReconnectingBroker):
+        async def acquire(self, frame, timeout):
+            reply = await super().acquire(frame, timeout)
+            return replace(
+                reply,
+                client_kind="tsf",
+                frame=replace(reply.frame, status=Status.EDIT_SESSION_FAILED),
+            )
+
+    broker = ChangedContext()
+    bridge = TsfSpeechTipBridge(broker)
+    assert not asyncio.run(bridge.begin_or_revise("job", "draft"))
+    assert not bridge.can_fallback_to_foreground("job")
+    assert bridge.take_failed_termination_rollback("job")
+    assert [f.operation for f in broker.frames] == [Operation.QUERY_CONTEXT]
+
+
+def test_query_accepted_but_editor_changed_before_begin(enable_bridge):
+    broker = ReconnectingBroker()
+    broker.responses[int(Operation.BEGIN)] = [Status.NO_CONTEXT]
+    bridge = TsfSpeechTipBridge(broker)
+    assert not asyncio.run(bridge.begin_or_revise("task", "draft"))
+    assert not bridge.can_fallback_to_foreground("task")
+    assert not bridge.owns_task("task")
+    assert [f.operation for f in broker.frames] == [
+        Operation.QUERY_CONTEXT,
+        Operation.BEGIN,
+    ]
+
+
+@pytest.mark.parametrize("switch", [True, False])
+def test_pending_hello_only_reacquires_original_target(
+    enable_bridge, monkeypatch, switch
+):
+    class StartingBroker(ReconnectingBroker):
+        client_count = 0
+
+        async def acquire(self, frame, timeout):
+            if not self.client_count:
+                return None
+            return await super().acquire(frame, timeout)
+
+    broker = StartingBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        assert not await bridge.begin_or_revise("task", "early")
+        assert bridge.can_fallback_to_foreground("task")
+        broker.client_count = 1
+        if switch:
+            monkeypatch.setattr(
+                "src.tsf_ipc.bridge._foreground_target",
+                lambda: _InputTarget(222, 10, 14),
+            )
+        assert bridge.can_fallback_to_foreground("task") is not switch
+        assert await bridge.begin_or_revise("task", "late") is not switch
+        assert bool(broker.frames) is not switch
+        bridge.release_input_target("task")
+        assert not bridge._pending_targets
+
+    asyncio.run(exercise())
+
+
+def test_terminal_cleanup_does_not_recreate_task_records(enable_bridge):
+    broker = ReconnectingBroker()
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        for index in range(100):
+            task = str(index)
+            assert await bridge.begin_or_revise(task, "draft")
+            termination = Frame(
+                Operation.COMPOSITION_TERMINATED,
+                broker.frames[-1].session_id,
+                revision=2,
+                status=Status.APPLIED if index % 2 else Status.EDIT_SESSION_FAILED,
+            )
+            if index % 3:
+                broker.emit_event(termination)
+            bridge.release_input_target(task)
+            broker.emit_event(termination)
+            assert bridge._state is None
+        assert not bridge._rollback_confirmed_tasks
+        assert not bridge._rollback_failed_tasks
+        assert not bridge._input_targets
+
+    asyncio.run(exercise())
 
 
 def test_bridge_exposes_broker_lifecycle(enable_bridge):

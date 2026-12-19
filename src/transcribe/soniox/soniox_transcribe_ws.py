@@ -6,6 +6,8 @@ import os
 import random
 import time
 
+from src.transcribe.streaming import send_frame
+
 from src.provider.domain import (
     CancellationReason,
     FailureCategory,
@@ -149,24 +151,24 @@ async def _ws_transcribe(
 
     try:
         async with websockets.connect(url, max_size=None, ping_interval=20) as ws:
-            await ws.send(json.dumps(cfg))
+            await send_frame(ws, json.dumps(cfg))
 
             # Send the full audio buffer as a binary frame
-            await ws.send(audio_bytes)
+            await send_frame(ws, audio_bytes, timeout=30.0)
 
             # End the stream: empty frame. Some servers accept empty binary or text.
             try:
-                await ws.send(b"")
+                await send_frame(ws, b"")
             except Exception:
                 try:
-                    await ws.send("")
+                    await send_frame(ws, "")
                 except Exception:
                     pass
 
             # Receive responses until finished or close
             while True:
                 try:
-                    msg = await ws.recv()
+                    msg = await asyncio.wait_for(ws.recv(), timeout=30.0)
                 except websockets.exceptions.ConnectionClosedOK:
                     break
                 except websockets.exceptions.ConnectionClosedError as exc:

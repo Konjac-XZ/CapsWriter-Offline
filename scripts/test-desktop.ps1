@@ -26,6 +26,9 @@ try {
         'tests/test_wire_fixtures.py', 'tests/test_gui_output.py', 'tests/test_gui_api_service.py',
         'tests/test_tsf_ipc_protocol.py', 'tests/test_tsf_ipc_bridge.py',
         'tests/test_tsf_registration_workflow.py', 'tests/test_tsf_windows_pipe.py')
+    $extensionTests = Get-ChildItem 'integrations/vscode/test' -Filter '*.test.js' -File
+    if (!$extensionTests) { throw 'VS Code companion tests are missing.' }
+    Invoke-DesktopCheck node (@('--test') + $extensionTests.FullName)
     foreach ($project in 'winui/CapsWriter.Diagnostics.Tests', 'tests/CapsWriter.WinUI.Tests') {
         Invoke-DesktopCheck dotnet @('test', $project, '-c', $Configuration)
     }

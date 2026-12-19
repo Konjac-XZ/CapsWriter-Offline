@@ -10,7 +10,14 @@ import pytest
 
 from src.audio import collection, recording_archive, send_audio
 from src.audio import upload as audio_upload
-from src.audio.events import RecordingOptions
+from src.audio.events import (
+    AudioChunk,
+    RecordingCancelled,
+    RecordingFinished,
+    RecordingOptions,
+    RecordingStarted,
+)
+from src.infra.config import config as Config
 from src.pipeline.dictation import DictationTask
 from src.pipeline.transcription_state import TranscriptionTaskMachine
 from src.provider.domain import InputMode, ModelRef, ResolvedModel
@@ -188,6 +195,108 @@ def test_streaming_start_failure_keeps_file_fallback_even_if_cleanup_fails(
                     if task is not None
                 ]
             )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "outcome", ["finish", "cancel", "overflow", "ready", "late", "reader_cancel"]
+)
+def test_capture_continues_during_live_handshake(monkeypatch, outcome):
+    from src.provider.provider_config import provider_manager
+
+    bound = replace(
+        recording_model(),
+        input_mode=InputMode.LIVE_AUDIO,
+        input_modes=frozenset({InputMode.FILE_UPLOAD, InputMode.LIVE_AUDIO}),
+    )
+    resolve = Mock(return_value=bound)
+    monkeypatch.setattr(provider_manager, "resolve_model", resolve)
+    monkeypatch.setattr(live, "prefetch_request_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(Config, "threshold", 0.1)
+    monkeypatch.setattr(collection, "_MAX_PREVIEW_FRAMES", 16)
+    provider = Mock()
+    provider.context_capture_policy.return_value = None
+    monkeypatch.setattr(live, "prepare_provider_runtime", lambda _: provider)
+    session = AsyncMock()
+    provider.create_bound_streaming_session.return_value = session
+    copy = AsyncMock()
+    copy.close.return_value = None
+    monkeypatch.setattr(collection, "RecordingCopy", Mock(return_value=copy))
+
+    async def scenario():
+        entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        written, forwarded, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def start():
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                if outcome != "late":
+                    raise
+                await release.wait()
+
+        session.start.side_effect = start
+        session.cancel.side_effect = closed.set
+        session.send_audio.side_effect = lambda _: forwarded.set()
+        copy.write.side_effect = lambda _: written.set()
+        job = DictationTask("held", RecordingMode.POLISH)
+        machine = TranscriptionTaskMachine(job, asyncio.Queue())
+        queue = job.audio_events
+        queue.put_nowait(RecordingStarted("held", 0.0, RecordingOptions(False)))
+        reader = asyncio.create_task(collection.gather_audio_once(machine))
+        frames = np.arange(32, dtype=np.float32).reshape(-1, 1)
+        count = 4 if outcome == "overflow" else 2
+        try:
+            async with asyncio.timeout(2):
+                await entered.wait()
+                resolve.return_value = recording_model()
+                for index in range(count):
+                    written.clear()
+                    block = frames[index * 8 : index * 8 + 8]
+                    queue.put_nowait(AudioChunk("held", 1 + index, block))
+                    await written.wait()
+                session.send_audio.assert_not_awaited()
+                if outcome == "overflow":
+                    await cancelled.wait()
+                elif outcome == "ready":
+                    release.set()
+                    await forwarded.wait()
+                elif outcome == "reader_cancel":
+                    reader.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await reader
+                    await closed.wait()
+                    session.cancel.assert_awaited_once()
+                    copy.discard.assert_awaited_once()
+                    return
+                end = RecordingCancelled if outcome == "cancel" else RecordingFinished
+                queue.put_nowait(end("held", 5.0))
+                result = await reader
+                assert result.model is bound
+                resolve.assert_called_once_with()
+                assert result.cancelled == (outcome == "cancel")
+                if not result.cancelled:
+                    np.testing.assert_array_equal(result.audio, frames[: count * 8])
+                if outcome == "ready":
+                    assert result.streaming_session is session
+                    sent = [call.args[0] for call in session.send_audio.await_args_list]
+                    np.testing.assert_array_equal(np.concatenate(sent), result.audio)
+                    session.cancel.assert_not_awaited()
+                else:
+                    assert result.streaming_session is None
+                    assert cancelled.is_set()
+                    release.set()
+                    await closed.wait()
+                    session.cancel.assert_awaited_once()
+                    session.send_audio.assert_not_awaited()
+        finally:
+            release.set()
+            if not reader.done():
+                reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
 
     asyncio.run(scenario())
 

@@ -94,6 +94,10 @@ async def run_gui_command_loop(
                     f"unsupported GUI protocol version: {payload.get('protocol_version')}"
                 )
             command = str(payload.get("command", ""))
+            if command == "toggle_recording":
+                # Older GUI versions do not timestamp the hotkey. At least
+                # include their wait behind earlier commands in the deadline.
+                payload.setdefault("observed_monotonic_ms", received_at * 1000)
             command_started = time.perf_counter()
             log_event(
                 _LOGGER,

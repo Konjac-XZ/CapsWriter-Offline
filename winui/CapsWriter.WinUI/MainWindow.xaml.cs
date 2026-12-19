@@ -35,9 +35,7 @@ public sealed partial class MainWindow : Window
     private IntPtr _originalWindowProcedure;
     private WindowProcedure? _windowProcedure;
     private DispatcherQueueTimer? _functionKeyPoller;
-    private bool _f14WasDown;
-    private bool _f15WasDown;
-    private bool _f16WasDown;
+    private FunctionKeyFallback? _f14Fallback, _f15Fallback, _f16Fallback;
     private readonly Dictionary<int, long> _lastToggleByKey = [];
 
     public MainWindow()
@@ -242,14 +240,18 @@ public sealed partial class MainWindow : Window
         {
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         }
-        RegisterGlobalHotkey(F14HotkeyId, VkF14, "F14");
-        RegisterGlobalHotkey(F15HotkeyId, VkF15, "F15");
-        RegisterGlobalHotkey(F16HotkeyId, VkF16, "F16");
+        _f14Fallback = RegisterFunctionKey(F14HotkeyId, VkF14, "F14");
+        _f15Fallback = RegisterFunctionKey(F15HotkeyId, VkF15, "F15");
+        _f16Fallback = RegisterFunctionKey(F16HotkeyId, VkF16, "F16");
         RegisterGlobalHotkey(DiscardReflectionHotkeyId, VkF16, "Ctrl+F16", ModControl);
     }
 
+    private FunctionKeyFallback? RegisterFunctionKey(int id, uint key, string name) =>
+        FunctionKeyFallback.Create(RegisterGlobalHotkey(id, key, name), Environment.TickCount64, IsKeyDown(key));
+
     private void StartFunctionKeyPoller()
     {
+        if (_f14Fallback is null && _f15Fallback is null && _f16Fallback is null) return;
         _functionKeyPoller = DispatcherQueue.CreateTimer();
         _functionKeyPoller.Interval = TimeSpan.FromMilliseconds(20);
         _functionKeyPoller.IsRepeating = true;
@@ -259,30 +261,29 @@ public sealed partial class MainWindow : Window
 
     private void FunctionKeyPoller_Tick(DispatcherQueueTimer sender, object args)
     {
-        bool f14Down = IsKeyDown(VkF14);
-        bool f15Down = IsKeyDown(VkF15);
-        bool f16Down = IsKeyDown(VkF16);
-        if (f14Down && !_f14WasDown)
+        long now = Environment.TickCount64;
+        if (_f14Fallback?.Observe(now, IsKeyDown(VkF14)) == true)
         {
             ToggleFunctionKey(F14HotkeyId, "F14", fromPoll: true);
         }
-        if (f15Down && !_f15WasDown)
+        if (_f15Fallback?.Observe(now, IsKeyDown(VkF15)) == true)
         {
             ToggleFunctionKey(F15HotkeyId, "F15", fromPoll: true);
         }
-        if (f16Down && !_f16WasDown && !IsKeyDown(VkControl))
+        if (_f16Fallback?.Observe(now, IsKeyDown(VkF16), IsKeyDown(VkControl)) == true)
         {
             ToggleFunctionKey(F16HotkeyId, "F16", fromPoll: true);
         }
-        _f14WasDown = f14Down;
-        _f15WasDown = f15Down;
-        _f16WasDown = f16Down;
     }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetMessageTime();
 
     private async void ToggleFunctionKey(int id, string name, bool fromPoll)
     {
         long now = Environment.TickCount64;
-        // The polling fallback and WM_HOTKEY can report the same keypress.
+        uint ageMs = fromPoll ? 0 : FunctionKeyFallback.MessageAge(now, GetMessageTime());
+        if (ageMs >= BackendDeadlines.HotkeyMilliseconds) return;
         // Switching keep-alive must not suppress a different recording key.
         if (_lastToggleByKey.TryGetValue(id, out long previous) && now - previous < 200)
         {
@@ -324,14 +325,14 @@ public sealed partial class MainWindow : Window
         }
         else if (id == F15HotkeyId)
         {
-            _ = ToggleRecordingAsync("f15", feedbackId);
+            _ = ToggleRecordingAsync("f15", feedbackId, observedMonotonicMs - ageMs);
         }
         else if (id == F16HotkeyId)
         {
             PythonServiceClient client = ((App)Application.Current).ServiceClient;
             if (client.TranslationShortcutEnabled)
             {
-                _ = ToggleRecordingAsync("f16", feedbackId);
+                _ = ToggleRecordingAsync("f16", feedbackId, observedMonotonicMs - ageMs);
             }
             else
             {
@@ -340,12 +341,12 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static async Task ToggleRecordingAsync(string shortcut, string? feedbackId)
+    private static async Task ToggleRecordingAsync(string shortcut, string? feedbackId, double observedMs)
     {
         PythonServiceClient client = ((App)Application.Current).ServiceClient;
         try
         {
-            await client.ToggleRecordingAsync(shortcut, feedbackId);
+            await client.ToggleRecordingAsync(shortcut, feedbackId, observedMs);
         }
         catch (Exception exception)
         {
@@ -375,7 +376,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void RegisterGlobalHotkey(int id, uint virtualKey, string name, uint modifiers = 0)
+    private bool RegisterGlobalHotkey(int id, uint virtualKey, string name, uint modifiers = 0)
     {
         bool registered = RegisterHotKey(_windowHandle, id, modifiers | ModNoRepeat, virtualKey);
         WinUiDiagnostics.Log(
@@ -391,6 +392,7 @@ public sealed partial class MainWindow : Window
                 ["key"] = name,
                 ["error_code"] = registered ? 0 : Marshal.GetLastWin32Error(),
             });
+        return registered;
     }
 
     private IntPtr MainWindowProcedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam)
@@ -415,7 +417,10 @@ public sealed partial class MainWindow : Window
             if (wParam == (IntPtr)DiscardReflectionHotkeyId)
             {
                 // Releasing Ctrl first must not turn the held F16 into a plain press.
-                _f16WasDown = IsKeyDown(VkF16);
+                long now = Environment.TickCount64;
+                _f16Fallback?.Observe(now, IsKeyDown(VkF16), suppressed: true);
+                if (FunctionKeyFallback.MessageAge(now, GetMessageTime()) >= BackendDeadlines.HotkeyMilliseconds)
+                    return IntPtr.Zero;
                 _ = DiscardReflectionAsync(GetForegroundWindow());
                 return IntPtr.Zero;
             }

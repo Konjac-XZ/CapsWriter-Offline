@@ -13,9 +13,11 @@ import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Iterable, Sequence
 
 from pypinyin import Style, lazy_pinyin
+from pypinyin.constants import PHRASES_DICT
 from rapidfuzz import fuzz
 
 from src.infra import state_db
@@ -26,6 +28,7 @@ ALLOWED_RULE_STATUSES = {"active", "disabled", "pending_conflict", "superseded"}
 MINIMUM_EDIT_SIMILARITY = 0.5
 _HAN_PATTERN = re.compile(r"[\u3400-\u9fff]")
 _HAN_ONLY_PATTERN = re.compile(r"[\u3400-\u9fff]+")
+_MAX_PHRASE_WIDTH = max(map(len, PHRASES_DICT), default=1)
 _ASCII_KEYWORD_PATTERN = re.compile(r"[a-z0-9_+#.\-\s]+")
 _ASCII_WORD_CHAR_PATTERN = re.compile(r"[a-z0-9_]")
 _PUNCTUATION_TRANSLATION = str.maketrans(
@@ -762,42 +765,51 @@ def search_rules(
     with state_db.connection() as database:
         rows = database.execute(
             "SELECT p.id, p.preferred_value, p.avoid_values_json, "
-            "p.evidence_count, k.keyword, k.normalized_keyword, "
+            "p.evidence_count, k.keyword, "
             "k.weight FROM learned_rules p "
             "JOIN rule_keywords k ON k.rule_id = p.id "
             "WHERE p.status = 'active' "
             "ORDER BY p.id, k.normalized_keyword",
         ).fetchall()
 
+    # Normalize legacy keywords on read. Different rules can share a trigger.
+    keywords = {row["keyword"]: normalize_match_text(row["keyword"]) for row in rows}
+    triggers = set(keywords.values())
+    asr_scores = {
+        word: _keyword_match_strength(word, normalized_asr, fuzzy_enabled=fuzzy_enabled)
+        for word in triggers
+    }
+    if pinyin_enabled and normalized_asr:
+        unmatched = (word for word, score in asr_scores.items() if not score)
+        for word in _pinyin_matches(unmatched, normalized_asr):
+            asr_scores[word] = 0.88
+    context_scores = (
+        {
+            word: _keyword_match_strength(
+                word, normalized_context, fuzzy_enabled=fuzzy_enabled
+            )
+            for word in triggers
+        }
+        if normalized_context
+        else {}
+    )
+
     grouped: dict[int, _RuleAccumulator] = {}
     for row in rows:
+        keyword = str(row["keyword"])
+        normalized_keyword = keywords[keyword]
+        asr_strength = asr_scores[normalized_keyword]
+        context_strength = context_scores.get(normalized_keyword, 0.0)
+        if asr_strength <= 0 and context_strength <= 0:
+            continue
         rule_id = int(row["id"])
-        entry = grouped.setdefault(
-            rule_id,
-            _RuleAccumulator(
+        if rule_id not in grouped:
+            grouped[rule_id] = _RuleAccumulator(
                 preferred_value=str(row["preferred_value"]),
                 avoid_values_json=str(row["avoid_values_json"]),
                 evidence_count=int(row["evidence_count"]),
-            ),
-        )
-        keyword = str(row["keyword"])
-        # Re-normalize at read time so punctuation-normalization improvements also
-        # apply to keywords created by older database versions.
-        normalized_keyword = normalize_match_text(keyword)
-        asr_strength = _keyword_match_strength(
-            normalized_keyword,
-            normalized_asr,
-            fuzzy_enabled=fuzzy_enabled,
-            pinyin_enabled=pinyin_enabled,
-        )
-        context_strength = _keyword_match_strength(
-            normalized_keyword,
-            normalized_context,
-            fuzzy_enabled=fuzzy_enabled,
-            pinyin_enabled=False,
-        )
-        if asr_strength <= 0 and context_strength <= 0:
-            continue
+            )
+        entry = grouped[rule_id]
         entry.matches.append(keyword)
         specificity = min(2.0, len(normalized_keyword) / 8.0)
         entry.score += (
@@ -809,8 +821,6 @@ def search_rules(
 
     results: list[RetrievedRule] = []
     for rule_id, entry in grouped.items():
-        if not entry.matches:
-            continue
         try:
             avoid_values_raw = json.loads(entry.avoid_values_json)
         except json.JSONDecodeError:
@@ -868,7 +878,6 @@ def _keyword_match_strength(
     text: str,
     *,
     fuzzy_enabled: bool,
-    pinyin_enabled: bool,
 ) -> float:
     if not keyword or not text:
         return 0.0
@@ -880,8 +889,6 @@ def _keyword_match_strength(
         fuzzy_score = _fuzzy_keyword_score(keyword, text)
         if fuzzy_score > 0:
             return 0.70 + (0.30 * fuzzy_score)
-    if pinyin_enabled and _pinyin_keyword_matches(keyword, text):
-        return 0.88
     return 0.0
 
 
@@ -946,23 +953,61 @@ def _fuzzy_threshold(keyword: str) -> float | None:
     return threshold
 
 
-def _pinyin_keyword_matches(keyword: str, text: str) -> bool:
-    """Match sufficiently long Han terminology by exact toneless pronunciation."""
-    if _HAN_ONLY_PATTERN.fullmatch(keyword) is None or len(keyword) < 4:
+@lru_cache(maxsize=4096)
+def _keyword_pinyin(keyword: str) -> tuple[str, ...]:
+    # Cache by immutable keyword text, never by a mutable rule ID.
+    return tuple(lazy_pinyin(keyword, style=Style.NORMAL, strict=False))
+
+
+def _pinyin_matches(keywords: Iterable[str], text: str) -> set[str]:
+    """Scan each window length once. Preserve phrase-dependent polyphonic readings."""
+    pending: dict[int, dict[tuple[str, ...], list[str]]] = {}
+    max_run = max((len(m[0]) for m in _HAN_ONLY_PATTERN.finditer(text)), default=0)
+    for word in keywords:
+        if 4 <= len(word) <= max_run and _HAN_ONLY_PATTERN.fullmatch(word):
+            index = pending.setdefault(len(word), {})
+            index.setdefault(_keyword_pinyin(word), []).append(word)
+    matches: set[str] = set()
+    if not pending:
+        return matches
+    # A window starts with a single character or a dictionary phrase. Include
+    # both, even when a longer match exists: e.g. 重庆 and 重 have different
+    # readings. A candidate must still pass the original full-window check.
+    initials = {key[0] for index in pending.values() for key in index if key}
+    prefix_limit = min(max(pending), _MAX_PHRASE_WIDTH)
+
+    @lru_cache(maxsize=1024)
+    def reading(value: str) -> tuple[str, ...]:
+        return tuple(lazy_pinyin(value, style=Style.NORMAL, strict=False))
+
+    # These caches are local to this request. Never keep transcript windows
+    # in the shared keyword cache, or retain every substring of a long input.
+    @lru_cache(maxsize=1024)
+    def possible_start(prefix: str) -> bool:
+        for size in range(1, len(prefix) + 1):
+            part = prefix[:size]
+            if size == 1 or part in PHRASES_DICT:
+                sound = reading(part)
+                if not sound or sound[0] in initials:
+                    return True
         return False
-    keyword_pinyin = tuple(lazy_pinyin(keyword, style=Style.NORMAL, strict=False))
+
+    minimum = min(pending)
     for match in _HAN_ONLY_PATTERN.finditer(text):
         run = match.group(0)
-        if len(run) < len(keyword):
-            continue
-        for start in range(len(run) - len(keyword) + 1):
-            candidate = run[start : start + len(keyword)]
-            if (
-                tuple(lazy_pinyin(candidate, style=Style.NORMAL, strict=False))
-                == keyword_pinyin
-            ):
-                return True
-    return False
+        for start in range(len(run) - minimum + 1):
+            if not possible_start(run[start : start + prefix_limit]):
+                continue
+            for width, index in tuple(pending.items()):
+                if start + width > len(run):
+                    continue
+                if found := index.pop(reading(run[start : start + width]), None):
+                    matches.update(found)
+                    if not index:
+                        del pending[width]
+                        if not pending:
+                            return matches
+    return matches
 
 
 def record_reflection_run(
