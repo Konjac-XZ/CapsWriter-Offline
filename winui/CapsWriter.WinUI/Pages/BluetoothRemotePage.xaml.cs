@@ -111,7 +111,7 @@ public sealed partial class BluetoothRemotePage : Page
         _loading = false;
     }
 
-    private void KeepAliveToggle_Toggled(object sender, RoutedEventArgs e)
+    private async void KeepAliveToggle_Toggled(object sender, RoutedEventArgs e)
     {
         if (_loading)
         {
@@ -120,7 +120,7 @@ public sealed partial class BluetoothRemotePage : Page
         try
         {
             StatusBar.IsOpen = false;
-            _remote.SetKeepAliveEnabled(KeepAliveToggle.IsOn);
+            await _remote.SetKeepAliveEnabledAsync(KeepAliveToggle.IsOn);
         }
         catch (Exception exception)
         {

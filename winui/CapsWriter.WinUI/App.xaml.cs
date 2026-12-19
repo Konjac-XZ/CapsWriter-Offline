@@ -216,8 +216,18 @@ public partial class App : Application
         _reflectionToast?.Dispose();
         _reflectionToast = null;
         _feedbackSoundPlayer.Dispose();
-        BluetoothRemote.Dispose();
+        Task stopBluetooth = BluetoothRemote.DisposeAsync().AsTask();
         AudioPlayer.Dispose();
         await ServiceClient.DisposeAsync();
+        // A stuck audio driver must not prevent backend cleanup or application exit.
+        if (await Task.WhenAny(stopBluetooth, Task.Delay(TimeSpan.FromSeconds(3))) == stopBluetooth)
+        {
+            await stopBluetooth;
+        }
+        else
+        {
+            WinUiDiagnostics.Log(DiagnosticLevel.Warning, "bluetooth_remote.shutdown_timeout",
+                "Audio worker still stopping at application exit");
+        }
     }
 }

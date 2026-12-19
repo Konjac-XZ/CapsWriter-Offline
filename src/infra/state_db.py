@@ -18,7 +18,7 @@ from src.infra.runtime_logging import application_data_directory
 
 STATE_DIRECTORY_NAME = "State"
 DATABASE_FILE_NAME = "capswriter.db"
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 _schema_lock = threading.Lock()
 _initialized_paths: set[Path] = set()
 
@@ -197,6 +197,12 @@ def _initialize(database: sqlite3.Connection, path: Path) -> None:
             "correction_events",
             "polish_history_context_json",
             "TEXT",
+        )
+        _ensure_column(
+            database,
+            "daily_input_stats",
+            "delivery_count",
+            "INTEGER NOT NULL DEFAULT 0",
         )
         _ensure_column(
             database,

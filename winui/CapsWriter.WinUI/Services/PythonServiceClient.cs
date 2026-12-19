@@ -20,14 +20,14 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     private static readonly HashSet<string> SupportedLogLevels =
         new(StringComparer.Ordinal) { "TRACE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL" };
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pending = new();
-    private readonly ConcurrentQueue<LogEntry> _logs = new();
+    private readonly LinkedList<LogEntry> _logs = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _ownerLock = new(1, 1);
     private readonly CancellationTokenSource _shutdown = new();
     private volatile Generation? _generation;
     private Task? _pendingRestart;
     private long _nextGenerationId;
-    private int _restartFailureCount;
+    private readonly BackendRestartPolicy _restart = new(new SystemBackendClock());
     private volatile bool _manualStop;
     private volatile bool _disposed;
     private string _connectionState = "尚未启动";
@@ -62,6 +62,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     internal IReadOnlyList<InputDeviceState> CurrentInputDevices => _generation?.InputDevices ?? [];
     public string ConnectionState => Volatile.Read(ref _connectionState);
     public bool IsRunning => _generation is { StopStarted: 0, Process.HasExited: false };
+    public long ReadyGenerationId => _generation is { StopStarted: 0 } generation
+        && generation.Hello.Task.IsCompletedSuccessfully ? generation.Id : 0;
     public bool TranslationShortcutEnabled => _generation?.TranslationShortcutEnabled == true;
     public string PreferredGuiLogLevel => _preferredGuiLogLevel;
     public string PreferredFileLogLevel => _preferredFileLogLevel;
@@ -77,10 +79,20 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         }
     }
 
-    public IReadOnlyList<LogEntry> RecentLogs =>
-        _logs.Where(entry => IsGuiLogEnabled(entry.Level)).ToArray();
+    public IReadOnlyList<LogEntry> RecentLogs => ReadLogsAfter(null).Items;
 
-    public void ClearLogs() => _logs.Clear();
+    internal (bool Reset, IReadOnlyList<LogEntry> Items) ReadLogsAfter(LogEntry? last)
+    {
+        lock (_logs)
+        {
+            return UiListUpdates.ReadAfter(_logs, last, entry => IsGuiLogEnabled(entry.Level));
+        }
+    }
+
+    public void ClearLogs()
+    {
+        lock (_logs) _logs.Clear();
+    }
 
     internal bool IsCurrentOverlayEvent(StatusOverlayEvent entry) =>
         _generation is { StopStarted: 0 } current && current.Id == entry.GenerationId;
@@ -131,109 +143,6 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         IReadOnlyDictionary<string, object?>? fields = null,
         string level = "ERROR") =>
         LogException(eventName, safeMessage, exception, fields, level);
-
-    public async Task StartAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        _manualStop = false;
-        await StartGenerationAsync(cancellationToken);
-    }
-
-    private async Task StartGenerationAsync(CancellationToken cancellationToken)
-    {
-        await _ownerLock.WaitAsync(cancellationToken);
-        try
-        {
-            if (_generation is not null || _disposed || _manualStop)
-            {
-                return;
-            }
-
-            string? root = RepositoryLocator.FindRoot();
-            if (root is null)
-            {
-                HandleStartupFailure("找不到 CapsWriter Python 后端", null);
-                return;
-            }
-
-            string python = Path.Combine(root, ".venv", "Scripts", "python.exe");
-            if (!File.Exists(python))
-            {
-                HandleStartupFailure("找不到 .venv\\Scripts\\python.exe", null);
-                return;
-            }
-
-            ProcessStartInfo startInfo = new()
-            {
-                FileName = python,
-                WorkingDirectory = root,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardInputEncoding = new System.Text.UTF8Encoding(
-                    encoderShouldEmitUTF8Identifier: false),
-                StandardOutputEncoding = System.Text.Encoding.UTF8,
-                StandardErrorEncoding = System.Text.Encoding.UTF8,
-            };
-            startInfo.ArgumentList.Add(Path.Combine(root, "core_client.py"));
-            startInfo.Environment["CAPSWRITER_GUI_PROTOCOL"] = "2";
-            startInfo.Environment["CAPSWRITER_ROOT"] = root;
-            startInfo.Environment["CAPSWRITER_GUI_LOG_LEVEL"] = _preferredGuiLogLevel;
-            startInfo.Environment["CAPSWRITER_FILE_LOG_LEVEL"] = _preferredFileLogLevel;
-            startInfo.Environment["CAPSWRITER_NATIVE_HOTKEY"] = "f15,f16";
-            // Reader-side UTF-8 decoding does not change Python's writer-side
-            // locale. On zh-CN Windows a redirected Python stdout otherwise
-            // remains GBK and can fail before a protocol frame reaches us.
-            startInfo.Environment["PYTHONUTF8"] = "1";
-            startInfo.Environment["PYTHONIOENCODING"] = "utf-8";
-
-            Process process = new() { StartInfo = startInfo, EnableRaisingEvents = true };
-            try
-            {
-                if (!process.Start())
-                {
-                    process.Dispose();
-                    HandleStartupFailure("Python 后端启动失败", null);
-                    return;
-                }
-            }
-            catch (Exception exception)
-            {
-                process.Dispose();
-                HandleStartupFailure("Python 后端启动失败", exception);
-                return;
-            }
-
-            CancellationTokenSource lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
-            Generation generation = new(Interlocked.Increment(ref _nextGenerationId), process, lifetime);
-            _generation = generation;
-            CurrentCoreLoggingSession = null;
-            SetConnectionState("正在连接 Python 后端…");
-            StreamReader output = process.StandardOutput;
-            StreamReader error = process.StandardError;
-            generation.StandardOutputTask = Task.Run(
-                () => ReadOutputAsync(generation, output, generation.Token));
-            generation.StandardErrorTask = Task.Run(
-                () => ReadErrorAsync(generation, error, generation.Token));
-            generation.ExitTask = ObserveExitAsync(generation, generation.Token);
-            generation.OwnerTask = ObserveGenerationAsync(generation);
-            WinUiDiagnostics.Log(
-                DiagnosticLevel.Debug,
-                "backend.generation_started",
-                "Python backend generation started",
-                new Dictionary<string, object?>
-                {
-                    ["generation_id"] = generation.Id,
-                    ["process_id"] = process.Id,
-                });
-        }
-        finally
-        {
-            _ownerLock.Release();
-        }
-    }
 
     public Task<JsonElement> RequestSnapshotAsync(CancellationToken cancellationToken = default) =>
         SendCommandAsync("get_snapshot", null, cancellationToken);
@@ -636,24 +545,6 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
     public Task<JsonElement> ReloadProvidersAsync(CancellationToken cancellationToken = default) =>
         SendCommandAsync("reload_providers", null, cancellationToken);
 
-    public async Task RestartAsync(CancellationToken cancellationToken = default)
-    {
-        if (_manualStop || _disposed) return;
-        _manualStop = true;
-        try
-        {
-            _restartFailureCount = 0;
-            Task stopping = StopCurrentGenerationAsync(graceful: true, cancellationToken);
-            SetConnectionState("正在重启 Python 后端…");
-            await stopping;
-        }
-        finally
-        {
-            _manualStop = false;
-        }
-        await StartGenerationAsync(cancellationToken);
-    }
-
     private async Task<JsonElement> SendCommandAsync(
         string command,
         object? arguments,
@@ -667,6 +558,9 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         {
             throw new InvalidOperationException("Python 后端尚未运行");
         }
+        using CancellationTokenSource request = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, generation.Token);
+        await generation.Hello.Task.WaitAsync(BackendDeadlines.Handshake, request.Token).ConfigureAwait(false);
         if (feedbackId is not null && generation.CoreProcess is Process core)
         {
             FeedbackTiming.SampleProcessMemory(feedbackId, "memory.command_started", core);
@@ -690,20 +584,6 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                 command == "get_configuration" ? DiagnosticLevel.Debug : DiagnosticLevel.Trace,
                 $"backend.command_{stage}", "GUI command timing", fields));
         }
-        TaskCompletionSource<JsonElement> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_pending.TryAdd(requestId, completion))
-        {
-            throw new InvalidOperationException("无法登记 GUI 请求");
-        }
-
-        using CancellationTokenRegistration registration = cancellationToken.Register(() =>
-        {
-            if (_pending.TryRemove(requestId, out TaskCompletionSource<JsonElement>? pending))
-            {
-                pending.TrySetCanceled(cancellationToken);
-            }
-        });
-
         Dictionary<string, object?> payload = new()
         {
             ["protocol_version"] = 2,
@@ -719,11 +599,16 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         }
 
         string line = CommandMarker + JsonSerializer.Serialize(payload);
+        TaskCompletionSource<JsonElement> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_pending.TryAdd(requestId, completion))
+        {
+            throw new InvalidOperationException("无法登记 GUI 请求");
+        }
         if (traceTiming) LogTiming("started");
         try
         {
-            using CancellationTokenSource writeLifetime = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken, generation.Token);
+            using CancellationTokenSource writeLifetime = CancellationTokenSource.CreateLinkedTokenSource(request.Token);
+            writeLifetime.CancelAfter(BackendDeadlines.Write);
             await WriteCommandLineAsync(generation, line, writeLifetime.Token, stage =>
             {
                 FeedbackTiming.Log(feedbackId, $"command.{stage}");
@@ -731,7 +616,13 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                 {
                     LogTiming(stage == "flushed" ? "sent" : stage);
                 }
-            }).ConfigureAwait(false);
+            }).WaitAsync(writeLifetime.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException exception) when (!request.IsCancellationRequested)
+        {
+            _pending.TryRemove(requestId, out _);
+            _ = GenerationFailedAsync(generation, "command write timed out", exception);
+            throw new TimeoutException($"写入 Python 后端命令 {command} 超时", exception);
         }
         catch
         {
@@ -744,7 +635,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         {
             // A manual restart can kill a blocked backend before it acknowledges
             // already flushed commands. Its replacement cannot complete them.
-            JsonElement result = await completion.Task.WaitAsync(generation.Token).ConfigureAwait(false);
+            JsonElement result = await BackendDeadlines.AwaitReplyAsync(
+                completion.Task, command, request.Token).ConfigureAwait(false);
             FeedbackTiming.Log(feedbackId, "command.acknowledged");
             if (traceTiming) LogTiming("completed");
             return result;
@@ -909,7 +801,8 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
                                 ["launched_process_id"] = generation.Process.Id,
                             });
                     }
-                    Volatile.Write(ref generation.HelloUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+                    lock (_restart) _restart.Hello(generation.Id);
+                    generation.Hello.TrySetResult();
                     SetConnectionState("已连接");
                     AddLog(
                         "DEBUG",
@@ -1163,10 +1056,10 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
             eventId,
             text.TrimEnd(),
             fields);
-        _logs.Enqueue(entry);
-        while (_logs.Count > MaxBufferedLogs)
+        lock (_logs)
         {
-            _logs.TryDequeue(out _);
+            _logs.AddLast(entry);
+            if (_logs.Count > MaxBufferedLogs) _logs.RemoveFirst();
         }
         LogReceived?.Invoke(this, entry);
     }
@@ -1310,309 +1203,6 @@ public sealed partial class PythonServiceClient : IAsyncDisposable
         {
             // The runtime level already changed; persistence is best effort.
         }
-    }
-
-    private async Task ObserveExitAsync(Generation generation, CancellationToken cancellationToken)
-    {
-        await generation.Process.WaitForExitAsync(cancellationToken);
-    }
-
-    private async Task ObserveGenerationAsync(Generation generation)
-    {
-        try
-        {
-            Task completed = await Task.WhenAny(
-                generation.StandardOutputTask!,
-                generation.StandardErrorTask!,
-                generation.ExitTask!);
-            await completed;
-            if (!generation.Lifetime.IsCancellationRequested && IsCurrent(generation))
-            {
-                int? exitCode = generation.Process.HasExited ? generation.Process.ExitCode : null;
-                await GenerationFailedAsync(
-                    generation,
-                    exitCode is null ? "owner channel ended" : $"process exited ({exitCode})",
-                    null);
-            }
-        }
-        catch (OperationCanceledException) when (generation.Lifetime.IsCancellationRequested)
-        {
-        }
-        catch (Exception exception)
-        {
-            await GenerationFailedAsync(generation, "generation owner failed", exception);
-        }
-    }
-
-    private async Task GenerationFailedAsync(Generation generation, string reason, Exception? exception)
-    {
-        if (Interlocked.Exchange(ref generation.FailureHandled, 1) != 0
-            || !IsCurrent(generation)
-            || _manualStop
-            || _disposed)
-        {
-            return;
-        }
-        long helloUtcTicks = Volatile.Read(ref generation.HelloUtcTicks);
-        if (helloUtcTicks != 0
-            && DateTimeOffset.UtcNow.UtcTicks - helloUtcTicks >= TimeSpan.FromMinutes(10).Ticks)
-        {
-            _restartFailureCount = 0;
-        }
-        _restartFailureCount++;
-        SetConnectionState($"Python 后端连接中断：{reason}");
-        IOException failure = new($"Python backend generation {generation.Id} failed: {reason}", exception);
-        FailPending(failure);
-        if (exception is not null)
-        {
-            LogException(
-                "backend.generation_failed",
-                "Python 后端连接中断",
-                exception,
-                new Dictionary<string, object?>
-                {
-                    ["generation_id"] = generation.Id,
-                    ["reason"] = reason,
-                });
-        }
-        else
-        {
-            WinUiDiagnostics.Log(
-                DiagnosticLevel.Error,
-                "backend.generation_failed",
-                "Python backend generation ended unexpectedly",
-                new Dictionary<string, object?>
-                {
-                    ["generation_id"] = generation.Id,
-                    ["reason"] = reason,
-                });
-        }
-        await StopGenerationAsync(generation, graceful: false, CancellationToken.None);
-        ScheduleRestart(generation.Id);
-    }
-
-    private void HandleStartupFailure(string message, Exception? exception)
-    {
-        SetConnectionState(message);
-        _restartFailureCount++;
-        if (exception is not null)
-        {
-            LogException("backend.start_failed", message, exception);
-        }
-        else
-        {
-            WinUiDiagnostics.Log(DiagnosticLevel.Error, "backend.start_failed", message);
-        }
-        ScheduleRestart(_nextGenerationId);
-    }
-
-    private void ScheduleRestart(long failedGenerationId)
-    {
-        if (_disposed || _manualStop || _shutdown.IsCancellationRequested)
-        {
-            return;
-        }
-        TimeSpan delay = RestartDelay(_restartFailureCount);
-        if (_pendingRestart is { IsCompleted: false })
-        {
-            return;
-        }
-        _pendingRestart = RestartAfterDelayAsync(failedGenerationId, delay);
-    }
-
-    private async Task RestartAfterDelayAsync(long failedGenerationId, TimeSpan delay)
-    {
-        try
-        {
-            TimeSpan nextDelay = delay;
-            while (!_disposed && !_manualStop && !_shutdown.IsCancellationRequested)
-            {
-                SetConnectionState($"将在 {nextDelay.TotalSeconds:0} 秒后重启 Python 后端…");
-                await Task.Delay(nextDelay, _shutdown.Token);
-                if (_disposed || _manualStop || (_generation?.Id ?? failedGenerationId) > failedGenerationId)
-                {
-                    return;
-                }
-                await StartGenerationAsync(_shutdown.Token);
-                if (IsRunning)
-                {
-                    return;
-                }
-                nextDelay = RestartDelay(_restartFailureCount);
-            }
-        }
-        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
-        {
-        }
-        catch (Exception exception)
-        {
-            LogException("backend.restart_failed", "重启 Python 后端失败", exception);
-        }
-    }
-
-    internal static TimeSpan RestartDelay(int failureCount) =>
-        BackendRestartPolicy.DelayForFailure(failureCount);
-
-    private bool IsCurrent(Generation generation) => ReferenceEquals(_generation, generation);
-
-    private async Task StopCurrentGenerationAsync(bool graceful, CancellationToken cancellationToken)
-    {
-        Generation? generation = _generation;
-        if (generation is null)
-        {
-            return;
-        }
-        await StopGenerationAsync(generation, graceful, cancellationToken);
-    }
-
-    private async Task StopGenerationAsync(
-        Generation generation,
-        bool graceful,
-        CancellationToken cancellationToken)
-    {
-        if (Interlocked.Exchange(ref generation.StopStarted, 1) != 0)
-        {
-            await generation.Stopped.Task;
-            return;
-        }
-        try
-        {
-            if (IsCurrent(generation))
-            {
-                generation.Snapshot = null;
-                generation.InputDevices = null;
-                BackendStopped?.Invoke(this, generation.Id);
-            }
-            await FinishStopAsync(generation, graceful, cancellationToken);
-        }
-        finally
-        {
-            generation.Stopped.TrySetResult();
-        }
-    }
-
-    private async Task FinishStopAsync(
-        Generation generation, bool graceful, CancellationToken cancellationToken)
-    {
-        if (graceful && !generation.Process.HasExited)
-        {
-            try
-            {
-                string shutdown = CommandMarker + JsonSerializer.Serialize(new
-                {
-                    protocol_version = 2,
-                    request_id = Guid.NewGuid().ToString("N"),
-                    command = "shutdown",
-                });
-                using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                deadline.CancelAfter(TimeSpan.FromSeconds(3));
-                await WriteCommandLineAsync(generation, shutdown, deadline.Token, shuttingDown: true);
-                await generation.Process.WaitForExitAsync(deadline.Token);
-            }
-            catch (Exception exception) when (exception is IOException or InvalidOperationException or OperationCanceledException)
-            {
-                WinUiDiagnostics.Log(
-                    DiagnosticLevel.Warning,
-                    "backend.graceful_shutdown_failed",
-                    "Python backend did not stop gracefully",
-                    new Dictionary<string, object?> { ["generation_id"] = generation.Id },
-                    exception);
-            }
-        }
-        generation.Lifetime.Cancel();
-        if (!generation.Process.HasExited)
-        {
-            try
-            {
-                generation.Process.Kill(entireProcessTree: true);
-                await generation.Process.WaitForExitAsync(CancellationToken.None);
-            }
-            catch (InvalidOperationException)
-            {
-            }
-        }
-        try
-        {
-            // Complete both reader loops before disposing their streams or
-            // letting stale frames update the next generation's UI state.
-            await Task.WhenAll(
-                generation.StandardOutputTask ?? Task.CompletedTask,
-                generation.StandardErrorTask ?? Task.CompletedTask)
-                .WaitAsync(TimeSpan.FromSeconds(1));
-        }
-        catch (TimeoutException)
-        {
-            // An orphaned descendant can keep a redirected pipe open.
-        }
-        catch (Exception)
-        {
-            // Reader failures are already reported by their respective loops.
-        }
-        if (IsCurrent(generation))
-        {
-            _generation = null;
-            CurrentCoreLoggingSession = null;
-        }
-        if (generation.CoreProcess is Process core && !ReferenceEquals(core, generation.Process))
-        {
-            core.Dispose();
-        }
-        generation.Process.Dispose();
-        generation.Lifetime.Dispose();
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        if (_disposed)
-        {
-            return;
-        }
-        _disposed = true;
-        _manualStop = true;
-        if (WinUiDiagnostics.Session is { } diagnosticsSession)
-        {
-            diagnosticsSession.HealthChanged -= Diagnostics_HealthChanged;
-        }
-        _shutdown.Cancel();
-        await StopCurrentGenerationAsync(graceful: true, CancellationToken.None);
-        if (_pendingRestart is not null)
-        {
-            try
-            {
-                await _pendingRestart;
-            }
-            catch (OperationCanceledException)
-            {
-            }
-        }
-        FailPending(new ObjectDisposedException(nameof(PythonServiceClient)));
-        _writeLock.Dispose();
-        _ownerLock.Dispose();
-        _shutdown.Dispose();
-    }
-
-    private sealed class Generation(
-        long id,
-        Process process,
-        CancellationTokenSource lifetime)
-    {
-        public long Id { get; } = id;
-        public Process Process { get; } = process;
-        public volatile Process? CoreProcess;
-        public CancellationTokenSource Lifetime { get; } = lifetime;
-        public CancellationToken Token { get; } = lifetime.Token;
-        public Task? StandardOutputTask { get; set; }
-        public Task? StandardErrorTask { get; set; }
-        public Task? ExitTask { get; set; }
-        public Task? OwnerTask { get; set; }
-        public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public long HelloUtcTicks;
-        public volatile IReadOnlyList<InputDeviceState>? InputDevices;
-        public volatile ServiceSnapshot? Snapshot;
-        public string? LastSnapshotError;
-        public volatile bool TranslationShortcutEnabled;
-        public int FailureHandled;
-        public int StopStarted;
     }
 
     [GeneratedRegex("\\u001B\\[[0-?]*[ -/]*[@-~]")]

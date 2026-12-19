@@ -27,8 +27,26 @@ set_target_properties(CapsWriterSpeechTip PROPERTIES
     OUTPUT_NAME "CapsWriterSpeechTip"
 )
 
+add_executable(VerifyTipRegistration src/verify_registration.cpp)
+target_compile_features(VerifyTipRegistration PRIVATE cxx_std_20)
+target_link_libraries(VerifyTipRegistration PRIVATE ole32 uuid)
+
 include(CTest)
 if(BUILD_TESTING)
+    # Keep checks active under Release/RelWithDebInfo for every test below.
+    add_compile_options("/FI${CMAKE_CURRENT_SOURCE_DIR}/tests/test_assertions.h")
+    add_executable(PipeIoTest tests/pipe_io_test.cpp)
+    target_compile_features(PipeIoTest PRIVATE cxx_std_20)
+    target_include_directories(PipeIoTest PRIVATE src)
+    add_test(NAME PipeIoTest COMMAND PipeIoTest)
+    set_tests_properties(PipeIoTest PROPERTIES TIMEOUT 10)
+
+    add_executable(WireProtocolTest tests/wire_protocol_test.cpp)
+    target_compile_features(WireProtocolTest PRIVATE cxx_std_20)
+    target_include_directories(WireProtocolTest PRIVATE src)
+    add_test(NAME WireProtocolTest COMMAND WireProtocolTest
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tsf_v1.hex")
+
     add_executable(HostPolicyTest tests/host_policy_test.cpp)
     target_compile_features(HostPolicyTest PRIVATE cxx_std_20)
     target_include_directories(HostPolicyTest PRIVATE src)

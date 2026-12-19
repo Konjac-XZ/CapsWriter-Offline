@@ -35,6 +35,7 @@ public sealed class BackendRestartPolicyTests
         Assert.Equal(TimeSpan.Zero, policy.Failed(1));
         Assert.Equal(TimeSpan.FromSeconds(1), policy.Failed(2));
         Assert.Equal(1, policy.FailureCount);
+        Assert.Equal(TimeSpan.FromSeconds(2), policy.Failed(2));
     }
 
     private sealed class FakeClock : IBackendClock

@@ -445,6 +445,11 @@ int main() {
     notification.header.hwndFrom = window;
     notification.header.code = 2008;  // SCN_MODIFIED
     notification.position = 7;
+    // Style and BEFOREINSERT notifications can be interleaved with edits.
+    for (const int flags : {0x4, 0x400, 0x800}) {
+        notification.modification_type = flags;
+        SendMessageW(parent, WM_NOTIFY, 0, reinterpret_cast<LPARAM>(&notification));
+    }
     notification.modification_type = 0x1;  // SC_MOD_INSERTTEXT
     notification.text = inserted.data();
     notification.length = static_cast<std::intptr_t>(inserted.size());

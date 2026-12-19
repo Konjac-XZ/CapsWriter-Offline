@@ -33,8 +33,8 @@ def build_service_snapshot(channels: DictationChannels) -> dict[str, object]:
     audio_levels = get_latest_audio_levels()
     job = channels.dictation.current
     daily_stats = get_today_input_usage()
-    daily_input_count = daily_stats[0] if daily_stats is not None else 0
-    daily_audio_duration = daily_stats[1] if daily_stats is not None else None
+    daily_input_count = daily_stats.character_count if daily_stats else 0
+    daily_audio_duration = daily_stats.audio_duration_seconds if daily_stats else None
     return {
         "protocol_version": GUI_PROTOCOL_VERSION,
         "service": {
@@ -48,9 +48,10 @@ def build_service_snapshot(channels: DictationChannels) -> dict[str, object]:
         "input_devices": get_input_device_snapshot(),
         "active_input_device_name": get_active_input_device_name(),
         "daily_input_count": daily_input_count,
+        "daily_delivery_count": daily_stats.delivery_count if daily_stats else 0,
         "daily_audio_duration_seconds": daily_audio_duration,
         "daily_submitted_audio_duration_seconds": (
-            daily_stats[2] if daily_stats is not None else None
+            daily_stats.submitted_audio_duration_seconds if daily_stats else None
         ),
         "daily_input_density": (
             daily_input_count * 60 / daily_audio_duration

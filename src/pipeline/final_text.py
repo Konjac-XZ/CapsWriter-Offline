@@ -256,9 +256,9 @@ class FinalText:
             total_elapsed_ms=round(total_elapsed * 1000, 1),
             asr_elapsed_ms=round(asr_elapsed * 1000, 1),
         )
-        timing_message = f"总耗时：{total_elapsed:.2f}s，识别 {asr_elapsed:.2f}s，润色 {self.polish_elapsed:.2f}s"
+        timing_message = f"总耗时：{total_elapsed:.2f}s = {asr_elapsed:.2f}s + {self.polish_elapsed:.2f}s"
         if self.translation_requested:
-            timing_message += f"，翻译 {translation_elapsed_seconds:.2f}s"
+            timing_message += f" + {translation_elapsed_seconds:.2f}s"
         log_event(
             logger,
             "INFO",

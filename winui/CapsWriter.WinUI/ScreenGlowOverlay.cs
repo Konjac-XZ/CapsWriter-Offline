@@ -350,8 +350,8 @@ internal sealed class ScreenGlowOverlay : IDisposable
             }
             try
             {
-                // WS_EX_LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE.
-                _window = CreateWindowEx(0x080800A0, "STATIC", "CapsWriter screen glow", 0x80000000,
+                // WS_EX_LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE | TOPMOST.
+                _window = CreateWindowEx(0x080800A8, "STATIC", "CapsWriter screen glow", 0x80000000,
                     _position.X, _position.Y, width, height, 0, 0, 0, 0);
                 if (_window == 0)
                 {
@@ -439,9 +439,11 @@ internal sealed class ScreenGlowOverlay : IDisposable
                     submittedNontransparent = blend.SourceConstantAlpha > 0;
                 }
             }
-            if (_shown || _submittedAlpha is > 0)
+            // Raise a reused surface once per appearance, after it has pixels.
+            // Animation frames must not reorder other topmost windows.
+            if (!_shown && _submittedAlpha is > 0)
             {
-                _shown |= SetWindowPos(_window, new nint(-1), 0, 0, 0, 0, 0x0053);
+                _shown = SetWindowPos(_window, new nint(-1), 0, 0, 0, 0, 0x0053);
             }
             return submittedNontransparent && _shown;
         }

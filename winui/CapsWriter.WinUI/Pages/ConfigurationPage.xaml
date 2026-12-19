@@ -172,6 +172,9 @@
             </Grid>
 
             <InfoBar x:Name="StatusBar" IsClosable="False" IsOpen="False" />
+            <Expander x:Name="DraftRecovery" Header="未保存的配置草稿" Visibility="Collapsed" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                <StackPanel x:Name="RecoveredDrafts" Spacing="8" />
+            </Expander>
 
             <Border Padding="18" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
                 <StackPanel Spacing="12">

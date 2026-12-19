@@ -98,7 +98,11 @@ struct NotepadPlusPlusScintillaAdapter::Impl {
             (notification.modification_type & kScModInsertText) != 0;
         const bool deleted =
             (notification.modification_type & kScModDeleteText) != 0;
-        if (inserted == deleted || notification.position < 0 ||
+        // Styling, folding and BEFORE* notifications carry no applied text edit.
+        if (!inserted && !deleted) {
+            return;
+        }
+        if ((inserted && deleted) || notification.position < 0 ||
             notification.length <= 0 || pending_edits.size() >= maximum_events) {
             desynchronized = true;
             PostProcessing();

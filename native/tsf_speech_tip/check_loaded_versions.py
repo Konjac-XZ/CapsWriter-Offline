@@ -1,22 +1,24 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import os
 import platform
 import re
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
 import psutil
 
+if __name__ == "__main__" and not __package__:
+    import manage_registration as registration
+else:
+    from native.tsf_speech_tip import manage_registration as registration
 
-DLL_NAME = "CapsWriterSpeechTip.dll"
-PROJECT_DIR = Path(__file__).resolve().parent
-VERSIONS_DIR = PROJECT_DIR / "installed" / "versions"
+
+DLL_NAME = registration.DLL_NAME
+LEGACY_VERSIONS_DIR = registration.PROJECT_DIR / "installed" / "versions"
 ARCHITECTURES = ("x64", "x86")
 VERSION_PATTERN = re.compile(r"^(\d{8})-(\d{6})-(.+)$")
 
@@ -59,7 +61,43 @@ def _version_sort_key(path: Path) -> tuple[str, str, str]:
     return match.group(1), match.group(2), path.name
 
 
-def find_latest_deployment(versions_dir: Path = VERSIONS_DIR) -> Deployment:
+def _registered_deployment() -> Deployment:
+    try:
+        states = registration.registration_states()
+    except (OSError, registration.WorkflowError) as exc:
+        raise InspectionError(f"cannot read TSF registration: {exc}") from exc
+    dlls: dict[str, Path] = {}
+    for state in states:
+        architecture = state.architecture.name
+        path = state.registered_path
+        if state.user_path is not None and state.user_path != path:
+            raise InspectionError(
+                f"conflicting {architecture} TSF registrations: "
+                f"HKCU={state.user_path}, HKLM={state.machine_path}"
+            )
+        if path is None or not path.is_file():
+            raise InspectionError(
+                f"{architecture} TSF DLL is not registered or missing: {path}"
+            )
+        if (
+            path.name.casefold() != DLL_NAME.casefold()
+            or architecture_from_path(path) != architecture
+        ):
+            raise InspectionError(f"unexpected {architecture} TSF DLL path: {path}")
+        dlls[architecture] = path
+    root = dlls["x64"].parent.parent
+    if dlls["x86"].parent.parent != root:
+        raise InspectionError(
+            "x64 and x86 TSF registrations point to different deployments"
+        )
+    return _deployment(root, dlls)
+
+
+def find_latest_deployment(versions_dir: Path | None = None) -> Deployment:
+    # A newer directory may be staged, failed, or rolled back. Only the
+    # registered pair is a valid baseline for deciding which hosts to restart.
+    if versions_dir is None:
+        return _registered_deployment()
     if not versions_dir.is_dir():
         raise InspectionError(f"version directory does not exist: {versions_dir}")
 
@@ -79,6 +117,10 @@ def find_latest_deployment(versions_dir: Path = VERSIONS_DIR) -> Deployment:
         )
 
     root, dlls = max(complete, key=lambda candidate: _version_sort_key(candidate[0]))
+    return _deployment(root, dlls)
+
+
+def _deployment(root: Path, dlls: dict[str, Path]) -> Deployment:
     return Deployment(
         version=root.name,
         root=root,
@@ -87,12 +129,19 @@ def find_latest_deployment(versions_dir: Path = VERSIONS_DIR) -> Deployment:
     )
 
 
-def deployment_version_from_path(path: Path, versions_dir: Path = VERSIONS_DIR) -> str:
-    try:
-        relative = path.resolve(strict=False).relative_to(versions_dir.resolve())
-    except ValueError:
-        return "external"
-    return relative.parts[0] if len(relative.parts) >= 3 else "unknown"
+def deployment_version_from_path(path: Path, versions_dir: Path | None = None) -> str:
+    roots = (
+        (versions_dir,)
+        if versions_dir
+        else (registration.versions_root(), LEGACY_VERSIONS_DIR)
+    )
+    for root in roots:
+        try:
+            relative = path.resolve(strict=False).relative_to(root.resolve())
+        except ValueError:
+            continue
+        return relative.parts[0] if len(relative.parts) >= 3 else "unknown"
+    return "external"
 
 
 def architecture_from_path(path: Path) -> str:
@@ -106,7 +155,7 @@ def classify_loaded_dll(
     process_name: str,
     path: Path,
     latest: Deployment,
-    versions_dir: Path = VERSIONS_DIR,
+    versions_dir: Path | None = None,
 ) -> LoadedDll:
     try:
         digest = file_sha256(path)
@@ -128,27 +177,11 @@ def classify_loaded_dll(
     )
 
 
-def parse_tasklist_hosts(output: str) -> list[tuple[int, str]]:
-    hosts: list[tuple[int, str]] = []
-    for row in csv.reader(output.splitlines()):
-        if len(row) < 2 or not row[0].casefold().endswith(".exe"):
-            continue
-        try:
-            pid = int(row[1])
-        except ValueError:
-            continue
-        hosts.append((pid, row[0]))
-    return hosts
-
-
 def loaded_host_candidates() -> list[tuple[int, str]]:
-    result = subprocess.run(
-        ["tasklist.exe", "/m", DLL_NAME, "/fo", "csv", "/nh"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    return parse_tasklist_hosts(result.stdout)
+    try:
+        return registration.loaded_host_candidates()
+    except registration.WorkflowError as exc:
+        raise InspectionError(str(exc)) from exc
 
 
 def iter_loaded_dlls(latest: Deployment) -> tuple[list[LoadedDll], list[str]]:
@@ -163,11 +196,10 @@ def iter_loaded_dlls(latest: Deployment) -> tuple[list[LoadedDll], list[str]]:
                 for mapping in process.memory_maps(grouped=False)
                 if Path(mapping.path).name.casefold() == target
             }
-        except (psutil.AccessDenied, psutil.NoSuchProcess, OSError) as exc:
-            if isinstance(exc, psutil.AccessDenied):
-                warnings.append(
-                    f"{tasklist_name}, PID {pid}: access denied while reading DLL path"
-                )
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.AccessDenied, OSError) as exc:
+            warnings.append(f"{tasklist_name}, PID {pid}: cannot read DLL path: {exc}")
             continue
         if not paths:
             warnings.append(
@@ -208,7 +240,7 @@ def _print_processes(title: str, processes: Iterable[LoadedDll]) -> None:
 def print_report(
     latest: Deployment, loaded: list[LoadedDll], warnings: list[str]
 ) -> None:
-    print("Latest repository TSF DLL deployment:")
+    print("Registered TSF DLL deployment:")
     print(f"  {latest.version}")
 
     print()
@@ -235,7 +267,7 @@ def print_report(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Find the latest repository TSF DLL deployment and report processes "
+            "Find the registered TSF DLL deployment and report processes "
             "that still load an older version."
         )
     )

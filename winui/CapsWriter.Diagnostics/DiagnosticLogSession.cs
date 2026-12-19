@@ -14,6 +14,13 @@ public sealed record LoggingSinkHealth(
 public sealed class DiagnosticLogSession : IDisposable
 {
     private static readonly bool JsonlLoggingEnabled = false;
+    private static readonly string ProcessName = GetProcessName();
+
+    private static string GetProcessName()
+    {
+        using Process process = Process.GetCurrentProcess();
+        return process.ProcessName;
+    }
     private const long SegmentLimitBytes = 4L * 1024 * 1024;
     private const int RecordLimitBytes = 256 * 1024;
     private const long HighWaterBytes = 64L * 1024 * 1024;
@@ -30,6 +37,8 @@ public sealed class DiagnosticLogSession : IDisposable
     private readonly string _component;
     private readonly FileStream _sessionLock;
     private readonly Timer _retentionTimer;
+    private readonly Timer _flushTimer;
+    private bool _flushPending;
     private FileStream? _jsonStream;
     private FileStream? _textStream;
     private int _segment;
@@ -63,6 +72,7 @@ public sealed class DiagnosticLogSession : IDisposable
             FileShare.ReadWrite);
         OpenSegment();
         TryEnforceRetention();
+        _flushTimer = new Timer(FlushBufferedRecords);
         _retentionTimer = new Timer(
             _ => TryEnforceRetention(),
             null,
@@ -120,7 +130,7 @@ public sealed class DiagnosticLogSession : IDisposable
                 Level = level.WireName(),
                 Component = _component,
                 ProcessId = Environment.ProcessId,
-                ProcessName = Process.GetCurrentProcess().ProcessName,
+                ProcessName = ProcessName,
                 ThreadId = Environment.CurrentManagedThreadId,
                 ThreadName = thread.Name,
                 Logger = logger,
@@ -129,8 +139,8 @@ public sealed class DiagnosticLogSession : IDisposable
                 Fields = SanitizeFields(fields),
                 Exception = exception is null ? null : DiagnosticException.Capture(exception),
             };
-            record = BoundRecord(record);
-            WriteRecord(record);
+            record = BoundRecord(record, out string text, out byte[]? json);
+            WriteRecord(text, json, level >= DiagnosticLevel.Info);
             return record;
         }
     }
@@ -157,15 +167,16 @@ public sealed class DiagnosticLogSession : IDisposable
         return safe;
     }
 
-    private static DiagnosticRecord BoundRecord(DiagnosticRecord record)
+    private static DiagnosticRecord BoundRecord(DiagnosticRecord record, out string text, out byte[]? json)
     {
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
-        if (bytes.Length <= RecordLimitBytes
-            && Utf8NoBom.GetByteCount(FormatText(record)) <= RecordLimitBytes)
+        text = FormatText(record);
+        json = JsonlLoggingEnabled ? JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions) : null;
+        int original = Utf8NoBom.GetByteCount(text);
+        if (original <= RecordLimitBytes && json is not { Length: > RecordLimitBytes })
         {
             return record;
         }
-        int original = bytes.Length;
+        original = json?.Length ?? original;
         string message = record.Message;
         while (message.Length > 256)
         {
@@ -187,13 +198,14 @@ public sealed class DiagnosticLogSession : IDisposable
                 Truncated = true,
                 OriginalUtf8Bytes = original,
             };
-            if (JsonSerializer.SerializeToUtf8Bytes(candidate, JsonOptions).Length <= RecordLimitBytes
-                && Utf8NoBom.GetByteCount(FormatText(candidate)) <= RecordLimitBytes)
+            text = FormatText(candidate);
+            json = JsonlLoggingEnabled ? JsonSerializer.SerializeToUtf8Bytes(candidate, JsonOptions) : null;
+            if (Utf8NoBom.GetByteCount(text) <= RecordLimitBytes && json is not { Length: > RecordLimitBytes })
             {
                 return candidate;
             }
         }
-        return record with
+        DiagnosticRecord fallback = record with
         {
             Message = "<record truncated>",
             Fields = new Dictionary<string, object?>(),
@@ -208,15 +220,43 @@ public sealed class DiagnosticLogSession : IDisposable
             Truncated = true,
             OriginalUtf8Bytes = original,
         };
+        text = FormatText(fallback);
+        json = JsonlLoggingEnabled ? JsonSerializer.SerializeToUtf8Bytes(fallback, JsonOptions) : null;
+        return fallback;
     }
 
-    private void WriteRecord(DiagnosticRecord record)
+    private void FlushBufferedRecords(object? state)
+    {
+        lock (_gate)
+        {
+            if (!_accepting || !_flushPending) return;
+            _flushPending = false;
+            try
+            {
+                _textStream?.Flush();
+            }
+            catch (Exception exception)
+            {
+                HandleTextFailure(exception);
+            }
+        }
+    }
+
+    private void HandleTextFailure(Exception exception)
+    {
+        Fallback("text", exception);
+        SafeClose(_textStream, "text-close");
+        _textStream = null;
+        _textDropped++;
+        _textRecoveryAt = DateTimeOffset.UtcNow.AddSeconds(30);
+        TransitionHealth("text", ref _textHealth, "degraded", _textDropped);
+    }
+
+    private void WriteRecord(string text, byte[]? json, bool flush)
     {
         TryRecoverSinks();
-        byte[] json = JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
-        string text = FormatText(record);
         bool wrote = false;
-        if (JsonlLoggingEnabled && _jsonStream is not null)
+        if (json is not null && _jsonStream is not null)
         {
             try
             {
@@ -245,17 +285,20 @@ public sealed class DiagnosticLogSession : IDisposable
             {
                 byte[] encoded = Utf8NoBom.GetBytes(text + "\n");
                 _textStream.Write(encoded);
-                _textStream.Flush();
+                if (flush)
+                {
+                    _textStream.Flush();
+                }
+                else if (!_flushPending)
+                {
+                    _flushPending = true;
+                    _flushTimer.Change(250, Timeout.Infinite);
+                }
                 wrote = true;
             }
             catch (Exception exception)
             {
-                Fallback("text", exception);
-                _textStream.Dispose();
-                _textStream = null;
-                _textDropped++;
-                _textRecoveryAt = DateTimeOffset.UtcNow.AddSeconds(30);
-                TransitionHealth("text", ref _textHealth, "degraded", _textDropped);
+                HandleTextFailure(exception);
             }
         }
         else
@@ -663,6 +706,7 @@ public sealed class DiagnosticLogSession : IDisposable
             }
             _accepting = false;
             _retentionTimer.Dispose();
+            _flushTimer.Dispose();
             CloseSegment();
             try
             {

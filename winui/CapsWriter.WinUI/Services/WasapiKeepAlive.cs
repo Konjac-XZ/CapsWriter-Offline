@@ -7,12 +7,17 @@ internal readonly record struct WasapiKeepAliveState(
     string? DeviceId,
     int? ErrorCode);
 
-internal sealed class WasapiKeepAlive : IDisposable
+internal sealed class WasapiKeepAlive : IAsyncDisposable
 {
     private readonly AutoResetEvent _changed = new(false);
     private readonly ManualResetEvent _stop = new(false);
     private readonly object _stateLock = new();
+    private readonly ThreadStart _run;
     private Thread? _thread;
+
+    public WasapiKeepAlive() => _run = Run;
+
+    internal WasapiKeepAlive(ThreadStart run) => _run = run;
     private WasapiKeepAliveState? _lastState;
     private bool _disposed;
     private volatile bool _renderEnabled = true;
@@ -39,7 +44,7 @@ internal sealed class WasapiKeepAlive : IDisposable
         {
             _lastState = null;
         }
-        _thread = new Thread(Run)
+        _thread = new Thread(_run)
         {
             IsBackground = true,
             Name = "CapsWriter WASAPI keep-alive",
@@ -48,7 +53,7 @@ internal sealed class WasapiKeepAlive : IDisposable
         _thread.Start();
     }
 
-    public void Stop()
+    public async Task StopAsync()
     {
         Thread? thread = _thread;
         if (thread is null)
@@ -57,19 +62,19 @@ internal sealed class WasapiKeepAlive : IDisposable
         }
 
         _stop.Set();
-        thread.Join();
+        await Task.Run(() => thread.Join()).ConfigureAwait(false);
         _thread = null;
     }
 
-    public void Dispose()
+    public async ValueTask DisposeAsync()
     {
         if (_disposed)
         {
             return;
         }
 
-        Stop();
         _disposed = true;
+        await StopAsync().ConfigureAwait(false);
         _changed.Dispose();
         _stop.Dispose();
     }

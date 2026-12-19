@@ -214,7 +214,7 @@ The certificate has these deliberate properties:
   this controlled machine trust the signature.
 
 From an elevated command prompt, create or reuse the certificate, then build,
-sign, deploy to a stable ignored directory, and register both architectures:
+sign, deploy to Program Files, and register both architectures:
 
 ```text
 cd native\tsf_speech_tip
@@ -235,8 +235,18 @@ sudo native\tsf_speech_tip\register-tip.cmd
 
 The workflow configures and builds both Release architectures, runs both CTest
 suites, copies the outputs into a new unique directory under
-`installed\versions`, signs those immutable copies, registers their absolute
-paths, and verifies the x64 and x86 HKCU COM views plus the TSF language profile.
+the 64-bit Program Files directory at `CapsWriter-Offline\TSF\versions`.
+It checks directory permissions, signs both copies, and saves the prior COM and
+TIP keys under `registry-before` in that version directory. After both machine
+registrations succeed, it removes legacy COM overrides for the current user.
+It verifies HKLM and merged HKCR paths in both views and checks the current
+user's zh-CN language profile. Other users' HKCU keys are left untouched.
+Fresh x64 and x86 verifier processes each request ITfTextInputProcessor via
+CoCreateInstance and check that the expected DLL is loaded. A failure or
+15-second timeout triggers rollback. A missing previous DLL does not block
+repair. Rollback restores registry keys only and cannot recreate missing files.
+Run the verify command below as a normal user to repeat these checks without
+changing registration or switching the active profile.
 It never overwrites a loaded DLL: existing processes continue using their old
 mapping, while processes started afterward load the newly registered version.
 If signing, registration, or verification fails, the previous registry targets
@@ -246,6 +256,7 @@ Useful read-only and maintenance commands are:
 
 ```text
 uv run python native\tsf_speech_tip\manage_registration.py status
+uv run python native\tsf_speech_tip\manage_registration.py verify
 uv run python native\tsf_speech_tip\manage_registration.py install --dry-run
 uv run python native\tsf_speech_tip\manage_registration.py uninstall --dry-run
 sudo uv run python native\tsf_speech_tip\manage_registration.py uninstall

@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cassert>
+#ifdef NDEBUG
+#error DiagnosticLogTest requires active assertions
+#endif
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>

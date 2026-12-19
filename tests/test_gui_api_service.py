@@ -17,6 +17,7 @@ from src.gui_api.commands import (
 from src.gui_api.commands import (
     models as model_commands,
 )
+from src.infra.daily_input_stats import DailyInputUsage
 from src.pipeline.dictation import LastResult
 from src.provider.domain import InputMode, ModelRef
 
@@ -64,7 +65,9 @@ class _ProviderManager:
 
 def test_build_service_snapshot_is_versioned_and_content_free(channels, monkeypatch):
     monkeypatch.setattr(model_commands, "provider_manager", _ProviderManager())
-    monkeypatch.setattr(runtime, "get_today_input_usage", lambda: (1234, 120.0, 85.0))
+    monkeypatch.setattr(
+        runtime, "get_today_input_usage", lambda: DailyInputUsage(1234, 120.0, 85.0, 7)
+    )
     monkeypatch.setattr(runtime, "get_latest_audio_levels", lambda: (-30.2, -4.2))
     channels.dictation.latest = LastResult(
         metrics={
@@ -110,6 +113,7 @@ def test_build_service_snapshot_is_versioned_and_content_free(channels, monkeypa
     assert active_model["provider_id"] == "provider-a"
     assert models[0]["input_mode"] == "live_audio"
     assert snapshot["daily_input_count"] == 1234
+    assert snapshot["daily_delivery_count"] == 7
     assert snapshot["daily_audio_duration_seconds"] == 120.0
     assert snapshot["daily_submitted_audio_duration_seconds"] == 85.0
     assert snapshot["daily_input_density"] == 617.0

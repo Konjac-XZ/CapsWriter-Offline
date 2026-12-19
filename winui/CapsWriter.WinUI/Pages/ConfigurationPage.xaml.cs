@@ -28,7 +28,9 @@ public sealed partial class ConfigurationPage : Page
     private string _savedLexicon = string.Empty;
     private string? _lexiconRevision;
     private string? _pendingAsrDefault;
-    private bool _configurationReady;
+    private long _loadedGeneration;
+    private bool _ready;
+    private bool ConfigurationReady => _ready && _loadedGeneration == _client.ReadyGenerationId;
     private bool _applyingToggle;
     private bool _loading;
     private bool _loadingHistory;
@@ -71,6 +73,7 @@ public sealed partial class ConfigurationPage : Page
         _pageLifetime = new();
         _client.ContextSettingChanged += Client_ContextSettingChanged;
         _client.ConnectionStateChanged += Client_ConnectionStateChanged;
+        _client.BackendStopped += Client_BackendStopped;
         _historyRefreshTimer.Start();
         await LoadConfigurationAsync();
         await RefreshPolishHistoryAsync();
@@ -81,6 +84,7 @@ public sealed partial class ConfigurationPage : Page
         _historyRefreshTimer.Stop();
         _client.ContextSettingChanged -= Client_ContextSettingChanged;
         _client.ConnectionStateChanged -= Client_ConnectionStateChanged;
+        _client.BackendStopped -= Client_BackendStopped;
         _pageLifetime?.Cancel();
         _pageLifetime?.Dispose();
         _pageLifetime = null;
@@ -88,7 +92,7 @@ public sealed partial class ConfigurationPage : Page
 
     private void SetConfigurationReady(bool ready)
     {
-        _configurationReady = ready;
+        _ready = ready;
         AsrPromptBox.IsEnabled = ready && !string.IsNullOrWhiteSpace(_providerId);
         LlmPromptBox.IsEnabled = TranslationPromptBox.IsEnabled = ready;
         LexiconBox.IsEnabled = ready && !string.IsNullOrEmpty(_lexiconRevision);
@@ -96,10 +100,18 @@ public sealed partial class ConfigurationPage : Page
             VscodeWorkspaceToggle.IsEnabled = VisionToggle.IsEnabled = ready;
     }
 
+    private void Client_BackendStopped(object? sender, long generation) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_pageLifetime is null || generation != _loadedGeneration) return;
+            StopEditorSaveTimers();
+            SetConfigurationReady(false);
+        });
+
     private void Client_ConnectionStateChanged(object? sender, string state) =>
         DispatcherQueue.TryEnqueue(async () =>
         {
-            if (!_configurationReady && _client.IsRunning)
+            if (!ConfigurationReady && _client.ReadyGenerationId != 0)
             {
                 await LoadConfigurationAsync();
             }
@@ -113,7 +125,7 @@ public sealed partial class ConfigurationPage : Page
         }
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_configurationReady || _pageLifetime is null) return;
+            if (!ConfigurationReady || _pageLifetime is null) return;
             _applyingToggle = true;
             TextboxToggle.IsOn = change.Enabled;
             _applyingToggle = false;
@@ -126,6 +138,12 @@ public sealed partial class ConfigurationPage : Page
     private async Task LoadConfigurationAsync()
     {
         if (_loading || _pageLifetime is null) return;
+        long generation = _client.ReadyGenerationId;
+        if (generation == 0)
+        {
+            SetConfigurationReady(false);
+            return;
+        }
         CancellationToken token = _pageLifetime.Token;
         string requestId = Guid.NewGuid().ToString("N");
         Stopwatch timing = Stopwatch.StartNew();
@@ -166,7 +184,15 @@ public sealed partial class ConfigurationPage : Page
                 _configurationSaveLock.Release();
             }
             token.ThrowIfCancellationRequested();
+            if (generation != _client.ReadyGenerationId) return;
             LogStage("response_deserialized");
+            bool reconnect = _loadedGeneration != 0 && generation != _loadedGeneration;
+            string? previousProvider = _providerId;
+            string? previousRevision = _lexiconRevision;
+            ConfigurationDraft asr = new(_savedAsrPrompt, AsrPromptBox.Text);
+            ConfigurationDraft llm = new(_savedLlmPrompt, LlmPromptBox.Text);
+            ConfigurationDraft translation = new(_savedTranslationPrompt, TranslationPromptBox.Text);
+            ConfigurationDraft lexicon = new(_savedLexicon, LexiconBox.Text);
             _providerId = state.ProviderId;
             _pendingAsrDefault = null;
             AsrPromptTitle.Text = "ASR Prompt";
@@ -191,7 +217,17 @@ public sealed partial class ConfigurationPage : Page
             _savedLlmPrompt = LlmPromptBox.Text;
             _savedTranslationPrompt = TranslationPromptBox.Text;
             _savedLexicon = LexiconBox.Text;
+            _loadedGeneration = generation;
             SetConfigurationReady(true);
+            if (reconnect)
+            {
+                RestoreDraft(asr, AsrPromptBox, _asrPromptSaveTimer, $"ASR Prompt ({previousProvider})",
+                    previousProvider == _providerId);
+                RestoreDraft(llm, LlmPromptBox, _llmPromptSaveTimer, "LLM Prompt");
+                RestoreDraft(translation, TranslationPromptBox, _translationPromptSaveTimer, "Translation Prompt");
+                RestoreDraft(lexicon, LexiconBox, _lexiconSaveTimer, "用户词库",
+                    previousRevision == _lexiconRevision);
+            }
             if (LexiconBox.IsEnabled)
             {
                 StatusBar.IsOpen = false;
@@ -217,7 +253,33 @@ public sealed partial class ConfigurationPage : Page
         finally
         {
             _loading = false;
+            // A new hello may have arrived while the old read was being cancelled.
+            long current = _client.ReadyGenerationId;
+            if (_pageLifetime is not null && current != 0 && (generation != current || token.IsCancellationRequested))
+            {
+                DispatcherQueue.TryEnqueue(async () => await LoadConfigurationAsync());
+            }
         }
+    }
+
+    private void RestoreDraft(ConfigurationDraft draft, TextBox editor, DispatcherQueueTimer timer,
+        string label, bool sameTarget = true)
+    {
+        if (!draft.NeedsRecovery(editor.Text)) return;
+        if (draft.CanResume(editor.Text, sameTarget && editor.IsEnabled))
+        {
+            editor.Text = draft.Text;
+            RestartAutoSaveTimer(timer);
+            return;
+        }
+        // Keep conflicting drafts available for manual copying without submitting
+        // them against a different provider, revision, or newer server value.
+        RecoveredDrafts.Children.Add(new TextBox
+        {
+            Header = label, Text = draft.Text, IsReadOnly = true, AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap, MaxHeight = 160,
+        });
+        DraftRecovery.Visibility = Visibility.Visible;
     }
 
     private async void Reload_Click(object sender, RoutedEventArgs e) => await LoadConfigurationAsync();
@@ -249,7 +311,7 @@ public sealed partial class ConfigurationPage : Page
         DispatcherQueueTimer timer)
     {
         timer.Stop();
-        if (!_configurationReady || textBox.Text == savedText)
+        if (!ConfigurationReady || textBox.Text == savedText)
         {
             return;
         }
@@ -258,7 +320,7 @@ public sealed partial class ConfigurationPage : Page
 
     private void RestartAutoSaveTimer(DispatcherQueueTimer timer)
     {
-        if (!_configurationReady)
+        if (!ConfigurationReady)
         {
             return;
         }
@@ -359,7 +421,7 @@ public sealed partial class ConfigurationPage : Page
 
     private async void EditableTextBox_LostFocus(object sender, RoutedEventArgs e)
     {
-        if (!_configurationReady || sender is not TextBox textBox)
+        if (!ConfigurationReady || sender is not TextBox textBox)
         {
             return;
         }
@@ -468,7 +530,7 @@ public sealed partial class ConfigurationPage : Page
 
     private async Task SaveAsrPromptAsync()
     {
-        if (!_configurationReady) return;
+        if (!ConfigurationReady) return;
         string text = AsrPromptBox.Text;
         if (text == _savedAsrPrompt)
         {
@@ -480,9 +542,11 @@ public sealed partial class ConfigurationPage : Page
             ShowStatus("当前没有可保存 Prompt 的转录服务商", InfoBarSeverity.Warning);
             return;
         }
+        long generation = _loadedGeneration;
         await _configurationSaveLock.WaitAsync();
         try
         {
+            if (!ConfigurationReady || generation != _loadedGeneration) return;
             if (text == _savedAsrPrompt || text != AsrPromptBox.Text)
             {
                 return;
@@ -517,13 +581,15 @@ public sealed partial class ConfigurationPage : Page
     private async Task SaveLlmPromptAsync()
     {
         string text = LlmPromptBox.Text;
-        if (!_configurationReady || text == _savedLlmPrompt)
+        if (!ConfigurationReady || text == _savedLlmPrompt)
         {
             return;
         }
+        long generation = _loadedGeneration;
         await _configurationSaveLock.WaitAsync();
         try
         {
+            if (!ConfigurationReady || generation != _loadedGeneration) return;
             if (text == _savedLlmPrompt || text != LlmPromptBox.Text)
             {
                 return;
@@ -553,13 +619,15 @@ public sealed partial class ConfigurationPage : Page
     private async Task SaveTranslationPromptAsync()
     {
         string text = TranslationPromptBox.Text;
-        if (!_configurationReady || text == _savedTranslationPrompt)
+        if (!ConfigurationReady || text == _savedTranslationPrompt)
         {
             return;
         }
+        long generation = _loadedGeneration;
         await _configurationSaveLock.WaitAsync();
         try
         {
+            if (!ConfigurationReady || generation != _loadedGeneration) return;
             if (text == _savedTranslationPrompt || text != TranslationPromptBox.Text)
             {
                 return;
@@ -588,7 +656,7 @@ public sealed partial class ConfigurationPage : Page
 
     private async void ContextToggle_Toggled(object sender, RoutedEventArgs e)
     {
-        if (!_configurationReady || _applyingToggle || sender is not ToggleSwitch toggle)
+        if (!ConfigurationReady || _applyingToggle || sender is not ToggleSwitch toggle)
         {
             return;
         }
@@ -601,6 +669,7 @@ public sealed partial class ConfigurationPage : Page
                     : ReferenceEquals(toggle, VscodeWorkspaceToggle)
                         ? "vscode_workspace"
                         : "vision";
+        long generation = _loadedGeneration;
         bool requested = toggle.IsOn;
         _client.ReportLocalLog(
             $"上下文设置请求：{name}={requested}",
@@ -611,6 +680,7 @@ public sealed partial class ConfigurationPage : Page
             System.Text.Json.JsonElement result = await _client.SetContextSettingAsync(
                 name,
                 requested);
+            if (!ConfigurationReady || generation != _loadedGeneration) return;
             if (!result.TryGetProperty("enabled", out System.Text.Json.JsonElement value)
                 || value.ValueKind is not System.Text.Json.JsonValueKind.True
                     and not System.Text.Json.JsonValueKind.False)
@@ -635,12 +705,13 @@ public sealed partial class ConfigurationPage : Page
         }
         catch (Exception exception)
         {
+            if (!ConfigurationReady || generation != _loadedGeneration) return;
             string eventId = _client.ReportLocalException(
                 "configuration.context_apply_failed",
                 $"上下文设置失败：{name}={requested}",
                 exception);
             ShowStatus($"保存上下文设置失败（事件 {eventId}）", InfoBarSeverity.Error);
-            if (_configurationReady && toggle.IsOn == requested)
+            if (ConfigurationReady && toggle.IsOn == requested)
             {
                 _applyingToggle = true;
                 toggle.IsOn = !requested;
@@ -662,13 +733,15 @@ public sealed partial class ConfigurationPage : Page
     private async Task SaveLexiconAsync()
     {
         string text = LexiconBox.Text;
-        if (!_configurationReady || text == _savedLexicon)
+        if (!ConfigurationReady || text == _savedLexicon)
         {
             return;
         }
+        long generation = _loadedGeneration;
         await _configurationSaveLock.WaitAsync();
         try
         {
+            if (!ConfigurationReady || generation != _loadedGeneration) return;
             if (text == _savedLexicon || text != LexiconBox.Text || string.IsNullOrEmpty(_lexiconRevision))
             {
                 return;

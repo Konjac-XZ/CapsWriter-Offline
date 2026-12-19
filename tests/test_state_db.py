@@ -59,6 +59,7 @@ def test_app_state_round_trip_and_schema_initialization(monkeypatch, tmp_path: P
     assert "polish_history_context_json" in finalized_columns
     assert "polish_history_context_json" in correction_columns
     assert "audio_duration_seconds" in daily_input_columns
+    assert "delivery_count" in daily_input_columns
     assert "submitted_audio_duration_seconds" in daily_input_columns
 
 
@@ -89,14 +90,14 @@ def test_daily_duration_upgrade_preserves_original_total(monkeypatch, tmp_path: 
         daily_input_stats, "state_file_path", lambda: tmp_path / "old.json"
     )
     today = date(2026, 11, 7)
-    assert daily_input_stats.get_today_input_usage(today=today) == (100, 60.0, 0.0)
+    assert daily_input_stats.get_today_input_usage(today=today) == (100, 60.0, 0.0, 0)
     daily_input_stats.record_input_characters(
         "新增",
         audio_duration_seconds=6.0,
         submitted_audio_duration_seconds=1.0,
         today=today,
     )
-    assert daily_input_stats.get_today_input_usage(today=today) == (102, 66.0, 1.0)
+    assert daily_input_stats.get_today_input_usage(today=today) == (102, 66.0, 1.0, 1)
 
 
 def test_schema_upgrade_protects_existing_manual_only_preferences(

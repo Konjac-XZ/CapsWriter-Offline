@@ -107,7 +107,7 @@ def test_real_sqlite_lock_cannot_block_the_next_delivery(
 
     monkeypatch.setattr(state_db, "database_path", lambda: tmp_path / "effects.db")
     monkeypatch.setattr(daily_input_stats, "_migrate_legacy_daily_input", lambda: None)
-    monkeypatch.setattr(daily_input_stats, "_last_known_counts", {})
+    monkeypatch.setattr(daily_input_stats, "_last_known_usage", {})
     entered = threading.Event()
     threads = []
 
@@ -135,12 +135,10 @@ def test_real_sqlite_lock_cannot_block_the_next_delivery(
                 finally:
                     db.rollback()
                 await h.finish()
-                assert (
-                    db.execute(
-                        "SELECT character_count FROM daily_input_stats"
-                    ).fetchone()[0]
-                    == 2
-                )
+                row = db.execute(
+                    "SELECT character_count, delivery_count FROM daily_input_stats"
+                ).fetchone()
+                assert tuple(row) == (2, 2)
                 assert len(threads) == 2
 
     asyncio.run(run())

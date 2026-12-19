@@ -19,7 +19,7 @@ public enum BluetoothRemoteAction
     Escape,
 }
 
-public sealed class BluetoothRemoteService : IDisposable
+public sealed class BluetoothRemoteService : IAsyncDisposable
 {
     private const string EnabledSetting = "bluetooth_remote.enabled";
     private const string KeepAliveSetting = "bluetooth_remote.keep_alive_enabled";
@@ -226,7 +226,25 @@ public sealed class BluetoothRemoteService : IDisposable
         StateChanged?.Invoke();
     }
 
-    public void SetKeepAliveEnabled(bool enabled)
+    private readonly SemaphoreSlim _keepAliveGate = new(1, 1);
+
+    public async Task SetKeepAliveEnabledAsync(bool? enabled = null)
+    {
+        await _keepAliveGate.WaitAsync();
+        try
+        {
+            if (!_disposed)
+            {
+                await ApplyKeepAliveEnabledAsync(enabled ?? !KeepAliveEnabled);
+            }
+        }
+        finally
+        {
+            _keepAliveGate.Release();
+        }
+    }
+
+    private async Task ApplyKeepAliveEnabledAsync(bool enabled)
     {
         if (KeepAliveEnabled == enabled)
         {
@@ -242,7 +260,7 @@ public sealed class BluetoothRemoteService : IDisposable
             }
             else
             {
-                _keepAlive.Stop();
+                await _keepAlive.StopAsync();
                 DisposePlayer();
             }
         }
@@ -272,7 +290,7 @@ public sealed class BluetoothRemoteService : IDisposable
         }
     }
 
-    public void Dispose()
+    public async ValueTask DisposeAsync()
     {
         if (_disposed)
         {
@@ -281,10 +299,18 @@ public sealed class BluetoothRemoteService : IDisposable
 
         _disposed = true;
         _deviceInventory.Dispose();
-        DisposePlayer();
         _keepAlive.StateChanged -= KeepAlive_StateChanged;
         _keepAlive.OutputDeviceChanged -= _reconnectGuard.Suppress;
-        _keepAlive.Dispose();
+        await _keepAliveGate.WaitAsync();
+        try
+        {
+            DisposePlayer();
+            await _keepAlive.DisposeAsync();
+        }
+        finally
+        {
+            _keepAliveGate.Release();
+        }
     }
 
     public static void RunSelfTest()

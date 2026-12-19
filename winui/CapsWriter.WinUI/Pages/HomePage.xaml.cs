@@ -24,7 +24,7 @@ public sealed partial class HomePage : Page
     private bool _applyingSnapshot;
     private bool _constraintDirty;
     private int _constraintVersion;
-    private int _logVersion;
+    private int _logRefreshQueued;
     private int _modelVersion;
     private int _inputVersion;
     private string? _lastSnapshotConstraint;
@@ -90,10 +90,7 @@ public sealed partial class HomePage : Page
         UpdateConnectionState();
         SetPlaybackState(_audioPlayer.IsPlaying);
         LogEntries.Clear();
-        foreach (LogEntry entry in _client.RecentLogs)
-        {
-            AddLogEntry(entry);
-        }
+        RefreshLogs();
         // Navigation always resumes following after the restored logs are laid out.
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, ResumeLogFollowing);
         if (_client.LastSnapshot is { } snapshot)
@@ -120,19 +117,21 @@ public sealed partial class HomePage : Page
         _audioPlayer.PlaybackStateChanged -= AudioPlayer_PlaybackStateChanged;
         _audioPlayer.PlaybackFailed -= AudioPlayer_PlaybackFailed;
         _subscribed = false;
-        _logVersion++;
     }
 
     private void Client_LogReceived(object? sender, LogEntry entry)
     {
-        int version = Volatile.Read(ref _logVersion);
-        DispatcherQueue.TryEnqueue(() =>
+        // The client owns the bounded queue. Notifications are wakeups only:
+        // a callback racing with Page_Loaded must not replay the same entry.
+        if (Interlocked.Exchange(ref _logRefreshQueued, 1) != 0) return;
+        if (!DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
-            if (_subscribed && version == _logVersion)
-            {
-                AddLogEntry(entry);
-            }
-        });
+            Interlocked.Exchange(ref _logRefreshQueued, 0);
+            if (_subscribed) RefreshLogs();
+        }))
+        {
+            Interlocked.Exchange(ref _logRefreshQueued, 0);
+        }
     }
 
     private void Client_SnapshotReceived(object? sender, ServiceSnapshot snapshot) =>
@@ -167,19 +166,15 @@ public sealed partial class HomePage : Page
         DispatcherQueue.TryEnqueue(() =>
             _client.ReportLocalLog($"播放失败：{message}", "ERROR", "audio.playback_failed"));
 
-    private void AddLogEntry(LogEntry entry)
+    private void RefreshLogs()
     {
-        // Recheck on the UI thread in case the threshold changed while this
-        // entry was waiting in DispatcherQueue.
-        if (!_client.IsGuiLogEnabled(entry.Level))
+        var (reset, items) = _client.ReadLogsAfter(LogEntries.Count == 0 ? null : LogEntries[^1]);
+        if (reset) LogEntries.Clear();
+        foreach (LogEntry entry in items)
         {
-            return;
+            if (LogEntries.Count >= 500) LogEntries.RemoveAt(0);
+            LogEntries.Add(entry);
         }
-        if (LogEntries.Count >= 500)
-        {
-            LogEntries.RemoveAt(0);
-        }
-        LogEntries.Add(entry);
     }
 
     private void LogList_Loaded(object sender, RoutedEventArgs e)
@@ -277,8 +272,8 @@ public sealed partial class HomePage : Page
             SelectInputDevice(selectedInputId, snapshot.ActiveInputDeviceName);
             ApplyRecognitionMode(snapshot.ActiveModel);
             SetDailyInputCount(snapshot.DailyInputCount);
+            DailyDeliveryCountText.Text = $"{Math.Max(0, snapshot.DailyDeliveryCount):N0} 次";
             DailyDurationText.Text = FormatDuration(snapshot.DailyAudioDurationSeconds);
-            DailySubmittedDurationText.Text = FormatDuration(snapshot.DailySubmittedAudioDurationSeconds);
             DailyDensityText.Text = FormatDensity(snapshot.DailyInputDensity);
             AverageLevelText.Text = FormatAudioLevel(snapshot.LatestAudioLevels.AverageDbfs);
             PeakLevelText.Text = FormatAudioLevel(snapshot.LatestAudioLevels.PeakDbfs);
@@ -506,7 +501,6 @@ public sealed partial class HomePage : Page
     private void ClearLog()
     {
         _client.ClearLogs();
-        _logVersion++;
         LogEntries.Clear();
         if (LogList.ItemsPanelRoot is ItemsStackPanel panel)
         {

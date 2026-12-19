@@ -10,7 +10,7 @@ import threading
 import time
 from datetime import date
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 from src.infra.runtime_logging import application_data_directory, log_exception
 from src.infra import state_db
@@ -20,34 +20,38 @@ from src.infra.text_count import count_input_units
 STATE_DIRECTORY_NAME = "State"
 STATE_FILE_NAME = "daily_input.json"
 _LOGGER = logging.getLogger("capswriter.usage")
-_last_known_counts: dict[str, int] = {}
-_last_known_durations: dict[str, float] = {}
-_last_known_submitted_durations: dict[str, float] = {}
-_last_known_counts_lock = threading.Lock()
 
 
-def _remember_count(day: str, count: int) -> int:
-    safe_count = max(0, int(count))
-    with _last_known_counts_lock:
-        _last_known_counts[day] = safe_count
-    return safe_count
+class DailyInputUsage(NamedTuple):
+    character_count: int = 0
+    audio_duration_seconds: float = 0.0
+    submitted_audio_duration_seconds: float = 0.0
+    delivery_count: int = 0
 
 
-def _last_known_count(day: str) -> int | None:
-    with _last_known_counts_lock:
-        return _last_known_counts.get(day)
+_last_known_usage: dict[str, DailyInputUsage] = {}
+_usage_lock = threading.Lock()
 
 
-def _remember_duration(day: str, duration: float) -> float:
-    safe_duration = max(0.0, float(duration))
-    with _last_known_counts_lock:
-        _last_known_durations[day] = safe_duration
-    return safe_duration
+def _remember_usage(day: str, usage: DailyInputUsage) -> None:
+    with _usage_lock:
+        _last_known_usage[day] = usage
 
 
-def _last_known_duration(day: str) -> float | None:
-    with _last_known_counts_lock:
-        return _last_known_durations.get(day)
+def _last_usage(day: str) -> DailyInputUsage | None:
+    with _usage_lock:
+        return _last_known_usage.get(day)
+
+
+def _usage_from_row(row: sqlite3.Row | None) -> DailyInputUsage:
+    if row is None:
+        return DailyInputUsage()
+    return DailyInputUsage(
+        max(0, int(row["character_count"])),
+        max(0.0, float(row["audio_duration_seconds"])),
+        max(0.0, float(row["submitted_audio_duration_seconds"])),
+        max(0, int(row["delivery_count"])),
+    )
 
 
 class InfoLogger(Protocol):
@@ -98,39 +102,23 @@ def _migrate_legacy_daily_input() -> None:
             pass
 
 
-def get_today_input_usage(
-    *, today: date | None = None
-) -> tuple[int, float, float] | None:
-    """Return today's delivered input count, original and submitted durations."""
+def get_today_input_usage(*, today: date | None = None) -> DailyInputUsage | None:
+    """Return the totals for successful deliveries on the local calendar day."""
     current_day = (today or date.today()).isoformat()
     try:
         _migrate_legacy_daily_input()
         with state_db.connection() as database:
             row = database.execute(
                 "SELECT character_count, audio_duration_seconds, "
-                "submitted_audio_duration_seconds "
+                "submitted_audio_duration_seconds, delivery_count "
                 "FROM daily_input_stats WHERE day = ?",
                 (current_day,),
             ).fetchone()
-        count = _remember_count(
-            current_day,
-            int(row["character_count"]) if row is not None else 0,
-        )
-        duration = _remember_duration(
-            current_day,
-            float(row["audio_duration_seconds"]) if row is not None else 0.0,
-        )
-        submitted_duration = (
-            float(row["submitted_audio_duration_seconds"]) if row is not None else 0.0
-        )
-        with _last_known_counts_lock:
-            _last_known_submitted_durations[current_day] = submitted_duration
-        return count, duration, submitted_duration
+        usage = _usage_from_row(row)
+        _remember_usage(current_day, usage)
+        return usage
     except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
-        fallback_count = _last_known_count(current_day)
-        fallback_duration = _last_known_duration(current_day)
-        with _last_known_counts_lock:
-            fallback_submitted = _last_known_submitted_durations.get(current_day)
+        fallback = _last_usage(current_day)
         log_exception(
             _LOGGER,
             "WARNING",
@@ -138,15 +126,9 @@ def get_today_input_usage(
             "读取今日输入统计失败，保留最近已知计数",
             exc,
             day=current_day,
-            last_known_count=fallback_count,
+            last_known_count=fallback.character_count if fallback else None,
         )
-        if (
-            fallback_count is None
-            or fallback_duration is None
-            or fallback_submitted is None
-        ):
-            return None
-        return fallback_count, fallback_duration, fallback_submitted
+        return fallback
 
 
 def get_today_input_stats(*, today: date | None = None) -> tuple[int, float] | None:
@@ -194,7 +176,7 @@ def record_input_characters(
         if math.isfinite(submitted_duration) and submitted_duration > 0
         else 0.0
     )
-    fallback_count = _last_known_count(current_day)
+    previous = _last_usage(current_day)
     try:
         _migrate_legacy_daily_input()
         interval = max(1, int(log_interval))
@@ -202,32 +184,30 @@ def record_input_characters(
             database.execute("BEGIN IMMEDIATE")
             row = database.execute(
                 "SELECT character_count, last_logged_count, audio_duration_seconds, "
-                "submitted_audio_duration_seconds "
+                "submitted_audio_duration_seconds, delivery_count "
                 "FROM daily_input_stats "
                 "WHERE day = ?",
                 (current_day,),
             ).fetchone()
-            previous_count = int(row["character_count"]) if row is not None else 0
-            fallback_count = previous_count
+            previous = _usage_from_row(row)
             previous_logged_count = (
                 int(row["last_logged_count"]) if row is not None else 0
             )
-            previous_duration = (
-                float(row["audio_duration_seconds"]) if row is not None else 0.0
+            count = previous.character_count + added_count
+            usage = DailyInputUsage(
+                count,
+                previous.audio_duration_seconds + added_duration,
+                previous.submitted_audio_duration_seconds + added_submitted_duration,
+                previous.delivery_count + 1,
             )
-            count = previous_count + added_count
-            duration = previous_duration + added_duration
-            submitted_duration = (
-                float(row["submitted_audio_duration_seconds"])
-                if row is not None
-                else 0.0
-            ) + added_submitted_duration
             last_logged_count = (count // interval) * interval
             database.execute(
                 "INSERT INTO daily_input_stats"
                 "(day, character_count, last_logged_count, "
-                "audio_duration_seconds, submitted_audio_duration_seconds, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET "
+                "audio_duration_seconds, submitted_audio_duration_seconds, "
+                "delivery_count, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET "
+                "delivery_count=excluded.delivery_count, "
                 "character_count=excluded.character_count, "
                 "last_logged_count=excluded.last_logged_count, "
                 "audio_duration_seconds=excluded.audio_duration_seconds, "
@@ -237,15 +217,15 @@ def record_input_characters(
                     current_day,
                     count,
                     max(previous_logged_count, last_logged_count),
-                    duration,
-                    submitted_duration,
+                    usage.audio_duration_seconds,
+                    usage.submitted_audio_duration_seconds,
+                    usage.delivery_count,
                     time.time(),
                 ),
             )
             database.commit()
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
-        if fallback_count is not None:
-            fallback_count = _remember_count(current_day, fallback_count)
+        fallback_count = previous.character_count if previous else None
         log_exception(
             _LOGGER,
             "WARNING",
@@ -258,10 +238,7 @@ def record_input_characters(
         )
         return fallback_count
 
-    _remember_count(current_day, count)
-    _remember_duration(current_day, duration)
-    with _last_known_counts_lock:
-        _last_known_submitted_durations[current_day] = submitted_duration
+    _remember_usage(current_day, usage)
 
     if last_logged_count > previous_logged_count:
         event_logger = logger or logging.getLogger("capswriter.usage")

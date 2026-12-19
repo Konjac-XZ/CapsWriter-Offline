@@ -103,9 +103,17 @@ def test_fallback_timing_uses_local_ticks_and_preserves_provider_timestamps(
         log = Mock()
         monkeypatch.setattr(final_text, "log_event", log)
         monkeypatch.setattr(final_text, "time", SimpleNamespace(monotonic=lambda: 5))
+        processing.polish_elapsed = 1.0
         processing._log_timing()
+        assert log.call_args.args[3] == "总耗时：3.00s = 2.00s + 1.00s"
         assert log.call_args.kwargs["asr_elapsed_ms"] == 2000
         assert log.call_args.kwargs["total_elapsed_ms"] == 3000
+
+        processing.translation_requested = True
+        processing.translation = Mock(elapsed=0.25)
+        processing.polish_elapsed = 0.75
+        processing._log_timing()
+        assert log.call_args.args[3] == "总耗时：3.00s = 2.00s + 0.75s + 0.25s"
 
     asyncio.run(run())
 

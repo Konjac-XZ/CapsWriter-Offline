@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import uuid
+from dataclasses import replace
 
 import pytest
 
@@ -9,6 +10,8 @@ from src.pipeline.dictation import DictationTask
 from src.transcribe.events import RecordingMode
 
 from src.infra.runtime_logging import TRACE_LEVEL
+from src.polish.active_textbox_state import ActiveTextBoxState
+from src.tsf_ipc import chatgpt_prediction
 from src.polish.workspace_symbols import (
     WORKSPACE_SYMBOL_CACHE,
     WorkspaceSymbolContext,
@@ -604,6 +607,146 @@ def enable_bridge(monkeypatch):
     monkeypatch.setattr(
         "src.tsf_ipc.bridge.Config.tsf_speech_tip_ack_timeout_ms", 25, raising=False
     )
+
+
+class PredictionBroker(ReconnectingBroker):
+    def __init__(self):
+        super().__init__()
+        self.process_name = "RoxyChrome.exe"
+        self.response_text = encode_context_snapshot("下一条消息💬", "", "\ufffc\n\n")
+
+    async def acquire(self, frame, timeout):
+        reply = await super().acquire(frame, timeout)
+        return replace(reply, frame=replace(reply.frame, text=self.response_text))
+
+    async def request(self, frame, timeout, *, client_handle=None, **kwargs):
+        reply = await super().request(frame, timeout, client_handle=client_handle)
+        return replace(reply, client_handle=client_handle) if reply else None
+
+
+@pytest.fixture
+def prediction_editor(enable_bridge, monkeypatch):
+    broker = PredictionBroker()
+    target = _InputTarget(broker.process_id, 10, 11)
+    editor = ActiveTextBoxState(
+        source="uia",
+        process_id=target.process_id,
+        control_name="Work with ChatGPT",
+        control_class_name="ProseMirror ProseMirror-focused",
+        has_keyboard_focus=True,
+        is_enabled=True,
+        is_password=False,
+    )
+    notifications = []
+    monkeypatch.setattr("src.tsf_ipc.bridge._foreground_target", lambda: target)
+    monkeypatch.setattr(chatgpt_prediction, "get_active_textbox_state", lambda: editor)
+    monkeypatch.setattr(
+        chatgpt_prediction,
+        "notify_ime_start",
+        lambda hwnd: notifications.append((hwnd, len(broker.frames))) or True,
+    )
+    return broker, editor, notifications
+
+
+@pytest.mark.parametrize("suffix", ["\ufffc\n", "\ufffc\n\n"])
+def test_prediction_hidden_only_before_first_preview(prediction_editor, suffix):
+    broker, _, notifications = prediction_editor
+    broker.response_text = encode_context_snapshot("下一条消息💬", "", suffix)
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def exercise():
+        snapshot = await bridge.query_context()
+        assert snapshot and snapshot.text == "" and not notifications
+        assert (
+            snapshot.caret_offset
+            == snapshot.selection_start
+            == snapshot.selection_end
+            == 0
+        )
+        assert await bridge.begin_or_revise("t", "第一版")
+        assert await bridge.begin_or_revise("t", "第二版")
+        assert await bridge.commit("t")
+
+    asyncio.run(exercise())
+    assert notifications == [(11, 3)]
+    assert [f.operation for f in broker.frames] == [
+        Operation.QUERY_CONTEXT,
+        Operation.QUERY_CONTEXT,
+        Operation.QUERY_CONTEXT,
+        Operation.BEGIN,
+        Operation.REVISE,
+        Operation.COMMIT,
+    ]
+    assert broker.client_handles == [77] * 4
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"control_name": "Other editor"},
+        {"control_class_name": "Other"},
+        {"process_id": 99},
+        {"has_keyboard_focus": False},
+        {"is_password": None},
+        {"is_password": True},
+        {"is_enabled": False},
+    ],
+)
+def test_other_controls_keep_context_and_no_key(
+    prediction_editor, monkeypatch, changes
+):
+    broker, editor, notifications = prediction_editor
+    monkeypatch.setattr(
+        chatgpt_prediction,
+        "get_active_textbox_state",
+        lambda: replace(editor, **changes),
+    )
+    bridge = TsfSpeechTipBridge(broker)
+    snapshot = asyncio.run(bridge.query_context())
+    assert snapshot and snapshot.text == "下一条消息💬\ufffc\n\n"
+    assert asyncio.run(bridge.begin_or_revise("t", "预览"))
+    assert not notifications
+
+
+@pytest.mark.parametrize("change", ["focus", "pipe", "contents", "restart"])
+def test_prediction_target_changed_blocks_key_preview_and_paste(
+    prediction_editor, monkeypatch, change
+):
+    broker, _, notifications = prediction_editor
+    bridge = TsfSpeechTipBridge(broker)
+
+    async def switch(process_id):
+        if change == "focus":
+            monkeypatch.setattr("src.tsf_ipc.bridge._foreground_target", lambda: None)
+        elif change == "pipe":
+            broker.connection += 1
+        elif change == "restart":
+            bridge.stop()
+        else:
+            broker.response_text = encode_context_snapshot("别的输入框", "", "\n")
+        return True
+
+    monkeypatch.setattr(chatgpt_prediction, "focused_chatgpt_composer", switch)
+    assert not asyncio.run(bridge.begin_or_revise("t", "预览"))
+    assert not asyncio.run(bridge.begin_or_revise("t", "再试"))
+    assert not notifications and not bridge.can_fallback_to_foreground("t")
+    assert all(f.operation == Operation.QUERY_CONTEXT for f in broker.frames)
+
+
+@pytest.mark.parametrize(
+    "prefix,selection,suffix,process",
+    [
+        ("", "", "\ufffc\n\n", "chrome.exe"),
+        ("草稿", "", "\n\n", "RoxyChrome.exe"),
+        ("草稿", "选区", "\ufffc\n\n", "msedge.exe"),
+        ("草稿", "", "\ufffc\n\n", "ChatGPT.exe"),
+        ("附件\ufffc", "", "\ufffc\n\n", "chrome.exe"),
+        ("首段\n次段", "", "\ufffc\n\n", "chrome.exe"),
+    ],
+)
+def test_prediction_shape_excludes_normal_content(prefix, selection, suffix, process):
+    payload = encode_context_snapshot(prefix, selection, suffix)
+    assert not chatgpt_prediction.has_prediction_shape(payload, 222, process)
 
 
 def test_bridge_sends_full_text_revisions_then_commits(enable_bridge):

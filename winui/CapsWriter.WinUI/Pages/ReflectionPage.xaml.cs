@@ -14,7 +14,8 @@ public sealed partial class ReflectionPage : Page
     private const int RulePageSize = 20;
     private readonly PythonServiceClient _client;
     private readonly DispatcherQueueTimer _ruleSearchTimer;
-    private IReadOnlyList<LearnedRuleState> _allRules = [];
+    private readonly HashSet<int> _loadedRuleIds = [];
+    private int _nextRuleOffset;
     private ScrollViewer? _rulesScrollViewer;
     private int _filteredRuleTotal;
     private bool _ruleControlsReady;
@@ -151,7 +152,7 @@ public sealed partial class ReflectionPage : Page
             {
                 _ruleRefreshPending = false;
                 int requestedCount = LearnedRuleRefreshPolicy.GetRequestCount(
-                    _allRules.Count,
+                    Rules.Count,
                     RulePageSize);
                 bool refreshed = await LoadRulesAsync(
                     requestedCount,
@@ -294,7 +295,7 @@ public sealed partial class ReflectionPage : Page
                 }
                 if (savedEdits)
                 {
-                    await LoadRulesAsync(Math.Max(RulePageSize, _allRules.Count));
+                    await LoadRulesAsync(Math.Max(RulePageSize, Rules.Count));
                     continue;
                 }
                 if (choice == ContentDialogResult.None)
@@ -305,7 +306,7 @@ public sealed partial class ReflectionPage : Page
                 string action = choice == ContentDialogResult.Primary
                     ? "use_new" : "keep_old";
                 await _client.ResolveRuleConflictAsync(conflict.NewRule.Id, action);
-                await LoadRulesAsync(Math.Max(RulePageSize, _allRules.Count));
+                await LoadRulesAsync(Math.Max(RulePageSize, Rules.Count));
             }
         }
         catch (Exception exception)
@@ -626,7 +627,7 @@ public sealed partial class ReflectionPage : Page
         try
         {
             await operation();
-            await LoadRulesAsync(Math.Max(RulePageSize, _allRules.Count));
+            await LoadRulesAsync(Math.Max(RulePageSize, Rules.Count));
         }
         catch (Exception exception)
         {
@@ -662,7 +663,7 @@ public sealed partial class ReflectionPage : Page
         {
             return null;
         }
-        return _allRules.FirstOrDefault(rule => rule.Id == id);
+        return Rules.FirstOrDefault(rule => rule.Id == id);
     }
 
     private static List<string> ParseLines(string text) =>
@@ -708,20 +709,20 @@ public sealed partial class ReflectionPage : Page
             {
                 return false;
             }
+            IReadOnlyList<LearnedRuleState> target = result.Items;
             if (preserveLoadedPrefix)
             {
                 int retainedCount = LearnedRuleRefreshPolicy.GetRetainedPrefixCount(
-                    _allRules.Select(rule => rule.Id).ToList(),
+                    Rules.Select(rule => rule.Id).ToList(),
                     result.Items.Select(rule => rule.Id).ToList(),
                     RulePageSize);
-                _allRules = result.Items.Take(retainedCount).ToList();
-            }
-            else
-            {
-                _allRules = result.Items;
+                target = result.Items.Take(retainedCount).ToList();
             }
             _filteredRuleTotal = result.FilteredTotal;
-            SynchronizeRules(_allRules);
+            _nextRuleOffset = target.Count;
+            _loadedRuleIds.Clear();
+            _loadedRuleIds.UnionWith(target.Select(rule => rule.Id));
+            UiListUpdates.ReplaceChanged(Rules, target, RuleEquals);
             UpdateRuleListState();
             RuleText.Text = result.Total.ToString();
             return true;
@@ -739,7 +740,8 @@ public sealed partial class ReflectionPage : Page
             {
                 return false;
             }
-            _allRules = [];
+            _loadedRuleIds.Clear();
+            _nextRuleOffset = 0;
             _filteredRuleTotal = 0;
             Rules.Clear();
             DisplayedRuleCountText.Text = string.Empty;
@@ -833,7 +835,7 @@ public sealed partial class ReflectionPage : Page
 
     private async Task LoadNextRulePageAsync()
     {
-        if (_loadingRules || _allRules.Count >= _filteredRuleTotal)
+        if (_loadingRules || _nextRuleOffset >= _filteredRuleTotal)
         {
             return;
         }
@@ -845,17 +847,17 @@ public sealed partial class ReflectionPage : Page
         {
             LearnedRulesResult result = await _client.GetLearnedRulesAsync(
                 RulePageSize,
-                _allRules.Count,
+                _nextRuleOffset,
                 "all",
                 SelectedTag(ReviewFilter, "unreviewed"),
                 SelectedTag(RuleSort, "updated_desc"),
                 RuleSearchBox.Text.Trim());
-            _allRules = _allRules
-                .Concat(result.Items)
-                .DistinctBy(rule => rule.Id)
-                .ToList();
             _filteredRuleTotal = result.FilteredTotal;
-            SynchronizeRules(_allRules);
+            _nextRuleOffset = result.Items.Count == 0 ? _filteredRuleTotal : _nextRuleOffset + result.Items.Count;
+            foreach (LearnedRuleState rule in result.Items)
+            {
+                if (_loadedRuleIds.Add(rule.Id)) Rules.Add(rule);
+            }
             UpdateRuleListState();
             RuleText.Text = result.Total.ToString();
         }
@@ -933,45 +935,6 @@ public sealed partial class ReflectionPage : Page
             }
         }
         return null;
-    }
-
-    private void SynchronizeRules(IReadOnlyList<LearnedRuleState> target)
-    {
-        HashSet<int> targetIds = target.Select(rule => rule.Id).ToHashSet();
-        for (int index = Rules.Count - 1; index >= 0; index--)
-        {
-            if (!targetIds.Contains(Rules[index].Id))
-            {
-                Rules.RemoveAt(index);
-            }
-        }
-
-        for (int targetIndex = 0; targetIndex < target.Count; targetIndex++)
-        {
-            LearnedRuleState targetRule = target[targetIndex];
-            int currentIndex = -1;
-            for (int index = targetIndex; index < Rules.Count; index++)
-            {
-                if (Rules[index].Id == targetRule.Id)
-                {
-                    currentIndex = index;
-                    break;
-                }
-            }
-            if (currentIndex < 0)
-            {
-                Rules.Insert(targetIndex, targetRule);
-                continue;
-            }
-            if (currentIndex != targetIndex)
-            {
-                Rules.Move(currentIndex, targetIndex);
-            }
-            if (!RuleEquals(Rules[targetIndex], targetRule))
-            {
-                Rules[targetIndex] = targetRule;
-            }
-        }
     }
 
     private static bool RuleEquals(

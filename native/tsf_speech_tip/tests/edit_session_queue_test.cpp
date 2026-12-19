@@ -8,6 +8,7 @@
 #include "edit_session_policy.h"
 #include "edit_session_watchdog.h"
 #include "pipe_recovery_state.h"
+#include "pipe_inbox.h"
 
 using caps_writer::tsf::EditSessionQueue;
 using caps_writer::tsf::EditSessionWatchdogState;
@@ -33,6 +34,54 @@ Frame MakeFrame(
     frame.header.session_id = session;
     frame.header.revision = revision;
     return frame;
+}
+
+void TestReceiveBudgetAndDisconnect() {
+    using namespace caps_writer::tsf;
+    EditSessionQueue queue;
+    Frame revision = MakeFrame(Operation::Revise, {1}, 1);
+    revision.text = L"1234";
+    const auto budget = revision.text.size() * sizeof(wchar_t);
+    queue.Push(revision);
+    revision.header.revision++;
+    Check(queue.CanPush(revision, 1, budget), "replacement incorrectly charged twice");
+    revision.text += L"5";
+    Check(!queue.CanPush(revision, 1, budget), "oversized revision admitted");
+    revision.header.operation = static_cast<std::uint16_t>(Operation::Commit);
+    Check(!queue.CanPush(revision, 1, 100), "frame count exceeded");
+    queue.StartNext();
+    Check(queue.CanPush(revision, 1, 100), "dequeue did not release budget");
+
+    PipeInbox inbox;
+    ReceivedFrame incoming{MakeFrame(Operation::Revise, {1}, 1)};
+    bool wake = false;
+    std::optional<ReceivedFrame> stale;
+    Check(inbox.Push(incoming, wake, stale) && wake && !stale, "missing first wake");
+    incoming.header.revision++;
+    Check(inbox.Push(incoming, wake, stale) && !wake && stale &&
+          stale->header.revision == 1, "revision did not coalesce before dispatch");
+    // No message delivered before reconnect. The next wake must carry recovery first.
+    inbox.Disconnect();
+    incoming.header.revision++;
+    Check(inbox.Push(incoming, wake, stale) && !stale, "old frame crossed reconnect");
+    const auto boundary = inbox.Take();
+    Check(boundary.disconnected && !boundary.frame && boundary.generation == 1,
+          "lost disconnect boundary");
+    const auto delivered = inbox.Take();
+    Check(delivered.frame && delivered.frame->header.revision == 3 &&
+          delivered.generation == boundary.generation, "wrong replacement frame");
+    Check(!inbox.Take().frame, "unread old frame survived");
+    Check(inbox.Push(incoming, wake, stale) && wake, "wake did not rearm");
+}
+
+void TestFocusBinding() {
+    using caps_writer::tsf::CanBeginAtFocus;
+    HWND first = reinterpret_cast<HWND>(static_cast<UINT_PTR>(1));
+    HWND second = reinterpret_cast<HWND>(static_cast<UINT_PTR>(2));
+    Check(CanBeginAtFocus(first, first, true, true), "stable target rejected");
+    Check(!CanBeginAtFocus(first, second, true, true), "window switch allowed");
+    Check(!CanBeginAtFocus(first, first, false, true), "background begin allowed");
+    Check(!CanBeginAtFocus(first, first, true, false), "TSF context switch allowed");
 }
 
 void TestAllowsOnlyOneOutstandingEdit() {
@@ -243,6 +292,8 @@ void TestRecoveryRetriesActualCompositionWithoutBusyLoop() {
 }  // namespace
 
 int main() {
+    TestReceiveBudgetAndDisconnect();
+    TestFocusBinding();
     TestAllowsOnlyOneOutstandingEdit();
     TestCoalescesOnlyConsecutiveSameSessionRevisions();
     TestCommitIsAFenceForPendingRevision();

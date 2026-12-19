@@ -279,7 +279,7 @@ public sealed partial class MainWindow : Window
         _f16WasDown = f16Down;
     }
 
-    private void ToggleFunctionKey(int id, string name, bool fromPoll)
+    private async void ToggleFunctionKey(int id, string name, bool fromPoll)
     {
         long now = Environment.TickCount64;
         // The polling fallback and WM_HOTKEY can report the same keypress.
@@ -311,7 +311,7 @@ public sealed partial class MainWindow : Window
             try
             {
                 BluetoothRemoteService remote = ((App)Application.Current).BluetoothRemote;
-                remote.SetKeepAliveEnabled(!remote.KeepAliveEnabled);
+                await remote.SetKeepAliveEnabledAsync();
             }
             catch (Exception exception)
             {

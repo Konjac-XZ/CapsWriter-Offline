@@ -195,6 +195,38 @@ def test_bridge_recovers_after_real_pipe_client_exit(monkeypatch):
     asyncio.run(exercise())
 
 
+def test_stop_between_pipe_creation_and_accept(monkeypatch):
+    async def exercise():
+        broker = WindowsNamedPipeBroker(
+            rf"\\.\pipe\CapsWriter.TsfSpeechTip.test.{uuid.uuid4().hex}"
+        )
+        configure = broker._configure_winapi
+
+        def configure_with_stop():
+            configure()
+            connect = broker._kernel32.ConnectNamedPipe
+
+            def connect_after_stop(handle, overlapped):
+                broker._stop.set()
+                return connect(handle, overlapped)
+
+            monkeypatch.setattr(
+                broker._kernel32, "ConnectNamedPipe", connect_after_stop
+            )
+
+        monkeypatch.setattr(broker, "_configure_winapi", configure_with_stop)
+        assert broker.start(asyncio.get_running_loop())
+        thread = broker._accept_thread
+        assert thread is not None
+        try:
+            thread.join(timeout=0.75)
+            assert not thread.is_alive()
+        finally:
+            broker.stop()
+
+    asyncio.run(exercise())
+
+
 def test_idle_pipe_client_shutdown_is_event_driven():
     pipe_name = rf"\\.\pipe\CapsWriter.TsfSpeechTip.test.{uuid.uuid4().hex}"
 

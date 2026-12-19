@@ -234,10 +234,10 @@
                                 </Grid.RowDefinitions>
                                 <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日输入" />
                                 <TextBlock x:Name="DailyInputText" Grid.Column="1" Text="0 字" />
-                                <TextBlock Grid.Row="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日总时长" />
-                                <TextBlock x:Name="DailyDurationText" Grid.Row="1" Grid.Column="1" Text="0:00" />
-                                <TextBlock Grid.Row="2" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="裁剪后时长" />
-                                <TextBlock x:Name="DailySubmittedDurationText" Grid.Row="2" Grid.Column="1" Text="0:00" />
+                                <TextBlock Grid.Row="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日次数" />
+                                <TextBlock x:Name="DailyDeliveryCountText" Grid.Row="1" Grid.Column="1" Text="0 次" />
+                                <TextBlock Grid.Row="2" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日总时长" />
+                                <TextBlock x:Name="DailyDurationText" Grid.Row="2" Grid.Column="1" Text="0:00" />
                                 <TextBlock Grid.Row="3" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="今日密度" />
                                 <TextBlock x:Name="DailyDensityText" Grid.Row="3" Grid.Column="1" Text="N/A" />
                                 <TextBlock Grid.Row="5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="麦克风" />

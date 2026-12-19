@@ -57,6 +57,7 @@ public sealed class BackendRestartPolicy(IBackendClock clock)
         {
             FailureCount = 0;
         }
+        _helloAt = null;
         FailureCount++;
         return DelayForFailure(FailureCount);
     }

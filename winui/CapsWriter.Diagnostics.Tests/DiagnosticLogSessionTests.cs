@@ -69,6 +69,21 @@ public sealed class DiagnosticLogSessionTests : IDisposable
         Assert.Contains("<truncated>", System.Text.Encoding.UTF8.GetString(textBytes));
     }
 
+    [Fact]
+    public void BufferedTraceRecordsFlushOnInfoAndDispose()
+    {
+        string path;
+        using (DiagnosticLogSession session = DiagnosticLogSession.Create("test", _root))
+        {
+            path = session.CurrentTextPath;
+            session.Write(DiagnosticLevel.Trace, "test", "first", "1");
+            session.Write(DiagnosticLevel.Info, "test", "second", "2");
+            Assert.Equal(2, ReadSharedLines(path).Length);
+            session.Write(DiagnosticLevel.Debug, "test", "third", "3");
+        }
+        Assert.Equal(3, ReadSharedLines(path).Length);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root))

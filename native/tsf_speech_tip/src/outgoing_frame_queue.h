@@ -11,7 +11,21 @@ namespace caps_writer::tsf {
 
 inline constexpr std::uint32_t kCurrentTrackingSnapshotStatus = 1;
 
-inline bool EnqueueTrackingSnapshot(
+enum class EnqueueResult { Added, Replaced, Dropped, Restart };
+
+inline int DeliveryPriority(const Frame& frame) noexcept {
+    const auto operation = static_cast<Operation>(frame.header.operation);
+    if (operation == Operation::TrackingDiagnostic || operation == Operation::NativeDiagnostic) {
+        return 0;
+    }
+    if (operation == Operation::TrackingSnapshot &&
+        frame.header.status == kCurrentTrackingSnapshotStatus) {
+        return 1;
+    }
+    return 2;
+}
+
+inline EnqueueResult EnqueueOutgoing(
     std::deque<Frame>& outgoing,
     Frame frame,
     std::size_t maximum_frames) {
@@ -36,14 +50,20 @@ inline bool EnqueueTrackingSnapshot(
         }
     }
 
-    if (maximum_frames == 0) {
-        return replaced;
-    }
     if (outgoing.size() >= maximum_frames) {
-        outgoing.pop_front();
+        const auto candidate = std::min_element(
+            outgoing.begin(), outgoing.end(), [](const Frame& left, const Frame& right) {
+                return DeliveryPriority(left) < DeliveryPriority(right);
+            });
+        const int priority = DeliveryPriority(frame);
+        if (candidate == outgoing.end() || DeliveryPriority(*candidate) == 2 ||
+            DeliveryPriority(*candidate) > priority) {
+            return priority == 2 ? EnqueueResult::Restart : EnqueueResult::Dropped;
+        }
+        outgoing.erase(candidate);
     }
     outgoing.push_back(std::move(frame));
-    return replaced;
+    return replaced ? EnqueueResult::Replaced : EnqueueResult::Added;
 }
 
 }  // namespace caps_writer::tsf

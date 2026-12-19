@@ -12,6 +12,8 @@
     <Compile Include="..\..\winui\CapsWriter.WinUI\Services\NotifyIconService.cs" Link="NotifyIconService.cs" />
     <Compile Include="..\..\winui\CapsWriter.WinUI\Models\InputDeviceState.cs" Link="InputDeviceState.cs" />
     <Compile Include="..\..\winui\CapsWriter.WinUI\Services\RepositoryLocator.cs" Link="RepositoryLocator.cs" />
+    <Compile Include="..\..\winui\CapsWriter.WinUI\Services\UiListUpdates.cs" Link="UiListUpdates.cs" />
+    <Compile Include="..\..\winui\CapsWriter.WinUI\Services\ConfigurationDraft.cs" Link="ConfigurationDraft.cs" />
     <Compile Include="..\..\winui\CapsWriter.WinUI\Services\GuiLogFilter.cs" Link="GuiLogFilter.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />

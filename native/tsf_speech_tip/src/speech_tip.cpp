@@ -2,6 +2,7 @@
 #include <inputscope.h>
 #include <msctf.h>
 #include <oleauto.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -27,6 +28,8 @@
 #include "context_snapshot.h"
 #include "diagnostic_log.h"
 #include "edit_session_watchdog.h"
+#include "pipe_io.h"
+#include "pipe_inbox.h"
 #include "pipe_recovery_state.h"
 #include "notepadpp_scintilla_adapter.h"
 #include "outgoing_frame_queue.h"
@@ -40,6 +43,7 @@ using caps_writer::tsf::CompositionStyle;
 using caps_writer::tsf::DisplayAttributeGuid;
 using caps_writer::tsf::Frame;
 using caps_writer::tsf::FrameHeader;
+using caps_writer::tsf::ReceivedFrame;
 using caps_writer::tsf::Operation;
 using caps_writer::tsf::ParseCompositionStyle;
 using caps_writer::tsf::SameSession;
@@ -77,7 +81,11 @@ constexpr UINT kPipeFrameMessage = WM_APP + 0x341;
 constexpr UINT kPumpEditQueueMessage = WM_APP + 0x342;
 constexpr UINT kForegroundChangedMessage = WM_APP + 0x343;
 constexpr UINT kProcessScintillaEventsMessage = WM_APP + 0x344;
-constexpr UINT kPipeDisconnectedMessage = WM_APP + 0x345;
+constexpr UINT_PTR kDispatchRetryTimer = 4;
+
+struct BoundEdit : ReceivedFrame {
+    Microsoft::WRL::ComPtr<ITfContext> target;
+};
 constexpr UINT_PTR kEditSessionWatchdogTimer = 1;
 constexpr UINT_PTR kScintillaTrackingTimer = 2;
 constexpr UINT_PTR kPipeRecoveryTimer = 3;
@@ -116,41 +124,6 @@ void SafeRelease(T*& value) noexcept {
     }
 }
 
-bool WriteExact(HANDLE pipe, const void* source, DWORD byte_count) {
-    HANDLE write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (write_event == nullptr) {
-        return false;
-    }
-    const auto* cursor = static_cast<const std::uint8_t*>(source);
-    DWORD total = 0;
-    bool success = true;
-    while (total < byte_count) {
-        ResetEvent(write_event);
-        OVERLAPPED overlapped{};
-        overlapped.hEvent = write_event;
-        DWORD written = 0;
-        if (!WriteFile(
-                pipe,
-                cursor + total,
-                byte_count - total,
-                &written,
-                &overlapped)) {
-            if (GetLastError() != ERROR_IO_PENDING ||
-                WaitForSingleObject(write_event, INFINITE) != WAIT_OBJECT_0 ||
-                !GetOverlappedResult(pipe, &overlapped, &written, FALSE)) {
-                success = false;
-                break;
-            }
-        }
-        if (written == 0) {
-            success = false;
-            break;
-        }
-        total += written;
-    }
-    CloseHandle(write_event);
-    return success;
-}
 
 class TextService;
 
@@ -453,8 +426,12 @@ public:
             client_id_ = TF_CLIENTID_NULL;
             return window_result;
         }
+        restart_pipe_.store(false);
         stop_pipe_.store(false);
-        pipe_wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        pipe_stop_event_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (pipe_stop_event_.get()) {
+            pipe_wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        }
         if (pipe_wake_event_ == nullptr) {
             const DWORD error = GetLastError();
             const HRESULT result = HRESULT_FROM_WIN32(error);
@@ -585,29 +562,25 @@ public:
         UnregisterForegroundHook();
         ResetEditSessionRecovery();
         stop_pipe_.store(true);
+        if (pipe_stop_event_.get()) SetEvent(pipe_stop_event_.get());
         if (pipe_wake_event_ != nullptr) {
             SetEvent(pipe_wake_event_);
         }
         if (pipe_thread_.joinable()) {
             pipe_thread_.join();
         }
+        pipe_stop_event_.reset();
         if (pipe_wake_event_ != nullptr) {
             CloseHandle(pipe_wake_event_);
             pipe_wake_event_ = nullptr;
         }
         if (dispatch_window_ != nullptr) {
-            MSG message{};
-            while (PeekMessageW(
-                &message,
-                dispatch_window_,
-                kPipeFrameMessage,
-                kPipeFrameMessage,
-                PM_REMOVE)) {
-                delete reinterpret_cast<Frame*>(message.lParam);
-            }
+            KillTimer(dispatch_window_, kDispatchRetryTimer);
             DestroyWindow(dispatch_window_);
             dispatch_window_ = nullptr;
         }
+        inbox_.Reset();
+        dispatch_generation_ = 0;
         edit_queue_.Reset();
         ClearCompositionState();
         ClearTrackedTextState();
@@ -908,7 +881,9 @@ public:
                 status = Status::InvalidFrame;
                 break;
         }
-        SendAck(frame, status, response_text);
+        if (outstanding_generation_ == dispatch_generation_) {
+            SendAck(frame, status, response_text);
+        }
         return status == Status::Applied ? S_OK : S_FALSE;
     }
 
@@ -918,6 +893,14 @@ public:
         TfEditCookie edit_cookie,
         std::uint64_t request_id) {
         if (!edit_watchdog_.IsCurrent(request_id)) {
+            return S_FALSE;
+        }
+        if (static_cast<Operation>(frame.header.operation) == Operation::Begin &&
+            (!inbox_.IsCurrent(outstanding_generation_) ||
+             !BeginTargetCurrent(context, outstanding_focus_))) {
+            if (outstanding_generation_ == dispatch_generation_) {
+                SendAck(frame, Status::NoContext);
+            }
             return S_FALSE;
         }
         return ApplyEdit(context, frame, edit_cookie);
@@ -933,9 +916,7 @@ public:
         edit_queue_.Complete();
         // Do not request the next asynchronous edit session recursively from
         // inside DoEditSession. Pump it after TSF has unwound this callback.
-        if (dispatch_window_ != nullptr) {
-            PostMessageW(dispatch_window_, kPumpEditQueueMessage, 0, 0);
-        }
+        ScheduleDispatch(kPumpEditQueueMessage);
     }
 
 private:
@@ -980,26 +961,11 @@ private:
         } else {
             service = reinterpret_cast<TextService*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         }
-        if (message == kPipeFrameMessage) {
-            std::unique_ptr<Frame> frame(reinterpret_cast<Frame*>(lparam));
-            if (service != nullptr && frame != nullptr) {
-                service->QueueEdit(std::move(*frame));
-            }
-            return 0;
-        }
-        if (message == kPumpEditQueueMessage) {
-            if (service != nullptr) {
-                service->DispatchNextEdit();
-            }
-            return 0;
-        }
-        if (message == kPipeDisconnectedMessage) {
-            if (service != nullptr) {
-                service->edit_queue_.DiscardPending();
-                service->pipe_recovery_.Request();
-                if (!service->edit_session_quarantined_) {
-                    service->DispatchNextEdit();
-                }
+        if (message == kPipeFrameMessage || message == kPumpEditQueueMessage ||
+            (message == WM_TIMER && wparam == kDispatchRetryTimer)) {
+            if (service) {
+                KillTimer(window, kDispatchRetryTimer);
+                service->DrainInbox();
             }
             return 0;
         }
@@ -1332,13 +1298,7 @@ private:
         event.header.revision = expired.header.revision;
         event.header.status = static_cast<std::uint32_t>(
             Status::EditSessionTimeout);
-        {
-            std::scoped_lock lock(outgoing_mutex_);
-            if (outgoing_.size() >= kMaximumOutgoingFrames) {
-                outgoing_.pop_front();
-            }
-            outgoing_.push_back(event);
-        }
+        QueueOutgoing(std::move(event));
     }
 
     void RequestPipeRestart() noexcept {
@@ -1364,7 +1324,9 @@ private:
         quarantine_retry_after_ = GetTickCount64() + kEditSessionRetryCooldownMs;
 
         auto abandoned = edit_queue_.AbandonAndDrain();
-        SendAck(expired, Status::EditSessionTimeout);
+        if (outstanding_generation_ == dispatch_generation_) {
+            SendAck(expired, Status::EditSessionTimeout);
+        }
         for (const Frame& pending : abandoned) {
             SendAck(pending, Status::EditSessionTimeout);
         }
@@ -1376,7 +1338,7 @@ private:
         if (composition_ == nullptr || context_ == nullptr) {
             return;
         }
-        Frame cancel{};
+        BoundEdit cancel{};
         cancel.header.magic = caps_writer::tsf::kMagic;
         cancel.header.version = caps_writer::tsf::kVersion;
         cancel.header.operation = static_cast<std::uint16_t>(Operation::Cancel);
@@ -1439,7 +1401,50 @@ private:
         }
     }
 
-    void QueueEdit(Frame frame) {
+    // Called only on the worker. A full host queue must not lose a
+    // disconnect. Do not wait for the GUI thread while shutting down.
+    void WakeInbox() {
+        while (!stop_pipe_.load() &&
+               !PostMessageW(dispatch_window_, kPipeFrameMessage, 0, 0)) {
+            if (WaitForSingleObject(pipe_stop_event_.get(), 20) != WAIT_TIMEOUT) break;
+        }
+    }
+
+    void ScheduleDispatch(UINT message) {
+        if (dispatch_window_ && !PostMessageW(dispatch_window_, message, 0, 0) &&
+            !SetTimer(dispatch_window_, kDispatchRetryTimer, 20, nullptr)) {
+            RequestPipeRestart();
+        }
+    }
+
+    void DrainInbox() {
+        // Limit a single window callback even if the producer never goes idle.
+        for (unsigned i = 0; i < 32; ++i) {
+            auto delivery = inbox_.Take();
+            if (delivery.disconnected) {
+                dispatch_generation_ = delivery.generation;
+                edit_queue_.DiscardPending();
+                pipe_recovery_.Request();
+                if (!edit_session_quarantined_) DispatchNextEdit();
+                continue;
+            }
+            if (!delivery.frame) {
+                DispatchNextEdit();
+                return;
+            }
+            QueueEdit(BoundEdit{std::move(*delivery.frame), {}});
+        }
+        ScheduleDispatch(kPipeFrameMessage);
+    }
+
+    bool BeginTargetCurrent(ITfContext* target, HWND focus) const {
+        ITfContext* current = GetFocusedContext();
+        const bool same = target && SameComIdentity(target, current);
+        SafeRelease(current);
+        return caps_writer::tsf::CanBeginAtFocus(focus, GetFocus(), IsForegroundProcess(), same);
+    }
+
+    void QueueEdit(BoundEdit frame) {
         const auto operation = static_cast<Operation>(frame.header.operation);
         if (operation == Operation::Ping) {
             SendAck(frame, Status::Applied);
@@ -1475,6 +1480,17 @@ private:
             return;
         }
 
+        if (operation == Operation::Begin) {
+            frame.target.Attach(GetFocusedContext());
+            if (!frame.target || frame.focus != GetFocus()) {
+                SendAck(frame, Status::NoContext);
+                return;
+            }
+        }
+        if (!edit_queue_.CanPush(frame)) {
+            RequestPipeRestart();
+            return;
+        }
         auto superseded = edit_queue_.Push(std::move(frame));
         if (superseded.has_value()) {
             SendAck(*superseded, Status::StaleRevision);
@@ -1508,7 +1524,7 @@ private:
             if (!next.has_value()) {
                 return;
             }
-            Frame frame = std::move(*next);
+            BoundEdit frame = std::move(*next);
             const auto operation = static_cast<Operation>(frame.header.operation);
             ITfContext* context = nullptr;
             if (operation == Operation::TrackingRebase) {
@@ -1524,8 +1540,14 @@ private:
                 composition_ != nullptr && context_ != nullptr) {
                 context = context_;
                 context->AddRef();
-            } else if (operation == Operation::Begin ||
-                       operation == Operation::QueryContext) {
+            } else if (operation == Operation::Begin) {
+                if (!BeginTargetCurrent(frame.target.Get(), frame.focus)) {
+                    SendAck(frame, Status::NoContext);
+                    edit_queue_.Complete();
+                    continue;
+                }
+                context = frame.target.Detach();
+            } else if (operation == Operation::QueryContext) {
                 context = GetFocusedContext();
                 if (context == nullptr) {
                     SendAck(frame, Status::NoContext);
@@ -1543,7 +1565,9 @@ private:
                 context->AddRef();
             }
 
-            Frame request_frame = frame;
+            Frame request_frame{frame.header, {}};
+            outstanding_focus_ = frame.focus;
+            outstanding_generation_ = dispatch_generation_;
             const std::uint64_t request_id = edit_watchdog_.Begin();
             auto* edit_session = new (std::nothrow) EditSession(
                 this, context, std::move(frame), request_id);
@@ -2503,18 +2527,13 @@ private:
             ? 0U
             : caps_writer::tsf::kCurrentTrackingSnapshotStatus;
         {
-            std::scoped_lock lock(outgoing_mutex_);
-            const bool coalesced = caps_writer::tsf::EnqueueTrackingSnapshot(
-                outgoing_, std::move(event), kMaximumOutgoingFrames);
+            const bool coalesced = QueueOutgoing(std::move(event));
             if (!baseline) {
                 ++tracking_snapshots_generated_;
                 if (coalesced) {
                     ++tracking_snapshots_coalesced_;
                 }
             }
-        }
-        if (pipe_wake_event_ != nullptr) {
-            SetEvent(pipe_wake_event_);
         }
     }
 
@@ -3565,16 +3584,7 @@ private:
         event.header.text_bytes = static_cast<std::uint32_t>(
             event.text.size() * sizeof(wchar_t));
         event.header.status = static_cast<std::uint32_t>(Status::Applied);
-        {
-            std::scoped_lock lock(outgoing_mutex_);
-            if (outgoing_.size() >= kMaximumOutgoingFrames) {
-                outgoing_.pop_front();
-            }
-            outgoing_.push_back(event);
-        }
-        if (pipe_wake_event_ != nullptr) {
-            SetEvent(pipe_wake_event_);
-        }
+        QueueOutgoing(std::move(event));
     }
 
     static bool HasForeignCompositionIntersectingRange(
@@ -3655,16 +3665,7 @@ private:
         event.header.text_bytes = static_cast<std::uint32_t>(
             event.text.size() * sizeof(wchar_t));
         event.header.status = static_cast<std::uint32_t>(status);
-        {
-            std::scoped_lock lock(outgoing_mutex_);
-            if (outgoing_.size() >= kMaximumOutgoingFrames) {
-                outgoing_.pop_front();
-            }
-            outgoing_.push_back(event);
-        }
-        if (pipe_wake_event_ != nullptr) {
-            SetEvent(pipe_wake_event_);
-        }
+        QueueOutgoing(std::move(event));
     }
 
     void RecordTrackingProcessingTime(
@@ -3784,18 +3785,13 @@ private:
             ? 0U
             : caps_writer::tsf::kCurrentTrackingSnapshotStatus;
         {
-            std::scoped_lock lock(outgoing_mutex_);
-            const bool coalesced = caps_writer::tsf::EnqueueTrackingSnapshot(
-                outgoing_, std::move(event), kMaximumOutgoingFrames);
+            const bool coalesced = QueueOutgoing(std::move(event));
             if (!baseline) {
                 ++tracking_snapshots_generated_;
                 if (coalesced) {
                     ++tracking_snapshots_coalesced_;
                 }
             }
-        }
-        if (pipe_wake_event_ != nullptr) {
-            SetEvent(pipe_wake_event_);
         }
     }
 
@@ -3811,23 +3807,21 @@ private:
         auto* cursor = static_cast<std::uint8_t*>(target);
         DWORD total = 0;
         while (total < byte_count) {
-            ResetEvent(read_event);
-            OVERLAPPED overlapped{};
-            overlapped.hEvent = read_event;
+            caps_writer::tsf::PipeRequest request(pipe, read_event);
             DWORD read = 0;
             if (ReadFile(
                     pipe,
                     cursor + total,
                     byte_count - total,
                     &read,
-                    &overlapped)) {
+                    request.state())) {
                 if (read == 0) {
                     return false;
                 }
                 total += read;
                 continue;
             }
-            if (GetLastError() != ERROR_IO_PENDING) {
+            if (!request.pending()) {
                 return false;
             }
 
@@ -3837,27 +3831,18 @@ private:
                     static_cast<DWORD>(std::size(waits)), waits, FALSE, INFINITE);
                 if (wait_result == WAIT_OBJECT_0) {
                     if (stop_pipe_.load()) {
-                        CancelIoEx(pipe, &overlapped);
-                        WaitForSingleObject(read_event, INFINITE);
-                        GetOverlappedResult(pipe, &overlapped, &read, FALSE);
                         return false;
                     }
                     if (!FlushOutgoing(pipe)) {
-                        CancelIoEx(pipe, &overlapped);
-                        WaitForSingleObject(read_event, INFINITE);
-                        GetOverlappedResult(pipe, &overlapped, &read, FALSE);
                         return false;
                     }
                     if (restart_pipe_.exchange(false) || ShouldDisconnectPipe()) {
-                        CancelIoEx(pipe, &overlapped);
-                        WaitForSingleObject(read_event, INFINITE);
-                        GetOverlappedResult(pipe, &overlapped, &read, FALSE);
                         return false;
                     }
                     continue;
                 }
                 if (wait_result != WAIT_OBJECT_0 + 1 ||
-                    !GetOverlappedResult(pipe, &overlapped, &read, FALSE) ||
+                    !request.finish(read) ||
                     read == 0) {
                     return false;
                 }
@@ -3885,6 +3870,7 @@ private:
                     SECURITY_SQOS_PRESENT |
                     SECURITY_IDENTIFICATION,
                 nullptr);
+            caps_writer::tsf::PipeHandle connection(connected_pipe);
             if (connected_pipe == INVALID_HANDLE_VALUE) {
                 WaitForPipeWake(retry_delay_ms);
                 retry_delay_ms = std::min(
@@ -3892,77 +3878,73 @@ private:
                 continue;
             }
             retry_delay_ms = kDisconnectedRetryInitialMs;
-            connected_.store(true);
-            HANDLE read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            caps_writer::tsf::PipeHandle reader(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+            HANDLE read_event = reader.get();
             if (read_event == nullptr || !SendHello(connected_pipe)) {
-                connected_.store(false);
-                if (read_event != nullptr) {
-                    CloseHandle(read_event);
-                }
-                CloseHandle(connected_pipe);
+                connection.reset();
                 WaitForPipeWake(retry_delay_ms);
                 continue;
             }
+            connected_.store(true);
             auto& diagnostics = caps_writer::diagnostics::NativeDiagnosticSink();
             const std::string connected_event_id = diagnostics.Log(
                 caps_writer::diagnostics::Level::Trace,
                 "capswriter.tsf.pipe",
                 "tsf.pipe.connected",
                 "Native TIP connected to the core TSF pipe");
-            SendNativeDiagnostic(
+            const bool announced = SendNativeDiagnostic(
                 connected_pipe,
                 caps_writer::diagnostics::Level::Trace,
                 diagnostics.run_id(),
                 connected_event_id,
                 "tsf.pipe.connected",
                 "Native TIP connected to the core TSF pipe");
-            while (!stop_pipe_.load()) {
+            while (announced && !stop_pipe_.load()) {
                 if (!FlushOutgoing(connected_pipe)) {
                     break;
                 }
                 if (restart_pipe_.exchange(false) || ShouldDisconnectPipe()) {
                     break;
                 }
-                auto frame = std::make_unique<Frame>();
+                ReceivedFrame frame;
                 if (!ReadExactWithWake(
                         connected_pipe,
                         read_event,
-                        &frame->header,
+                        &frame.header,
                         sizeof(FrameHeader))) {
                     break;
                 }
-                if (frame->header.magic != caps_writer::tsf::kMagic ||
-                    frame->header.version != caps_writer::tsf::kVersion ||
-                    frame->header.text_bytes > caps_writer::tsf::kMaxTextBytes ||
-                    (frame->header.text_bytes % sizeof(wchar_t)) != 0) {
+                if (frame.header.magic != caps_writer::tsf::kMagic ||
+                    frame.header.version != caps_writer::tsf::kVersion ||
+                    frame.header.text_bytes > caps_writer::tsf::kMaxTextBytes ||
+                    (frame.header.text_bytes % sizeof(wchar_t)) != 0) {
                     break;
                 }
-                if (frame->header.text_bytes > 0) {
-                    frame->text.resize(frame->header.text_bytes / sizeof(wchar_t));
+                if (frame.header.text_bytes > 0) {
+                    frame.text.resize(frame.header.text_bytes / sizeof(wchar_t));
                     if (!ReadExactWithWake(
                         connected_pipe,
                         read_event,
-                        frame->text.data(),
-                        frame->header.text_bytes)) {
+                        frame.text.data(),
+                        frame.header.text_bytes)) {
                         break;
                     }
                 }
-                Frame* posted = frame.release();
-                if (!PostMessageW(dispatch_window_, kPipeFrameMessage, 0, reinterpret_cast<LPARAM>(posted))) {
-                    delete posted;
-                    break;
+                if (static_cast<Operation>(frame.header.operation) == Operation::Begin) {
+                    GUITHREADINFO info{sizeof(GUITHREADINFO)};
+                    if (GetGUIThreadInfo(activation_thread_id_, &info)) frame.focus = info.hwndFocus;
                 }
+                bool wake = false;
+                std::optional<ReceivedFrame> stale;
+                if (!inbox_.Push(std::move(frame), wake, stale)) break;
+                if (wake) WakeInbox();
+                if (stale) SendAck(*stale, Status::StaleRevision);
             }
             connected_.store(false);
-            CancelIoEx(connected_pipe, nullptr);
-            CloseHandle(read_event);
-            CloseHandle(connected_pipe);
+            connection.reset();
             ClearOutgoing();
-            // TSF objects belong to the activation thread. Post the recovery
-            // boundary before this pipe thread can post replacement-pipe frames.
-            // A late outstanding BEGIN is allowed to complete, then its actual
-            // session is cancelled ahead of all new work by DispatchNextEdit.
-            PostMessageW(dispatch_window_, kPipeDisconnectedMessage, 0, 0);
+            inbox_.Disconnect();
+            WakeInbox();
             WaitForPipeWake(retry_delay_ms);
         }
         connected_.store(false);
@@ -4017,20 +3999,23 @@ private:
                 caps_writer::diagnostics::MakeExceptionInfo(
                     "<unknown>", "<no message>", E_FAIL));
         }
-        connected_.store(false);
+        if (connected_.exchange(false)) {
+            inbox_.Disconnect();
+            WakeInbox();
+        }
         ClearOutgoing();
     }
 
-    static bool SendHello(HANDLE pipe) {
+    bool SendHello(HANDLE pipe) {
         FrameHeader hello{};
         hello.magic = caps_writer::tsf::kMagic;
         hello.version = caps_writer::tsf::kVersion;
         hello.operation = static_cast<std::uint16_t>(Operation::Hello);
         hello.status = GetCurrentProcessId();
-        return WriteExact(pipe, &hello, sizeof(hello));
+        return caps_writer::tsf::WritePipeExact(pipe, pipe_stop_event_.get(), &hello, sizeof(hello));
     }
 
-    static void SendNativeDiagnostic(
+    bool SendNativeDiagnostic(
         HANDLE pipe,
         caps_writer::diagnostics::Level level,
         std::string_view run_id,
@@ -4050,14 +4035,15 @@ private:
             frame.text.assign(json.begin(), json.end());
             frame.header.text_bytes = static_cast<std::uint32_t>(
                 frame.text.size() * sizeof(wchar_t));
-            if (!WriteExact(pipe, &frame.header, sizeof(frame.header))) {
-                return;
-            }
-            if (frame.header.text_bytes > 0) {
-                WriteExact(pipe, frame.text.data(), frame.header.text_bytes);
-            }
+            // A timed-out partial diagnostic corrupts framing. Reconnect before
+            // sending anything else, even though diagnostics are optional.
+            return caps_writer::tsf::WritePipeExact(
+                       pipe, pipe_stop_event_.get(), &frame.header, sizeof(frame.header)) &&
+                   caps_writer::tsf::WritePipeExact(
+                       pipe, pipe_stop_event_.get(), frame.text.data(), frame.header.text_bytes);
         } catch (...) {
-            // Local JSONL/text remains canonical; IPC diagnostics are best effort.
+            // Serialization failed before any bytes reached the wire.
+            return true;
         }
     }
 
@@ -4076,16 +4062,7 @@ private:
         response.header.text_bytes = static_cast<std::uint32_t>(
             response.text.size() * sizeof(wchar_t));
         response.header.status = static_cast<std::uint32_t>(status);
-        {
-            std::scoped_lock lock(outgoing_mutex_);
-            if (outgoing_.size() >= kMaximumOutgoingFrames) {
-                outgoing_.pop_front();
-            }
-            outgoing_.push_back(response);
-        }
-        if (pipe_wake_event_ != nullptr) {
-            SetEvent(pipe_wake_event_);
-        }
+        QueueOutgoing(std::move(response));
     }
 
     void SendCompositionTerminated(
@@ -4103,16 +4080,26 @@ private:
         event.header.revision = revision;
         event.header.session_id = session_id;
         event.header.status = static_cast<std::uint32_t>(rollback_status);
+        QueueOutgoing(std::move(event));
+    }
+
+    bool QueueOutgoing(Frame frame) {
+        using caps_writer::tsf::EnqueueResult;
+        EnqueueResult result;
         {
             std::scoped_lock lock(outgoing_mutex_);
-            if (outgoing_.size() >= kMaximumOutgoingFrames) {
-                outgoing_.pop_front();
-            }
-            outgoing_.push_back(event);
+            if (!connected_.load()) return false;
+            if (GetCurrentThreadId() == activation_thread_id_ &&
+                !inbox_.IsCurrent(dispatch_generation_)) return false;
+            result = caps_writer::tsf::EnqueueOutgoing(
+                outgoing_, std::move(frame), kMaximumOutgoingFrames);
         }
-        if (pipe_wake_event_ != nullptr) {
+        if (result == EnqueueResult::Restart) {
+            RequestPipeRestart();
+        } else if (result != EnqueueResult::Dropped && pipe_wake_event_) {
             SetEvent(pipe_wake_event_);
         }
+        return result == EnqueueResult::Replaced;
     }
 
     bool FlushOutgoing(HANDLE pipe) {
@@ -4123,15 +4110,15 @@ private:
                 if (outgoing_.empty()) {
                     return true;
                 }
-                response = outgoing_.front();
+                response = std::move(outgoing_.front());
                 outgoing_.pop_front();
             }
-            if (!WriteExact(pipe, &response.header, sizeof(response.header))) {
+            if (!caps_writer::tsf::WritePipeExact(pipe, pipe_stop_event_.get(), &response.header, sizeof(response.header))) {
                 return false;
             }
             if (!response.text.empty() &&
-                !WriteExact(
-                    pipe,
+                !caps_writer::tsf::WritePipeExact(
+                    pipe, pipe_stop_event_.get(),
                     response.text.data(),
                     static_cast<DWORD>(response.header.text_bytes))) {
                 return false;
@@ -4168,6 +4155,7 @@ private:
     std::atomic<bool> connected_{false};
     std::atomic<bool> restart_pipe_{false};
     caps_writer::tsf::PipeRecoveryState pipe_recovery_;
+    caps_writer::tsf::PipeHandle pipe_stop_event_{nullptr};
     HANDLE pipe_wake_event_ = nullptr;
     HWINEVENTHOOK foreground_hook_ = nullptr;
     std::mutex outgoing_mutex_;
@@ -4179,7 +4167,11 @@ private:
     bool ending_composition_ = false;
     std::array<std::uint8_t, 16> active_session_{};
     std::uint64_t last_revision_ = 0;
-    caps_writer::tsf::EditSessionQueue edit_queue_;
+    caps_writer::tsf::PipeInbox inbox_;
+    std::uint64_t dispatch_generation_ = 0;
+    std::uint64_t outstanding_generation_ = 0;
+    HWND outstanding_focus_ = nullptr;
+    caps_writer::tsf::PendingEdits<BoundEdit> edit_queue_;
     caps_writer::tsf::EditSessionWatchdogState edit_watchdog_;
     std::optional<Frame> outstanding_frame_;
     ITfContext* outstanding_context_ = nullptr;
@@ -4328,6 +4320,49 @@ private:
     std::atomic<ULONG> ref_count_{1};
 };
 
+bool IsInstalledTipPath(const std::wstring& path) {
+    // Use the machine's ProgramW6432 location for both DLLs. An environment
+    // variable inherited from a caller is not a trusted registration root.
+    wchar_t program_files[MAX_PATH]{};
+    DWORD size = sizeof(program_files);
+    if (RegGetValueW(
+            HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+            L"ProgramFilesDir", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            nullptr, program_files, &size) != ERROR_SUCCESS || !program_files[0]) {
+        return false;
+    }
+    const std::wstring root =
+        std::wstring(program_files) + L"\\CapsWriter-Offline\\TSF\\versions\\";
+    if (path.size() <= root.size() ||
+        CompareStringOrdinal(path.c_str(), static_cast<int>(root.size()),
+                             root.c_str(), -1, TRUE) != CSTR_EQUAL) {
+        return false;
+    }
+    const auto separator = path.find(L'\\', root.size());
+    if (separator == std::wstring::npos || separator == root.size() ||
+        path.find_first_not_of(L"0123456789abcdefABCDEF-", root.size()) != separator) {
+        return false;
+    }
+#ifdef _WIN64
+    constexpr auto suffix = L"\\x64\\CapsWriterSpeechTip.dll";
+#else
+    constexpr auto suffix = L"\\x86\\CapsWriterSpeechTip.dll";
+#endif
+    if (CompareStringOrdinal(path.c_str() + separator, -1, suffix, -1, TRUE) != CSTR_EQUAL) {
+        return false;
+    }
+    // Reject junctions and symbolic links at every level, including the DLL.
+    for (auto end = path.find(L'\\', 3);; end = path.find(L'\\', end + 1)) {
+        const DWORD attrs = GetFileAttributesW(path.substr(0, end).c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            return false;
+        }
+        if (end == std::wstring::npos) {
+            return !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+        }
+    }
+}
+
 HRESULT SetComRegistration(bool install) {
     wchar_t clsid_text[64]{};
     if (StringFromGUID2(kTextServiceClsid, clsid_text, ARRAYSIZE(clsid_text)) == 0) {
@@ -4336,7 +4371,8 @@ HRESULT SetComRegistration(bool install) {
     const std::wstring key_path =
         std::wstring(L"Software\\Classes\\CLSID\\") + clsid_text;
     if (!install) {
-        const LSTATUS status = RegDeleteTreeW(HKEY_CURRENT_USER, key_path.c_str());
+        // The matching x86/x64 regsvr32 selects the native CLSID view.
+        const LSTATUS status = RegDeleteTreeW(HKEY_LOCAL_MACHINE, key_path.c_str());
         return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND
             ? S_OK
             : HRESULT_FROM_WIN32(status);
@@ -4344,12 +4380,15 @@ HRESULT SetComRegistration(bool install) {
 
     wchar_t module_path[MAX_PATH]{};
     const DWORD length = GetModuleFileNameW(g_instance, module_path, ARRAYSIZE(module_path));
-    if (length == 0 || length == ARRAYSIZE(module_path)) {
+    if (length == 0) {
         return HRESULT_FROM_WIN32(GetLastError());
+    }
+    if (length == ARRAYSIZE(module_path) || !IsInstalledTipPath(module_path)) {
+        return E_ACCESSDENIED;
     }
     HKEY key = nullptr;
     LSTATUS status = RegCreateKeyExW(
-        HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE,
         (key_path + L"\\InprocServer32").c_str(),
         0,
         nullptr,
@@ -4509,10 +4548,10 @@ STDAPI DllRegisterServer() {
     HRESULT result = SetComRegistration(true);
     if (SUCCEEDED(result)) {
         result = SetTsfRegistration(true);
-    }
-    if (FAILED(result)) {
-        SetTsfRegistration(false);
-        SetComRegistration(false);
+        if (FAILED(result)) {
+            SetTsfRegistration(false);
+            SetComRegistration(false);
+        }
     }
     if (uninitialize) {
         CoUninitialize();

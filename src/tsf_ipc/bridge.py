@@ -15,6 +15,7 @@ from src.infra.config import config as Config
 from src.infra.runtime_logging import TRACE_LEVEL, log_event, trace
 from src.polish.textbox_context import GUITHREADINFO, _get_window_process_id
 
+from . import chatgpt_prediction
 from .host_processor import (
     DEFAULT_HOST_PROCESSOR_REGISTRY,
     HostApplication,
@@ -989,6 +990,20 @@ class TsfSpeechTipBridge:
                 snapshot.selection_end,
                 snapshot.text,
             )
+            if chatgpt_prediction.is_prediction_candidate(
+                snapshot
+            ) and await chatgpt_prediction.focused_chatgpt_composer(
+                snapshot.process_id
+            ):
+                # Keep an empty TSF result so UIA fallback cannot reintroduce
+                # an unaccepted prediction as user-written polishing context.
+                return replace(
+                    snapshot,
+                    text="",
+                    caret_offset=0,
+                    selection_start=0,
+                    selection_end=0,
+                )
             return snapshot
         except ValueError as exc:
             _LOGGER.warning(
@@ -1155,6 +1170,49 @@ class TsfSpeechTipBridge:
     def release_input_target(self, task_id: str) -> None:
         self._input_targets.pop(task_id, None)
 
+    async def _prepare_prediction_preview(
+        self,
+        selected: BrokerReply,
+        target: _InputTarget,
+        session_id: uuid.UUID,
+    ) -> bool:
+        """Return False if the acquired target changed during the UIA check."""
+        epoch = self._lifecycle_epoch
+        composer = await chatgpt_prediction.focused_chatgpt_composer(target.process_id)
+        if epoch != self._lifecycle_epoch or target != _foreground_target():
+            return False
+        if not composer:
+            return True
+
+        # Chromium may switch editors in the same HWND. Check the text and
+        # selection again on the original pipe before notifying the editor.
+        current = await self._request_applied(
+            Frame(Operation.QUERY_CONTEXT, uuid.uuid4(), 1),
+            client_handle=selected.client_handle,
+            timeout=self._context_timeout(),
+        )
+        if (
+            current is None
+            or current.client_handle != selected.client_handle
+            or current.process_id != target.process_id
+            or current.frame.text != selected.frame.text
+            or epoch != self._lifecycle_epoch
+            or target != _foreground_target()
+        ):
+            return False
+
+        # Dispatch BEGIN immediately afterwards, before the next animation
+        # frame can make the prediction visible again.
+        notified = chatgpt_prediction.notify_ime_start(target.focus)
+        trace(
+            _LOGGER,
+            "TSF ChatGPT prediction session=%s pid=%d ime_notified=%s",
+            session_id.hex[:8],
+            target.process_id,
+            notified,
+        )
+        return True
+
     async def begin_or_revise(
         self,
         task_id: str,
@@ -1265,6 +1323,22 @@ class TsfSpeechTipBridge:
                         self._rollback_failed_tasks.add(task_id)
                     else:
                         self._acquisition_uncertain = False
+                    return False
+            if (
+                selected is not None
+                and target is not None
+                and selected.process_id == target.process_id
+                and selected.client_handle
+                and chatgpt_prediction.has_prediction_shape(
+                    selected.frame.text, selected.process_id, selected.process_name
+                )
+            ):
+                if not await self._prepare_prediction_preview(
+                    selected, target, session_id
+                ):
+                    # Never apply a later revision or paste into a new target.
+                    self._input_targets[task_id] = None
+                    _LOGGER.debug("TSF prediction target changed task=%s", task_id)
                     return False
             host = HostApplication(
                 selected.process_id if selected is not None else 0,

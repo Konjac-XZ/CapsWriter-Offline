@@ -141,6 +141,8 @@ class WindowsNamedPipeBroker:
         self._ready = threading.Event()
         self._startup_error: Exception | None = None
         self._accept_thread: threading.Thread | None = None
+        self._accept_lock = threading.Lock()
+        self._pending_accept: int | None = None
         self._clients: dict[int, _PipeClient] = {}
         # Public client_handle values are connection ids, never reusable OS
         # HANDLEs. Keep the sequence across stop/start of this broker instance.
@@ -227,21 +229,15 @@ class WindowsNamedPipeBroker:
 
     def stop(self) -> None:
         self._stop.set()
-        if platform.system() == "Windows" and hasattr(self, "_kernel32"):
-            wake = self._kernel32.CreateFileW(
-                self.pipe_name,
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                None,
-                OPEN_EXISTING,
-                0,
-                None,
-            )
-            if wake != INVALID_HANDLE_VALUE:
-                self._kernel32.CloseHandle(wake)
+        # A synthetic connection can miss the gap between two pipe instances.
+        # Cancel only the pending accept while its handle is still owned here.
+        with self._accept_lock:
+            if self._pending_accept is not None:
+                self._kernel32.CancelIoEx(self._pending_accept, None)
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=1.0)
-            self._accept_thread = None
+            if not self._accept_thread.is_alive():
+                self._accept_thread = None
         with self._clients_lock:
             clients = list(self._clients.values())
         for client in clients:
@@ -668,16 +664,22 @@ class WindowsNamedPipeBroker:
                 if not connected:
                     connect_error = ctypes.get_last_error()
                     if connect_error == ERROR_IO_PENDING:
-                        connected = self._kernel32.WaitForSingleObject(
-                            connect_event, INFINITE
-                        ) == WAIT_OBJECT_0 and bool(
-                            self._kernel32.GetOverlappedResult(
-                                handle,
-                                ctypes.byref(connect_overlapped),
-                                ctypes.byref(wintypes.DWORD()),
-                                False,
+                        with self._accept_lock:
+                            self._pending_accept = int(handle)
+                            if self._stop.is_set():
+                                self._kernel32.CancelIoEx(handle, None)
+                        try:
+                            connected = bool(
+                                self._kernel32.GetOverlappedResult(
+                                    handle,
+                                    ctypes.byref(connect_overlapped),
+                                    ctypes.byref(wintypes.DWORD()),
+                                    True,
+                                )
                             )
-                        )
+                        finally:
+                            with self._accept_lock:
+                                self._pending_accept = None
                     elif connect_error == ERROR_PIPE_CONNECTED:
                         connected = True
                 self._kernel32.CloseHandle(connect_event)

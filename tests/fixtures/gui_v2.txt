@@ -1,0 +1,2 @@
+CW_GUI:{"protocol_version":2,"type":"log_event","level":"INFO","event":"wire.sample","message":"输入🎤\n下一行","event_id":"evt-1","fields":{"count":3}}
+CW_GUI:{"protocol_version":2,"type":"snapshot_error","error_type":"ValueError","message":"配置无效"}
